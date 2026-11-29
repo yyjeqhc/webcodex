@@ -1633,6 +1633,66 @@ WEBCODEX_WINDOWS
     }
 
     #[tokio::test]
+    async fn native_runtime_view_tracks_live_changes_without_refreshing_ui_only_fields() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(
+            data_dir.path().to_path_buf(),
+            data_dir.path().join("test-resources"),
+        )
+        .unwrap();
+        let live_shell = crate::platform::powershell_runtime_snapshot();
+        let previous_shell = live_shell
+            .is_none()
+            .then_some(crate::models::PowerShellRuntimeSnapshot {
+                pwsh_available: true,
+                windows_powershell_available: false,
+            });
+        let previous_setup = crate::models::EnvironmentSetupSnapshot {
+            environment_id: "previous-fixture".into(),
+            mode: "create".into(),
+            server_url: "http://127.0.0.1:18880".into(),
+            runner: true,
+            runner_display_name: None,
+            project_path: None,
+            service_scope: webcodex_environment::service::ServiceScope::User,
+            configured: true,
+        };
+        {
+            let mut published = state.published.write().unwrap();
+            published.persistent_environment = Some("first-tray-fixture".into());
+            published.environment_setup = Some(previous_setup.clone());
+            published.powershell_runtime = previous_shell.clone();
+        }
+        let before = state.runtime_state();
+        assert_eq!(
+            before.persistent_environment.as_deref(),
+            Some("first-tray-fixture")
+        );
+        assert_eq!(before.environment_setup, Some(previous_setup));
+        assert_eq!(before.powershell_runtime, previous_shell);
+        assert!(before.current_operation.is_none());
+
+        let operation = state
+            .operations
+            .admit(DesktopOperationKind::RuntimeResume, true)
+            .unwrap();
+        state.published.write().unwrap().persistent_environment =
+            Some("changed-tray-fixture".into());
+        let after = state.runtime_state();
+        assert_eq!(
+            after.persistent_environment.as_deref(),
+            Some("changed-tray-fixture")
+        );
+        assert_eq!(after.current_operation.unwrap().id, operation.id);
+        operation.finish(&Ok::<_, DesktopError>(()));
+        assert!(state.runtime_state().current_operation.is_none());
+
+        let full = state.get_state();
+        assert!(full.environment_setup.is_none());
+        assert_eq!(full.powershell_runtime, live_shell);
+    }
+
+    #[tokio::test]
     async fn readonly_refresh_does_not_claim_exclusive_operation_slot_or_block_diagnostics() {
         let data_dir = tempfile::tempdir().unwrap();
         let state = AppState::new(

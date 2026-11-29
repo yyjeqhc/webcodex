@@ -32,7 +32,8 @@ impl AppState {
             supervisor,
             connections,
             operations: OperationController::new(activity.clone()),
-            refresh_lock: tokio::sync::Mutex::new(None),
+            refresh_lock: tokio::sync::Mutex::new(()),
+            runner_settings_reader: Arc::new(Mutex::new(())),
             activity,
             shutdown_signal: CancellationSignal::new(),
             shutdown_started: AtomicBool::new(false),
@@ -78,7 +79,16 @@ impl AppState {
             self.connections
                 .project(&mut snapshot.connections, snapshot.readiness.runtime_ready);
         }
-        snapshot.current_operation = self.operations.current();
+        match self.operations.observe() {
+            Ok(current) => snapshot.current_operation = current,
+            Err(error) => {
+                snapshot.current_operation = None;
+                snapshot
+                    .component_errors
+                    .insert(error.component(), error.clone());
+                snapshot.runtime_error = Some(error);
+            }
+        }
         snapshot.environment_setup = environment_invitation::setup_snapshot(&snapshot);
         snapshot.activity_sequence = self.activity.latest_sequence();
         if snapshot.persistent_environment.is_none()
@@ -120,8 +130,10 @@ impl AppState {
                     "Choose an existing directory that this account can access.",
                 )
             })?;
-            let canonical_roots =
-                webcodex_runner_config::paths::canonicalize_usable_allowed_roots(&effective_roots);
+            let canonical_roots = webcodex_runner_config::paths::canonicalize_usable_allowed_roots(
+                &effective_roots,
+                &canonical_project,
+            );
             Ok::<_, DesktopError>(
                 webcodex_runner_config::paths::validate_project_path_policy(
                     &canonical_project,
@@ -141,33 +153,12 @@ impl AppState {
         })
     }
 
-    pub async fn observe_runtime_status(&self) -> DesktopResult<DesktopStateSnapshot> {
-        self.refresh_runtime_status_with_policy(true).await
-    }
-
     pub async fn refresh_runtime_status(&self) -> DesktopResult<DesktopStateSnapshot> {
-        self.refresh_runtime_status_with_policy(false).await
-    }
-
-    async fn refresh_runtime_status_with_policy(
-        &self,
-        automatic: bool,
-    ) -> DesktopResult<DesktopStateSnapshot> {
-        let requested_at = Instant::now();
         if self.shutdown_signal.is_cancelled() {
             return Err(cancelled_error());
         }
-        if let Some(current) = self.operations.current() {
-            return Err(DesktopError::new(
-                "desktop_operation_busy",
-                "Another Desktop operation is still running",
-                "Wait for the current operation to finish or stop it before starting another one.",
-            )
-            .with_details(serde_json::json!({
-                "operation_id": current.id,
-                "operation_kind": current.kind.as_str(),
-            }))
-            .with_operation_context(Some(&current.id), None, None, None));
+        if let Some(current) = self.operations.observe()? {
+            return Err(crate::operation::busy_error(&current));
         }
         if self.get_state().configuration_issue.is_some() {
             return Err(DesktopError::new(
@@ -178,22 +169,19 @@ impl AppState {
         }
 
         let before_generation = self.get_state().state_generation;
-        let mut refresh_guard = self.refresh_lock.lock().await;
+        let _refresh_guard = self.refresh_lock.lock().await;
         if self.shutdown_signal.is_cancelled() {
             return Err(cancelled_error());
         }
-        if let Some(current) = self.operations.current() {
-            return Err(DesktopError::new(
-                "desktop_operation_busy",
-                "Another Desktop operation is still running",
-                "Wait for the current operation to finish or stop it before starting another one.",
-            )
-            .with_details(serde_json::json!({
-                "operation_id": current.id,
-                "operation_kind": current.kind.as_str(),
-            }))
-            .with_operation_context(Some(&current.id), None, None, None));
+        if let Some(current) = self.operations.observe()? {
+            return Err(crate::operation::busy_error(&current));
         }
+        // Coalesce overlapping background refreshes: if another refresh already
+        // published a fresher snapshot while we waited, return it directly.
+        if self.get_state().state_generation != before_generation {
+            return Ok(self.get_state());
+        }
+
         let cancellation =
             CancellationContext::new(CancellationSignal::new(), self.shutdown_signal.clone());
         let start_op_generation = self.operations.generation();
@@ -214,23 +202,12 @@ impl AppState {
             },
         }
 
-        let (plan, environment_id, runtime_selection_revision) = {
+        let plan = {
             let slot = self.core.lock().await;
             let Some(core) = slot.as_ref() else {
-                return Err(DesktopError::new(
-                    "desktop_operation_busy",
-                    "Desktop mutation state is already in use",
-                    "Wait for the current operation to finish.",
-                ));
+                return Err(self.operations.missing_core_error());
             };
-            if core.configuration_issue.is_some() {
-                return Err(DesktopError::new(
-                    "configuration_migration_failed",
-                    "Configuration could not be migrated",
-                    "Open Diagnostics or explicitly restore the previous known-good configuration.",
-                ));
-            }
-            let plan = if let Some(environment_id) = core.config.persistent_environment.clone() {
+            if let Some(environment_id) = core.config.persistent_environment.clone() {
                 RefreshPlan::Persistent { environment_id }
             } else if core.snapshot.quick_share.is_some() {
                 RefreshPlan::QuickShare
@@ -249,45 +226,10 @@ impl AppState {
                 }
             } else {
                 RefreshPlan::Unconfigured
-            };
-            (
-                plan,
-                core.config.persistent_environment.clone(),
-                core.config.runtime_selection_revision,
-            )
+            }
         };
 
-        // All automatic callers share this gate, including a recreated renderer
-        // and the no-window tray observer. Ordinary presentation publications
-        // neither invalidate nor extend the full-observation budget.
-        if let Some(previous) = refresh_guard.as_ref().filter(|previous| {
-            previous.environment_id == environment_id
-                && previous.operation_generation == start_op_generation
-                && previous.runtime_selection_revision == runtime_selection_revision
-        }) {
-            let last_attempt = previous.completed.map_or(previous.started_at, |(at, _)| at);
-            let current = self.get_state();
-            let completed_since_request = previous.completed.is_some_and(|(at, generation)| {
-                at >= requested_at && generation == current.state_generation
-            });
-            if (automatic && last_attempt.elapsed() < AUTOMATIC_RUNTIME_REFRESH_INTERVAL)
-                || completed_since_request
-            {
-                return Ok(current);
-            }
-        }
-
-        // A failure cools down automatic retries, but never becomes a successful
-        // full observation that could satisfy a fresh manual request.
-        *refresh_guard = Some(RuntimeRefreshAttempt {
-            environment_id: environment_id.clone(),
-            operation_generation: start_op_generation,
-            runtime_selection_revision,
-            started_at: Instant::now(),
-            completed: None,
-        });
-
-        let observed: DesktopResult<DesktopStateSnapshot> = match plan {
+        match plan {
             RefreshPlan::QuickShare | RefreshPlan::Unconfigured => {
                 let mut slot = self.core.lock().await;
                 let Some(core) = slot.as_mut() else {
@@ -455,19 +397,7 @@ impl AppState {
                 core.publish_snapshot();
                 Ok(self.get_state())
             }
-        };
-        let observed = observed?;
-        // Every stale-result branch above returns before recording completion.
-        // Keep the identity captured at the beginning; never rebind late work.
-        if self.operations.current().is_none()
-            && self.operations.generation() == start_op_generation
-            && observed.persistent_environment == environment_id
-        {
-            if let Some(attempt) = refresh_guard.as_mut() {
-                attempt.completed = Some((Instant::now(), observed.state_generation));
-            }
         }
-        Ok(observed)
     }
 
     pub async fn observe_chatgpt_activity(&self) -> DesktopResult<DesktopStateSnapshot> {
@@ -761,7 +691,7 @@ impl AppState {
         kind: DesktopOperationKind,
         cancellable: bool,
     ) -> DesktopResult<(
-        OperationAdmission,
+        OperationAdmission<'_>,
         CancellationContext,
         DesktopCore,
         ProcessBaseline,
@@ -778,30 +708,41 @@ impl AppState {
                 "Open Diagnostics or explicitly restore the previous known-good configuration.",
             ));
         }
-        let operation = self.operations.admit(kind, cancellable)?;
-        let cancellation =
-            CancellationContext::new(operation.cancellation.clone(), self.shutdown_signal.clone());
-        let baseline = self.capture_process_baseline().await;
-        let core = {
+        let mut operation = self.operations.admit(kind, cancellable)?;
+        let cancellation = operation.cancellation_context(self.shutdown_signal.clone());
+        // Both waits precede dispatch. Cancelling either wait cannot lose the
+        // core, leave a queued write, or skip cleanup of an external effect.
+        let start_deadline = Deadline::after(OPERATION_SLOT_TIMEOUT);
+        let prepare = async {
+            let baseline = self.capture_process_baseline().await;
             let mut slot = self.core.lock().await;
-            slot.take()
+            cancellation.check()?;
+            if start_deadline.is_elapsed() {
+                return Err(operation_start_timeout());
+            }
+            let core = slot.take().ok_or_else(crate::operation::core_unavailable)?;
+            Ok((core, baseline))
         };
-        let Some(core) = core else {
-            let error = DesktopError::new(
-                "desktop_operation_busy",
-                "Desktop mutation state is already in use",
-                "Wait for the current operation to finish.",
-            );
-            let result: DesktopResult<()> = Err(error.clone());
-            self.operations.finish(&operation.id, &result);
-            return Err(error);
+        let prepared = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => Err(cancelled_error()),
+            _ = tokio::time::sleep_until(start_deadline.instant()) => Err(operation_start_timeout()),
+            result = prepare => result,
         };
+        let (core, baseline) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                operation.finish(&Err::<(), _>(error.clone()));
+                return Err(error);
+            }
+        };
+        operation.mark_dispatched();
         Ok((operation, cancellation, core, baseline))
     }
 
     async fn finish_operation(
         &self,
-        operation: OperationAdmission,
+        operation: OperationAdmission<'_>,
         cancellation: CancellationContext,
         mut core: DesktopCore,
         baseline: ProcessBaseline,
@@ -832,11 +773,8 @@ impl AppState {
         if completion.apply_runtime_error(&mut core.snapshot, core.runtime_last_switch.as_ref()) {
             core.publish_snapshot();
         }
-        {
-            let mut slot = self.core.lock().await;
-            *slot = Some(core);
-        }
-        self.operations.finish(&operation.id, &result);
+        *self.core.lock().await = Some(core);
+        operation.finish(&result);
         match result {
             Ok(_) => Ok(self.get_state()),
             Err(error) => Err(error),
@@ -959,6 +897,14 @@ impl ProcessCleanup {
             ProcessKey::RegularTunnel(_) => self.regular_tunnel = true,
         }
     }
+}
+
+fn operation_start_timeout() -> DesktopError {
+    DesktopError::new(
+        "desktop_operation_start_timeout",
+        "Desktop timed out waiting to start the operation",
+        "Check Activity and try again. The operation did not start.",
+    )
 }
 
 fn project_not_loaded_error() -> DesktopError {

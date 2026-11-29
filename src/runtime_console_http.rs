@@ -262,6 +262,15 @@ struct OverviewInput {
     include_projects: Option<bool>,
 }
 
+impl OverviewInput {
+    fn sessions_requested(&self, req: &Request) -> bool {
+        // A query hint lets native observers keep the body accepted by older Servers.
+        // Ordinary overview calls request Sessions, and the JSON body is authoritative.
+        self.include_sessions
+            .unwrap_or_else(|| req.query::<bool>("include_sessions") != Some(false))
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RunnerInput {
@@ -2323,7 +2332,7 @@ async fn overview(req: &mut Request, depot: &mut Depot) -> ConsoleResult<impl Se
         }
         overview_primary::primary_for_auth(&runtime, &auth).await
     } else {
-        overview_for_auth_detail(&runtime, &auth, input.include_sessions.unwrap_or(true)).await
+        overview_for_auth_detail(&runtime, &auth, input.sessions_requested(req)).await
     };
     output.map(Json)
 }

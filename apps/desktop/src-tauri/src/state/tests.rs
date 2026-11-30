@@ -841,6 +841,38 @@ WEBCODEX_WINDOWS
         );
     }
 
+    #[test]
+    fn failed_settings_save_across_reopen_is_not_operation_contention() {
+        use crate::error::SafeRecoveryAction;
+
+        let dir = tempfile::tempdir().unwrap();
+        let primary = dir.path().join("desktop-state.json");
+        let backup = desktop_state_backup_path(&primary);
+        let activity = ActivityLog::default();
+        let save = || {
+            let mut config = load_config(&primary, &activity)?;
+            config.tunnel_proxy.mode = TunnelProxyMode::Direct;
+            save_config_atomically(&primary, &serde_json::to_vec(&config).unwrap())
+        };
+
+        let original = serde_json::to_vec(&StoredDesktopConfig::default()).unwrap();
+        std::fs::write(&primary, &original).unwrap();
+        // A directory at the backup destination makes replacement fail even as root.
+        std::fs::create_dir(&backup).unwrap();
+        for _ in 0..2 {
+            let error = save().unwrap_err();
+            assert_eq!(error.code, "desktop_state_unavailable");
+            let diagnostic = error.diagnostic_ref().unwrap();
+            assert_eq!(diagnostic.safe_action, SafeRecoveryAction::OpenDiagnostics);
+            assert!(!diagnostic.retry_allowed);
+            assert_eq!(std::fs::read(&primary).unwrap(), original);
+        }
+        std::fs::remove_dir(backup).unwrap();
+        save().unwrap();
+        let reloaded = load_config(&primary, &activity).unwrap();
+        assert_eq!(reloaded.tunnel_proxy.mode, TunnelProxyMode::Direct);
+    }
+
     #[tokio::test]
     async fn diagnostics_contention_keeps_the_competing_operation_observable() {
         let data_dir = tempfile::tempdir().unwrap();
@@ -849,6 +881,8 @@ WEBCODEX_WINDOWS
             data_dir.path().join("test-resources"),
         )
         .unwrap();
+        // Model a Desktop with no configured Runner regardless of the host environment.
+        state.core.lock().await.as_mut().unwrap().config.runtime = None;
         for kind in [
             DesktopOperationKind::RuntimeRefresh,
             DesktopOperationKind::RuntimeSwitch,
@@ -865,6 +899,16 @@ WEBCODEX_WINDOWS
             let competing = observed.current_operation.as_ref().unwrap();
             assert_eq!(competing.id, operation.id);
             assert_eq!(competing.kind, kind);
+            let settings_error = state.runner_settings().await.err().unwrap();
+            assert_eq!(settings_error.code, "desktop_operation_busy");
+            assert_eq!(
+                settings_error
+                    .diagnostic_ref()
+                    .unwrap()
+                    .operation_id
+                    .as_ref(),
+                Some(&operation.id)
+            );
 
             state
                 .finish_operation(operation, cancellation, core, baseline, Ok(observed))
@@ -872,6 +916,10 @@ WEBCODEX_WINDOWS
                 .unwrap();
             assert!(state.get_state().current_operation.is_none());
             assert!(state.diagnostics().await.is_ok());
+            assert_eq!(
+                state.runner_settings().await.err().unwrap().code,
+                "local_runner_required"
+            );
         }
     }
 
@@ -1582,6 +1630,66 @@ WEBCODEX_WINDOWS
             exposure_readiness(Some(&remote)),
             ExposureReadiness::Unknown
         );
+    }
+
+    #[tokio::test]
+    async fn native_runtime_view_tracks_live_changes_without_refreshing_ui_only_fields() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(
+            data_dir.path().to_path_buf(),
+            data_dir.path().join("test-resources"),
+        )
+        .unwrap();
+        let live_shell = crate::platform::powershell_runtime_snapshot();
+        let previous_shell = live_shell
+            .is_none()
+            .then_some(crate::models::PowerShellRuntimeSnapshot {
+                pwsh_available: true,
+                windows_powershell_available: false,
+            });
+        let previous_setup = crate::models::EnvironmentSetupSnapshot {
+            environment_id: "previous-fixture".into(),
+            mode: "create".into(),
+            server_url: "http://127.0.0.1:18880".into(),
+            runner: true,
+            runner_display_name: None,
+            project_path: None,
+            service_scope: webcodex_environment::service::ServiceScope::User,
+            configured: true,
+        };
+        {
+            let mut published = state.published.write().unwrap();
+            published.persistent_environment = Some("first-tray-fixture".into());
+            published.environment_setup = Some(previous_setup.clone());
+            published.powershell_runtime = previous_shell.clone();
+        }
+        let before = state.runtime_state();
+        assert_eq!(
+            before.persistent_environment.as_deref(),
+            Some("first-tray-fixture")
+        );
+        assert_eq!(before.environment_setup, Some(previous_setup));
+        assert_eq!(before.powershell_runtime, previous_shell);
+        assert!(before.current_operation.is_none());
+
+        let operation = state
+            .operations
+            .admit(DesktopOperationKind::RuntimeResume, true)
+            .unwrap();
+        state.published.write().unwrap().persistent_environment =
+            Some("changed-tray-fixture".into());
+        let after = state.runtime_state();
+        assert_eq!(
+            after.persistent_environment.as_deref(),
+            Some("changed-tray-fixture")
+        );
+        assert_eq!(after.current_operation.unwrap().id, operation.id);
+        operation.finish(&Ok::<_, DesktopError>(()));
+        assert!(state.runtime_state().current_operation.is_none());
+
+        let full = state.get_state();
+        assert!(full.environment_setup.is_none());
+        assert_eq!(full.powershell_runtime, live_shell);
     }
 
     #[tokio::test]

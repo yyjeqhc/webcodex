@@ -1,5 +1,26 @@
 use super::*;
 
+#[test]
+fn overview_session_hint_keeps_default_and_explicit_json_precedence() {
+    let input = |body| serde_json::from_value::<OverviewInput>(body).unwrap();
+    let mut request = Request::new();
+    request.set_uri("/api/runtime-console/overview".parse().unwrap());
+    assert!(input(json!({})).sessions_requested(&request));
+    request.set_uri(
+        "/api/runtime-console/overview?include_sessions=false"
+            .parse()
+            .unwrap(),
+    );
+    assert!(!input(json!({})).sessions_requested(&request));
+    assert!(input(json!({"include_sessions":true})).sessions_requested(&request));
+    request.set_uri(
+        "/api/runtime-console/overview?include_sessions=true"
+            .parse()
+            .unwrap(),
+    );
+    assert!(!input(json!({"include_sessions":false})).sessions_requested(&request));
+}
+
 async fn fleet_test_row(runtime: &ToolRuntime, client_id: &str) -> RunnerInventoryRow {
     register_project(runtime, client_id, "project", "/private/project", None).await;
     runtime
@@ -445,6 +466,10 @@ async fn runtime_home_primary_skips_session_hydration_but_keeps_visibility_and_p
     assert_eq!(full.detail_level, "full");
     assert_eq!(full.recent_sessions.sessions.len(), 1);
     assert_eq!(full.workflow_sessions.projects_scanned, 1);
+    assert_eq!(primary.projects_available, full.projects_available);
+    assert_eq!(primary.projects_truncated, full.projects_truncated);
+    assert_eq!(primary.visible_projects, full.visible_projects);
+    assert_eq!(primary.projects[0].id, full.projects[0].id);
 }
 
 #[tokio::test]

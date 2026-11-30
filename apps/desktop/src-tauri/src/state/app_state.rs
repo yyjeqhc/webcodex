@@ -44,6 +44,14 @@ impl AppState {
     }
 
     pub fn get_state(&self) -> DesktopStateSnapshot {
+        let mut snapshot = self.runtime_state();
+        snapshot.environment_setup = environment_invitation::setup_snapshot(&snapshot);
+        snapshot.powershell_runtime = crate::platform::powershell_runtime_snapshot();
+        snapshot
+    }
+
+    /// Runtime state for native observers. The full UI refreshes setup and shell details.
+    pub(crate) fn runtime_state(&self) -> DesktopStateSnapshot {
         let mut snapshot = self
             .published
             .read()
@@ -89,7 +97,6 @@ impl AppState {
                 snapshot.runtime_error = Some(error);
             }
         }
-        snapshot.environment_setup = environment_invitation::setup_snapshot(&snapshot);
         snapshot.activity_sequence = self.activity.latest_sequence();
         if snapshot.persistent_environment.is_none()
             && snapshot.openai_tunnel_config.source
@@ -99,7 +106,6 @@ impl AppState {
             snapshot.openai_tunnel_configured = snapshot.openai_tunnel_config.is_configured();
         }
         snapshot.regular_tunnel_available = true;
-        snapshot.powershell_runtime = crate::platform::powershell_runtime_snapshot();
         snapshot
     }
 

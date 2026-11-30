@@ -252,7 +252,7 @@ pub fn start_background_observer(app: &AppHandle) {
                 continue;
             }
             let state = app.state::<AppState>();
-            let mut snapshot = state.get_state();
+            let mut snapshot = state.runtime_state();
             if should_refresh_persistent_status(&snapshot) {
                 if let Ok(fresh) = state.refresh_runtime_status().await {
                     snapshot = fresh;
@@ -278,7 +278,7 @@ pub fn start_computer_observer(app: &AppHandle) {
             {
                 break;
             }
-            let snapshot = app.state::<AppState>().get_state();
+            let snapshot = app.state::<AppState>().runtime_state();
             let cache = app.state::<TrayPresentationCache>();
             let _io = cache.computer_io.lock().await;
             let observed =
@@ -286,7 +286,7 @@ pub fn start_computer_observer(app: &AppHandle) {
                     .await
                     .ok()
                     .flatten();
-            let snapshot = app.state::<AppState>().get_state();
+            let snapshot = app.state::<AppState>().runtime_state();
             let observed = observed.filter(|observation| observation.matches(&snapshot));
             let edge_activity = observed.as_ref().is_some_and(|observation| {
                 observation.state.controlling

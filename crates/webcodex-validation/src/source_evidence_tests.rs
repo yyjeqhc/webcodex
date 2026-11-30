@@ -105,3 +105,160 @@ fn evidence_source_unproven_does_not_turn_terminal_failure_into_unknown_outcome(
     );
     assert_eq!(result["current_evidence"]["status"], "failed");
 }
+
+#[test]
+fn required_project_validation_uncrossed_proves_execution_not_freshness() {
+    use crate::{required_project_validation_evidence, RequiredValidationStatus};
+    use webcodex_core::project_validation::{ProjectValidationAction, ProjectValidationAdapter};
+    let project = "agent:eval:demo";
+    let store = SessionStore::default();
+    let session = store.start_session(Some(project.into()), None);
+    let summary = store.summary(&session.session_id, Some(50)).unwrap();
+    let required = |summary: &sessions::SessionSummary| {
+        required_project_validation_evidence(
+            summary,
+            ProjectValidationAdapter::Rust,
+            ProjectValidationAction::Check,
+            None,
+        )
+    };
+    assert_eq!(required(&summary), RequiredValidationStatus::Missing);
+    let input = session_log_arguments_for_tool_request(
+        "project_validate",
+        &json!({
+            "project": project, "cwd": ".", "action": "check", "adapter": "rust"
+        }),
+    );
+    record_finished_tool(
+        &store,
+        &session.session_id,
+        "project_validate",
+        input,
+        true,
+        json!({
+            "exit_code": 0, "execution_state": "completed", "cwd": ".",
+            "backend": "rust", "action": "check", "adapter": "cargo_check",
+            "validation_target_id": "target:0123456789abcdef01234567",
+            "stdout_tail": "", "stderr_tail": "",
+            "source_state": ValidationSourceState::observe(Some(&marker(1)), Some(&marker(1)))
+        }),
+    );
+    let summary = store.summary(&session.session_id, Some(50)).unwrap();
+    assert_eq!(required(&summary), RequiredValidationStatus::Satisfied);
+    assert_eq!(
+        ValidationReport::from_events(&summary, &summary.events, 0)
+            .facts()
+            .current_status(),
+        Some(ValidationStatus::Unproven)
+    );
+}
+
+#[test]
+fn required_test_evidence_rejects_partial_or_uncertain_validation() {
+    use crate::{required_project_validation_evidence, RequiredValidationStatus as Status};
+    use webcodex_core::project_validation::{ProjectValidationAction, ProjectValidationAdapter};
+    let project = "agent:eval:demo";
+    let good_source = json!(ValidationSourceState::observe(
+        Some(&marker(1)),
+        Some(&marker(1))
+    ));
+    let cases = [
+        (json!({}), good_source.clone(), 3, true, Status::Satisfied),
+        (
+            json!({}),
+            good_source.clone(),
+            1,
+            true,
+            Status::InsufficientTestCount,
+        ),
+        (
+            json!({}),
+            good_source.clone(),
+            0,
+            true,
+            Status::InsufficientTestCount,
+        ),
+        (
+            json!({}),
+            json!(ValidationSourceState::default()),
+            3,
+            true,
+            Status::UnknownFence,
+        ),
+        (
+            json!({}),
+            json!(ValidationSourceState::observe(
+                Some(&marker(1)),
+                Some(&marker(2))
+            )),
+            3,
+            true,
+            Status::Stale,
+        ),
+        (json!({}), good_source.clone(), 3, false, Status::Failed),
+        (
+            json!({"cwd":"nested"}),
+            good_source.clone(),
+            3,
+            true,
+            Status::Missing,
+        ),
+        (
+            json!({"adapter":"auto"}),
+            good_source.clone(),
+            3,
+            true,
+            Status::Missing,
+        ),
+        (
+            json!({"packages":["one"]}),
+            good_source.clone(),
+            3,
+            true,
+            Status::Missing,
+        ),
+        (
+            json!({"filter":"one"}),
+            good_source.clone(),
+            3,
+            true,
+            Status::Missing,
+        ),
+    ];
+    for (extra, source, count, success, expected) in cases {
+        let store = SessionStore::default();
+        let session = store.start_session(Some(project.into()), None);
+        let mut request = json!({"project":project,"cwd":".","action":"test","adapter":"rust"});
+        request
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let input = session_log_arguments_for_tool_request("project_validate", &request);
+        record_finished_tool(
+            &store,
+            &session.session_id,
+            "project_validate",
+            input,
+            success,
+            json!({
+                "exit_code": if success {0} else {1}, "execution_state":"completed", "cwd":".",
+                "backend":"rust", "action":"test", "adapter":"cargo_test",
+                "validation_target_id":"target:0123456789abcdef01234567",
+                "stdout_tail":"", "stderr_tail":"",
+                "tests_detected":true, "tests_run_count":count, "tests_passed":count,
+                "tests_failed":0, "zero_tests_run":count == 0, "source_state":source
+            }),
+        );
+        let summary = store.summary(&session.session_id, Some(50)).unwrap();
+        assert_eq!(
+            required_project_validation_evidence(
+                &summary,
+                ProjectValidationAdapter::Rust,
+                ProjectValidationAction::Test,
+                Some(2)
+            ),
+            expected,
+            "{request}"
+        );
+    }
+}

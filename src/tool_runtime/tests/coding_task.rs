@@ -1364,6 +1364,86 @@ async fn finish_coding_task_emits_one_parser_ready_changes_presentation_in_full_
 }
 
 #[tokio::test]
+async fn quality_policy_blocks_finish_even_when_validation_summary_is_omitted() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_git_repo(tmp.path());
+    commit_file(tmp.path(), "README.md", "base\n", "base");
+    let client = "coding-finish-quality";
+    let canonical = format!("agent:{client}:demo");
+    let root = format!("wc_projroot_{}", "a".repeat(64));
+    let policies = crate::project_quality_policy::ProjectQualityPolicies::from_json(
+        &serde_json::to_vec(&json!({"projects":[{
+            "project":canonical,"expected_root_fingerprint":root,
+            "adapter":"rust","required":{"check":true}
+        }]}))
+        .unwrap(),
+    )
+    .unwrap();
+    let runtime = test_runtime().with_project_quality_policies(policies);
+    let auth = auth_context(None, true);
+    let project =
+        register_runner_project_at_path_with_auth(&runtime, client, "demo", tmp.path(), &auth)
+            .await;
+    assert_eq!(project, canonical);
+    let mut row =
+        named_registered_project(client, "demo", "demo", &tmp.path().to_string_lossy(), 1);
+    row.root_fingerprint = Some(root);
+    crate::test_support::apply_project_inventory_snapshot(
+        &runtime.runner_registry,
+        client,
+        "inst",
+        vec![row],
+    )
+    .await;
+    let start =
+        work_on_project_serviced(&runtime, client, &project, "quality closeout", &auth).await;
+    assert!(start.success, "{:?}", start.error);
+    let session_id = start.output["session_id"].as_str().unwrap().to_string();
+    for summary_only in [false, true] {
+        let task = tokio::spawn({
+            let runtime = runtime.clone();
+            let project = project.clone();
+            let session_id = session_id.clone();
+            let auth = auth.clone();
+            async move {
+                runtime
+                    .dispatch_with_auth(
+                        ToolCall::FinishCodingTask {
+                            outputs: vec![],
+                            project,
+                            session_id,
+                            summary_only,
+                            include_diff: Some(false),
+                            include_workspace: None,
+                            include_hygiene: Some(true),
+                            include_handoff: Some(false),
+                            include_validation_summary: Some(false),
+                        },
+                        Some(&auth),
+                    )
+                    .await
+            }
+        });
+        service_agent_task_until_finished(&runtime, client, &task, "quality gate").await;
+        let result = task.await.unwrap();
+        assert!(result.success, "{:?}", result.error);
+        assert_eq!(
+            result.output["task_outcome"]["blocking"], true,
+            "{}",
+            result.output
+        );
+        assert!(
+            result.output["task_outcome"]["blocking_reasons"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("required_validation_missing")),
+            "{}",
+            result.output
+        );
+    }
+}
+
+#[tokio::test]
 async fn finish_coding_task_blocking_closeout_does_not_seal_final_changes() {
     let tmp = tempfile::tempdir().unwrap();
     init_git_repo(tmp.path());

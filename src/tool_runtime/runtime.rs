@@ -122,6 +122,9 @@ pub struct ToolRuntime {
     pub(crate) deployment_mcp_host_policy: crate::mcp_host::McpHostRuntimePolicy,
     /// Immutable deployment recommendation/interaction snapshot; never admission.
     pub(crate) model_workflow_policy: crate::model_workflow::ModelWorkflowPolicy,
+    /// Immutable, operator-configured managed closeout requirements.
+    pub(crate) project_quality_policies: Arc<crate::project_quality_policy::ProjectQualityPolicies>,
+
     #[cfg(feature = "workspace-checkpoints")]
     pub(crate) checkpoint_store: checkpoint::CheckpointStore,
     pub(crate) sessions: sessions::SessionStore,
@@ -237,6 +240,8 @@ impl ToolRuntime {
             mcp_host_profile_source: crate::mcp_host::McpHostPolicySource::Deployment,
             deployment_mcp_host_policy: crate::mcp_host::McpHostRuntimePolicy::default(),
             model_workflow_policy: crate::model_workflow::ModelWorkflowPolicy::default(),
+            project_quality_policies: Arc::default(),
+
             #[cfg(feature = "workspace-checkpoints")]
             checkpoint_store: checkpoint::CheckpointStore::default(),
             sessions: sessions::SessionStore::default(),
@@ -294,6 +299,14 @@ impl ToolRuntime {
     /// Attach a durable workspace-activity recorder (server wiring).
     pub fn with_activity_recorder(mut self, recorder: Arc<dyn ActivityRecorder>) -> Self {
         self.activity = recorder;
+        self
+    }
+
+    pub(crate) fn with_project_quality_policies(
+        mut self,
+        policies: crate::project_quality_policy::ProjectQualityPolicies,
+    ) -> Self {
+        self.project_quality_policies = Arc::new(policies);
         self
     }
 

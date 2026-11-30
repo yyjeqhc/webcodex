@@ -459,6 +459,32 @@ pub fn current_validation_evidence_for_session(
     current_validation_evidence_for_events(summary, &summary.events, limit).projection()
 }
 
+#[path = "required_evidence.rs"]
+mod required_evidence;
+pub use required_evidence::{required_project_validation_evidence, RequiredValidationStatus};
+
+fn latest_material_workspace_change(
+    summary: &SessionSummary,
+    attempt_start: usize,
+) -> Option<usize> {
+    let canonical_finished_ids = canonical_tool_call_finished_events(&summary.events)
+        .into_iter()
+        .map(|event| event.event_id.as_str())
+        .collect::<HashSet<_>>();
+    summary
+        .events
+        .iter()
+        .enumerate()
+        .skip(attempt_start)
+        .filter(|(_, event)| {
+            event.kind != "tool_call_finished"
+                || canonical_finished_ids.contains(event.event_id.as_str())
+        })
+        .filter(|(_, event)| material_workspace_content_change(event))
+        .map(|(index, _)| index)
+        .next_back()
+}
+
 fn current_validation_evidence_for_events(
     summary: &SessionSummary,
     events: &[SessionEvent],
@@ -476,22 +502,7 @@ fn current_validation_evidence_for_events(
     // Ledger ordering selects candidates in this attempt, NOT current source
     // proof. A source fence can reject a candidate, but v1 cannot rule out
     // external/other-Control writes even when no canonical mutation crossed it.
-    let canonical_finished_ids = canonical_tool_call_finished_events(&summary.events)
-        .into_iter()
-        .map(|event| event.event_id.as_str())
-        .collect::<HashSet<_>>();
-    let reset_index = summary
-        .events
-        .iter()
-        .enumerate()
-        .skip(attempt.attempt_start)
-        .filter(|(_, event)| {
-            event.kind != "tool_call_finished"
-                || canonical_finished_ids.contains(event.event_id.as_str())
-        })
-        .filter(|(_, event)| material_workspace_content_change(event))
-        .map(|(index, _)| index)
-        .next_back();
+    let reset_index = latest_material_workspace_change(summary, attempt.attempt_start);
     let effective_boundary_index = reset_index.or(attempt.boundary_event_index);
 
     let validation_records = extract_validation_event_records(events);

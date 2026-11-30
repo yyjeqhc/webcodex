@@ -21,6 +21,8 @@ mod audit_http;
 mod auth;
 mod client_window;
 mod config;
+mod project_quality_policy;
+
 mod console_web;
 mod db;
 pub(crate) use webcodex_core::job_observation;
@@ -292,6 +294,9 @@ pub async fn run_server_with_shutdown(
         .with_timing_overrides(mcp_host_timing);
     let model_workflow_policy =
         model_workflow::ModelWorkflowPolicy::from_env().map_err(std::io::Error::other)?;
+    let project_quality_policies = project_quality_policy::ProjectQualityPolicies::from_env()
+        .map_err(std::io::Error::other)?;
+
     let (acceptor, listener_mode, listener_addr) = server_listener::server_acceptor(&config.addr)
         .await
         .map_err(std::io::Error::other)?;
@@ -389,6 +394,7 @@ explicitly allow remote shared-key auth."
         tool_runtime::ToolRuntime::new(runner_registry.clone(), runtime_info.clone())
             .with_mcp_host_policy(mcp_host_policy)
             .with_model_workflow_policy(model_workflow_policy)
+            .with_project_quality_policies(project_quality_policies)
             .with_window_activity_database(db.clone())
             .with_memory_database(db.clone())
             .with_project_reference_database(db.clone())

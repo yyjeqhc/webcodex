@@ -72,11 +72,63 @@ impl CloseoutSessionEvidence {
             },
             failures: self.failures.facts(),
             review_evidence_total: self.review.total,
+            quality_policy_error: None,
+            required_validation: Vec::new(),
         }
     }
 }
 
 impl ToolRuntime {
+    /// Populate typed closeout facts for a configured Project. No tests are
+    /// started here and no model-facing presentation is treated as evidence.
+    pub(crate) fn apply_project_quality_requirements(
+        &self,
+        facts: &mut CloseoutFacts,
+        project: &str,
+        root_fingerprint: Option<&str>,
+        summary: &SessionSummary,
+        snapshot_changed: bool,
+    ) {
+        use super::closeout_facts::RequiredValidationFact;
+        use webcodex_core::project_validation::ProjectValidationAction;
+        use webcodex_validation::required_project_validation_evidence;
+        let Some(policy) = self.project_quality_policies.get(project) else {
+            return;
+        };
+        if root_fingerprint != Some(policy.expected_root_fingerprint.as_str())
+            || summary.project.as_deref() != Some(project)
+        {
+            facts.quality_policy_error = Some("required_validation_project_identity_unavailable");
+            return;
+        }
+        if snapshot_changed {
+            facts.quality_policy_error = Some("required_validation_snapshot_changed");
+            return;
+        }
+        // Reobserve the existing source fence as late as the canonical decision.
+        // This only detects observed mutations, not arbitrary external writes.
+        let summary = self.refresh_validation_source_summary(summary);
+        let mut require = |action, min_tests| {
+            facts.required_validation.push(RequiredValidationFact {
+                action,
+                adapter: policy.adapter,
+                min_tests,
+                status: required_project_validation_evidence(
+                    &summary,
+                    policy.adapter,
+                    action,
+                    min_tests,
+                ),
+            });
+        };
+        if policy.required.check {
+            require(ProjectValidationAction::Check, None);
+        }
+        if let Some(test) = &policy.required.test {
+            require(ProjectValidationAction::Test, Some(test.min_tests));
+        }
+    }
+
     pub(crate) async fn collect_closeout_session_evidence(
         &self,
         summary: &SessionSummary,

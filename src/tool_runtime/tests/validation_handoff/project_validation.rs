@@ -662,6 +662,61 @@ async fn project_validation_rejects_test_policy_on_non_test_before_planning() {
 }
 
 #[tokio::test]
+async fn quality_policy_accepts_materialized_project_validation_job_but_not_unknown_fence() {
+    use webcodex_validation::{required_project_validation_evidence, RequiredValidationStatus};
+    for external_writer in [false, true] {
+        let runtime = setup(1).await;
+        let project = agent_test_project_id("project-validation");
+        let session = runtime.sessions.start_session(Some(project.clone()), None);
+        let writer = external_writer.then(|| runtime.validation_sources.begin(&project).unwrap());
+        let task = tokio::spawn({
+            let runtime = runtime.clone();
+            let id = session.session_id.clone();
+            async move {
+                let mut request = call(ProjectValidationAction::Test, Some(id));
+                if let ToolCall::ProjectValidate { adapter, .. } = &mut request {
+                    *adapter = Some(ProjectValidationAdapter::Rust);
+                }
+                runtime
+                    .dispatch_with_auth(request, Some(&auth_context(None, true)))
+                    .await
+            }
+        });
+        let (request, job_id) = reply_plan(&runtime, "rust", ProjectValidationAction::Test).await;
+        let pending = task.await.unwrap();
+        assert_eq!(pending.output["execution_state"], "pending");
+        runtime.runner_registry.update_job(cargo_test_update(
+            "project-validation", &request.request_id, &job_id, "completed",
+            "running 2 tests\ntest one ... ok\ntest two ... ok\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n",
+            "", Some(0), completed_progress(), true,
+        )).await.unwrap();
+        let summary = runtime.sessions.summary(&session.session_id, None).unwrap();
+        let _ = runtime
+            .validation_summary_for_session_with_jobs(&summary, 50, Some(&auth_context(None, true)))
+            .await;
+        let reconciled = runtime.refresh_validation_source_summary(
+            &runtime.sessions.summary(&session.session_id, None).unwrap(),
+        );
+        assert_eq!(
+            required_project_validation_evidence(
+                &reconciled,
+                ProjectValidationAdapter::Rust,
+                ProjectValidationAction::Test,
+                Some(2)
+            ),
+            if external_writer {
+                RequiredValidationStatus::UnknownFence
+            } else {
+                RequiredValidationStatus::Satisfied
+            },
+            "{:?}",
+            reconciled.events
+        );
+        drop(writer);
+    }
+}
+
+#[tokio::test]
 async fn project_validation_readonly_adapters_preserve_source_fence_through_handoff() {
     for (backend, action, adapter, stdout) in [
         ("rust", ProjectValidationAction::FormatCheck, "cargo_fmt", ""),

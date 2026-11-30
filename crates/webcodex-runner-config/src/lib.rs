@@ -348,6 +348,7 @@ pub fn generated_runner_config_toml(opts: &RunnerInitOptions) -> Result<String, 
             skill_runtime: false,
             // Trusted Skill resource execution is implemented by the running binary
             // and must not be inferred from static generated config.
+            skill_resource_metadata: false,
             skill_resource_execution: false,
             skill_management: false,
             // Browser availability is a process-local executable/runtime fact.

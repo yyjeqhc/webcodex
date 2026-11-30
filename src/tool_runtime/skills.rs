@@ -7,7 +7,7 @@ use super::startup_catalog::{StartupSkillEntry, StartupSkillsCatalog};
 use super::{ExecutionPurpose, SuggestedToolCall, ToolResult, ToolRuntime};
 use crate::auth::AuthContext;
 use crate::json_measurement::serialized_json_len;
-use crate::runner_http::{EnqueueRunnerSkillError, RunnerFeature};
+use crate::runner_http::EnqueueRunnerSkillError;
 use crate::runner_protocol::{ShellFileOpRequest, ShellRunResponse};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -18,7 +18,8 @@ use std::time::{Duration, Instant};
 use unicase::UniCase;
 use webcodex_core::runner_skill::{
     RunnerSkillDescriptor, RunnerSkillExecutionRequest, RunnerSkillListResponse,
-    RunnerSkillReadResponse, RunnerSkillRequest, RunnerSkillResolveResponse, RunnerSkillSource,
+    RunnerSkillReadResponse, RunnerSkillRequest, RunnerSkillResolveResponse,
+    RunnerSkillResourceMetadata, RunnerSkillSource,
 };
 use webcodex_core::skill_metadata::parse_skill_metadata;
 pub(crate) use webcodex_core::skill_metadata::{
@@ -309,11 +310,7 @@ impl ToolRuntime {
             .get_runner_semantic_view_checked_for_auth(&client_id, access.as_ref())
             .await
             .map_err(|_| unavailable_kind.to_string())?;
-        let required = if management {
-            RunnerFeature::SkillManagement
-        } else {
-            RunnerFeature::SkillRuntime
-        };
+        let required = operation.required_capability();
         if !view.supports(required) {
             return if optional_if_unsupported {
                 Ok(None)
@@ -610,6 +607,151 @@ impl ToolRuntime {
         Ok(candidate)
     }
 
+    async fn runner_skill_resource_response<T: serde::de::DeserializeOwned>(
+        &self,
+        project: &ResolvedProject,
+        auth: Option<&AuthContext>,
+        operation: RunnerSkillRequest,
+        optional_if_unsupported: bool,
+        validate: impl FnOnce(&T) -> Result<(), &'static str>,
+    ) -> Result<Option<T>, String> {
+        let started = Instant::now();
+        let Some(response) = self
+            .runner_skill_request(
+                project,
+                auth,
+                operation,
+                optional_if_unsupported,
+                Some(SkillSourceMetricOperation::ResourceRead),
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        let observe = |outcome| {
+            observe_skill_source_request(
+                self.metrics.as_ref(),
+                SkillSourceMetricSource::RunnerLocal,
+                SkillSourceMetricOperation::ResourceRead,
+                started,
+                Some(&response),
+                outcome,
+                None,
+            )
+        };
+        if response.exit_code != Some(0) || response.error.is_some() {
+            observe(SkillSourceMetricOutcomeClass::RunnerError);
+            return Err(stable_runner_skill_read_error(response.error.as_deref()).to_string());
+        }
+        let Some(parsed) = serde_json::from_str(response.stdout.as_deref().unwrap_or_default())
+            .ok()
+            .filter(|value| validate(value).is_ok())
+        else {
+            observe(SkillSourceMetricOutcomeClass::InvalidResponse);
+            return Err("skill_catalog_unavailable".to_string());
+        };
+        observe(SkillSourceMetricOutcomeClass::Success);
+        Ok(Some(parsed))
+    }
+
+    async fn runner_skill_page(
+        &self,
+        project: &ResolvedProject,
+        auth: Option<&AuthContext>,
+        resolved: &RunnerSkillDescriptor,
+        path: &str,
+        start_line: usize,
+        limit: usize,
+        expected_package_revision: Option<&str>,
+        user_expected_definition_revision: Option<&str>,
+    ) -> Result<RunnerSkillReadResponse, String> {
+        let source = resolved.source();
+        let expected_definition_revision = match source {
+            RunnerSkillSource::Configured => Some(resolved.definition_revision()),
+            RunnerSkillSource::Managed => user_expected_definition_revision,
+        };
+        self.runner_skill_resource_response(
+            project,
+            auth,
+            RunnerSkillRequest::Read {
+                skill_id: resolved.skill_id().to_string(),
+                expected_source: source,
+                path: path.to_string(),
+                start_line,
+                limit,
+                expected_definition_revision: expected_definition_revision.map(str::to_string),
+                expected_package_revision: expected_package_revision.map(str::to_string),
+            },
+            false,
+            |read: &RunnerSkillReadResponse| {
+                read.validate_for_request(resolved.skill_id(), source, path, start_line, limit)?;
+                if expected_definition_revision
+                    .is_some_and(|revision| read.skill.definition_revision() != revision)
+                    || expected_package_revision
+                        .is_some_and(|revision| read.skill.package_revision() != Some(revision))
+                {
+                    return Err("Runner Skill read revision mismatch");
+                }
+                Ok(())
+            },
+        )
+        .await?
+        .ok_or_else(|| "skill_catalog_unavailable".to_string())
+    }
+
+    async fn skill_execution_resource_digest(
+        &self,
+        project: &ResolvedProject,
+        auth: Option<&AuthContext>,
+        resolved: &RunnerSkillDescriptor,
+        path: &str,
+        definition_revision: &str,
+        package_revision: Option<&str>,
+    ) -> Result<(RunnerSkillDescriptor, String), String> {
+        let skill_id = resolved.skill_id();
+        let source = resolved.source();
+        let metadata = self
+            .runner_skill_resource_response(
+                project,
+                auth,
+                RunnerSkillRequest::ResourceMetadata {
+                    skill_id: skill_id.to_string(),
+                    expected_source: source,
+                    path: path.to_string(),
+                    expected_definition_revision: definition_revision.to_string(),
+                    expected_package_revision: package_revision.map(str::to_string),
+                },
+                true,
+                |metadata: &RunnerSkillResourceMetadata| {
+                    metadata.validate_for_request(
+                        skill_id,
+                        source,
+                        path,
+                        definition_revision,
+                        package_revision,
+                    )
+                },
+            )
+            .await?;
+        if let Some(metadata) = metadata {
+            return Ok((metadata.skill, metadata.sha256));
+        }
+        // Published v0.5.1 Runners include the bounded full-file SHA in every read page.
+        let page = self
+            .runner_skill_page(
+                project,
+                auth,
+                resolved,
+                path,
+                1,
+                1,
+                package_revision,
+                Some(definition_revision),
+            )
+            .await?;
+        Ok((page.skill, page.sha256))
+    }
+
     async fn read_runner_skill(
         &self,
         project: &ResolvedProject,
@@ -623,108 +765,29 @@ impl ToolRuntime {
         expected_resource_sha256: Option<&str>,
     ) -> ToolResult {
         let skill_id = resolved.skill_id();
-        let source = resolved.source();
-        let (expected_package_revision, expected_definition_revision) = match source {
-            RunnerSkillSource::Configured => {
-                (None, Some(resolved.definition_revision().to_string()))
-            }
-            RunnerSkillSource::Managed => (
-                user_expected_package_revision.map(str::to_string),
-                user_expected_definition_revision.map(str::to_string),
-            ),
-        };
-        let observation_started = Instant::now();
-        let response = match self
-            .runner_skill_request(
+        let read = match self
+            .runner_skill_page(
                 project,
                 auth,
-                RunnerSkillRequest::Read {
-                    skill_id: skill_id.to_string(),
-                    expected_source: source,
-                    path: path.to_string(),
-                    start_line,
-                    limit,
-                    expected_package_revision,
-                    expected_definition_revision,
-                },
-                false,
-                Some(SkillSourceMetricOperation::ResourceRead),
+                resolved,
+                path,
+                start_line,
+                limit,
+                user_expected_package_revision,
+                user_expected_definition_revision,
             )
             .await
         {
-            Ok(Some(response)) => response,
-            Ok(None) => {
-                return skill_error("skill_catalog_unavailable", &project.resolved_id, None)
-            }
+            Ok(read) => read,
             Err(kind) => {
                 return skill_error_dynamic(
                     &kind,
                     &project.resolved_id,
-                    Some(json!({"skill_id": skill_id})),
+                    Some(json!({"skill_id": skill_id, "skill_path": path})),
                     false,
                 )
             }
         };
-        if response.exit_code != Some(0) || response.error.is_some() {
-            observe_skill_source_request(
-                self.metrics.as_ref(),
-                SkillSourceMetricSource::RunnerLocal,
-                SkillSourceMetricOperation::ResourceRead,
-                observation_started,
-                Some(&response),
-                SkillSourceMetricOutcomeClass::RunnerError,
-                None,
-            );
-            let kind = stable_runner_skill_read_error(response.error.as_deref());
-            return skill_error_dynamic(
-                kind,
-                &project.resolved_id,
-                Some(json!({"skill_id": skill_id, "skill_path": path})),
-                false,
-            );
-        }
-        let read: RunnerSkillReadResponse =
-            match serde_json::from_str(response.stdout.as_deref().unwrap_or_default()) {
-                Ok(read) => read,
-                Err(_) => {
-                    observe_skill_source_request(
-                        self.metrics.as_ref(),
-                        SkillSourceMetricSource::RunnerLocal,
-                        SkillSourceMetricOperation::ResourceRead,
-                        observation_started,
-                        Some(&response),
-                        SkillSourceMetricOutcomeClass::InvalidResponse,
-                        None,
-                    );
-                    return skill_error("skill_catalog_unavailable", &project.resolved_id, None);
-                }
-            };
-        if read
-            .validate_for_request(skill_id, source, path, start_line, limit)
-            .is_err()
-            || (source == RunnerSkillSource::Configured
-                && read.skill.definition_revision() != resolved.definition_revision())
-        {
-            observe_skill_source_request(
-                self.metrics.as_ref(),
-                SkillSourceMetricSource::RunnerLocal,
-                SkillSourceMetricOperation::ResourceRead,
-                observation_started,
-                Some(&response),
-                SkillSourceMetricOutcomeClass::InvalidResponse,
-                None,
-            );
-            return skill_error("skill_catalog_unavailable", &project.resolved_id, None);
-        }
-        observe_skill_source_request(
-            self.metrics.as_ref(),
-            SkillSourceMetricSource::RunnerLocal,
-            SkillSourceMetricOperation::ResourceRead,
-            observation_started,
-            Some(&response),
-            SkillSourceMetricOutcomeClass::Success,
-            None,
-        );
         if expected_resource_sha256.is_some_and(|expected| expected != read.sha256) {
             return skill_error(
                 "skill_resource_changed",
@@ -732,37 +795,14 @@ impl ToolRuntime {
                 Some(json!({"skill_id": skill_id, "skill_path": path})),
             );
         }
-        let (name, package_revision, definition_revision, trust) = match &read.skill {
-            RunnerSkillDescriptor::Configured {
-                name,
-                definition_revision,
-                ..
-            } => (
-                name.clone(),
-                None,
-                definition_revision.clone(),
-                "operator_configured_guidance",
-            ),
-            RunnerSkillDescriptor::Managed {
-                name,
-                package_revision,
-                definition_revision,
-                ..
-            } => (
-                name.clone(),
-                Some(package_revision.clone()),
-                definition_revision.clone(),
-                "operator_installed_guidance",
-            ),
-        };
         let mut output = json!({
             "project": project.resolved_id,
             "skill_id": skill_id,
-            "name": name,
+            "name": read.skill.name(),
             "source_scope": "runner",
-            "trust": trust,
-            "package_revision": package_revision,
-            "definition_revision": definition_revision,
+            "trust": runner_skill_trust(read.skill.source()),
+            "package_revision": read.skill.package_revision(),
+            "definition_revision": read.skill.definition_revision(),
             "skill_path": read.path,
             "sha256": read.sha256,
             "text": read.text,
@@ -820,6 +860,7 @@ impl ToolRuntime {
                 if !seen_ids.insert(skill.skill_id().to_string()) {
                     return Err("skills_catalog_unavailable");
                 }
+                let trust = runner_skill_trust(skill.source());
                 let (descriptor, order_key) = match skill {
                     RunnerSkillDescriptor::Configured {
                         skill_id,
@@ -837,7 +878,7 @@ impl ToolRuntime {
                                 definition_revision,
                                 package_revision: None,
                                 source_scope: "runner",
-                                trust: "operator_configured_guidance",
+                                trust,
                                 name_conflict: false,
                             },
                             order_key,
@@ -860,7 +901,7 @@ impl ToolRuntime {
                                 definition_revision,
                                 package_revision: Some(package_revision),
                                 source_scope: "runner",
-                                trust: "operator_installed_guidance",
+                                trust,
                                 name_conflict: false,
                             },
                             skill_key,
@@ -1037,60 +1078,41 @@ impl ToolRuntime {
             RunnerSkillSource::Managed => {}
         }
 
-        let read = self
-            .read_runner_skill(
+        let (skill, resource_sha256) = match self
+            .skill_execution_resource_digest(
                 project,
                 auth,
                 &resolved,
                 &resource_path,
-                1,
-                MAX_SKILL_READ_LINES,
+                &expected_definition_revision,
                 expected_package_revision.as_deref(),
-                Some(&expected_definition_revision),
-                None,
             )
-            .await;
-        if !read.success {
-            let kind = read
-                .output
-                .get("error_kind")
-                .and_then(Value::as_str)
-                .unwrap_or("skill_resource_unavailable")
-                .to_string();
-            return skill_execution_error(
-                &kind,
-                Some(json!({"skill_id": skill_id, "skill_path": resource_path})),
-            );
-        }
-        let Some(read_output) = read.output.as_object() else {
-            return skill_execution_error("skill_resource_unavailable", None);
-        };
-        if read_output.get("has_more").and_then(Value::as_bool) == Some(true) {
-            return skill_execution_error(
-                "skill_resource_too_large_for_execution",
-                Some(json!({"skill_id": skill_id, "skill_path": resource_path})),
-            );
-        }
-        let Some(resource_sha256) = read_output.get("sha256").and_then(Value::as_str) else {
-            return skill_execution_error("skill_resource_unavailable", None);
+            .await
+        {
+            Ok(resource) => resource,
+            Err(kind) => {
+                return skill_execution_error(
+                    &kind,
+                    Some(json!({"skill_id": skill_id, "skill_path": resource_path})),
+                )
+            }
         };
         let metadata = json!({
             "skill_id": skill_id,
-            "skill_name": read_output.get("name").cloned().unwrap_or(Value::Null),
+            "skill_name": skill.name(),
             "skill_path": resource_path,
-            "skill_sha256": read_output.get("sha256").cloned().unwrap_or(Value::Null),
-            "skill_trust": read_output.get("trust").cloned().unwrap_or(Value::Null),
-            "skill_definition_revision": read_output.get("definition_revision").cloned().unwrap_or(Value::Null),
-            "skill_package_revision": read_output.get("package_revision").cloned().unwrap_or(Value::Null),
+            "skill_sha256": resource_sha256,
+            "skill_trust": runner_skill_trust(skill.source()),
+            "skill_definition_revision": skill.definition_revision(),
+            "skill_package_revision": skill.package_revision(),
         });
-
         let execution_request = RunnerSkillExecutionRequest {
-            skill_id: resolved.skill_id().to_string(),
+            skill_id,
             expected_source: resolved.source(),
-            path: resource_path.clone(),
-            expected_definition_revision: expected_definition_revision.clone(),
-            expected_package_revision: expected_package_revision.clone(),
-            expected_resource_sha256: resource_sha256.to_string(),
+            path: resource_path,
+            expected_definition_revision,
+            expected_package_revision,
+            expected_resource_sha256: resource_sha256,
             args,
         };
         let mut result = self
@@ -2528,6 +2550,13 @@ fn stable_skill_store_error(error: Option<&str>) -> String {
         base.to_string()
     } else {
         "skill_store_unavailable".to_string()
+    }
+}
+
+fn runner_skill_trust(source: RunnerSkillSource) -> &'static str {
+    match source {
+        RunnerSkillSource::Configured => "operator_configured_guidance",
+        RunnerSkillSource::Managed => "operator_installed_guidance",
     }
 }
 

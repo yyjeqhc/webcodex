@@ -1,4 +1,5 @@
 use super::config::{configured_skill_root_identity, SkillsConfig};
+use super::runner_skills::{executable_resource_text, SkillResource};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fs::{self, File};
@@ -7,17 +8,14 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 use webcodex_core::runner_skill::{
     normalize_runner_skill_resource_path, RunnerSkillDescriptor, RunnerSkillExecutionRequest,
-    RunnerSkillReadResponse, RunnerSkillSource, MAX_RUNNER_SKILL_READ_TEXT_BYTES,
-    RUNNER_SKILL_RESPONSE_FORMAT,
+    RunnerSkillSource, MAX_RUNNER_SKILL_RESOURCE_BYTES,
 };
 use webcodex_core::skill_metadata::{parse_skill_metadata, MAX_SKILL_DEFINITION_BYTES};
-use webcodex_workspace::file_read_range;
 
 const SKILL_DEFINITION_FILE: &str = "SKILL.md";
 const MAX_SKILL_PACKAGE_NAME_BYTES: usize = 160;
 const MAX_CONFIGURED_SKILL_DIAGNOSTICS: usize = 8;
 const MAX_CONFIGURED_SKILL_PACKAGES: usize = 256;
-const MAX_CONFIGURED_SKILL_RESOURCE_FILE_BYTES: usize = 512 * 1024;
 const MAX_CONFIGURED_SKILL_ROOT_SCAN_ENTRIES: usize = 1024;
 
 #[derive(Debug)]
@@ -392,69 +390,28 @@ pub(super) fn prepare_execution_target(
     if request.expected_source != RunnerSkillSource::Configured {
         return Err("skill_source_changed".to_string());
     }
-    let path = normalize_runner_skill_resource_path(&request.path)
-        .map_err(|_| "skill_resource_path_invalid".to_string())?;
-    if webcodex_core::sensitive_paths::is_secret_path(&path) {
-        return Err("skill_sensitive_path".to_string());
-    }
-    let (skill, _scan_stats) = resolve_live_skill_by_id(config, &request.skill_id)?;
-    let skill = skill.ok_or_else(|| "skill_not_found".to_string())?;
-    if skill.descriptor.definition_revision() != request.expected_definition_revision {
-        return Err("skill_definition_changed".to_string());
-    }
-    let canonical_root = skill
-        .package_root
-        .parent()
-        .ok_or_else(|| "skill_resource_path_invalid".to_string())?;
-    let target = resolve_regular_package_file(
-        &skill.package_root,
-        canonical_root,
-        &path,
-        "skill_resource_not_found",
-        "skill_resource_path_invalid",
-    )
-    .map_err(str::to_string)?;
-    let bytes =
-        read_bounded(&target, MAX_RUNNER_SKILL_READ_TEXT_BYTES).map_err(|code| match code {
-            "too_large" => "skill_resource_too_large".to_string(),
-            "invalid_utf8" => "skill_resource_unsupported_encoding".to_string(),
-            _ => "skill_resource_unavailable".to_string(),
-        })?;
-    if sha256_hex(&bytes) != request.expected_resource_sha256 {
+    let (target, resource) = load_resource(
+        config,
+        &request.skill_id,
+        &request.path,
+        Some(&request.expected_definition_revision),
+    )?;
+    if sha256_hex(&resource.bytes) != request.expected_resource_sha256 {
         return Err("skill_resource_changed".to_string());
     }
-    let script =
-        String::from_utf8(bytes).map_err(|_| "skill_resource_unsupported_encoding".to_string())?;
-    if script.contains('\0') {
-        return Err("skill_resource_unsupported_encoding".to_string());
-    }
-    let definition_after = resolve_regular_package_file(
-        &skill.package_root,
-        canonical_root,
-        SKILL_DEFINITION_FILE,
-        "skill_definition_changed",
-        "skill_definition_changed",
-    )
-    .map_err(str::to_string)?;
-    let definition_after = read_bounded(&definition_after, MAX_SKILL_DEFINITION_BYTES)
-        .map_err(|_| "skill_definition_changed".to_string())?;
-    if sha256_hex(&definition_after) != request.expected_definition_revision {
-        return Err("skill_definition_changed".to_string());
-    }
+    let script = executable_resource_text(&resource.bytes)?.to_string();
     Ok(PreparedConfiguredSkillExecution {
         target_path: target,
         script,
     })
 }
 
-pub(super) fn read_resource(
+pub(super) fn load_resource(
     config: &SkillsConfig,
     skill_id: &str,
     requested_path: &str,
-    start_line: usize,
-    limit: usize,
     expected_definition_revision: Option<&str>,
-) -> Result<RunnerSkillReadResponse, String> {
+) -> Result<(PathBuf, SkillResource), String> {
     let path = normalize_runner_skill_resource_path(requested_path)
         .map_err(|_| "skill_resource_path_invalid".to_string())?;
     if webcodex_core::sensitive_paths::is_secret_path(&path) {
@@ -489,27 +446,13 @@ pub(super) fn read_resource(
     let max_file_bytes = if path == SKILL_DEFINITION_FILE {
         MAX_SKILL_DEFINITION_BYTES
     } else {
-        MAX_CONFIGURED_SKILL_RESOURCE_FILE_BYTES
+        MAX_RUNNER_SKILL_RESOURCE_BYTES
     };
     // Enforce the file bound on the bytes actually read, not a metadata
     // snapshot: configured resources can grow or be replaced between reads.
     let bytes = read_bounded(&target, max_file_bytes).map_err(|code| match code {
         "too_large" => "skill_resource_too_large".to_string(),
         "invalid_utf8" => "skill_resource_unsupported_encoding".to_string(),
-        _ => "skill_resource_unavailable".to_string(),
-    })?;
-    let range = file_read_range::EffectiveRange::new(Some(start_line), Some(limit));
-    let read = file_read_range::read_page_from_with_budget(
-        bytes.as_slice(),
-        range,
-        MAX_RUNNER_SKILL_READ_TEXT_BYTES,
-    )
-    .map_err(|error| match error.reason {
-        file_read_range::ReadFileReason::InvalidUtf8 => {
-            "skill_resource_unsupported_encoding".to_string()
-        }
-        file_read_range::ReadFileReason::NotFound => "skill_resource_not_found".to_string(),
-        file_read_range::ReadFileReason::RangeTooLarge => "skill_read_result_too_large".to_string(),
         _ => "skill_resource_unavailable".to_string(),
     })?;
     let definition_after = resolve_regular_package_file(
@@ -523,32 +466,19 @@ pub(super) fn read_resource(
     let definition_after = read_bounded(&definition_after, MAX_SKILL_DEFINITION_BYTES)
         .map_err(|_| "skill_definition_changed".to_string())?;
     if sha256_hex(&definition_after) != skill.descriptor.definition_revision()
-        || (path == SKILL_DEFINITION_FILE && read.sha256 != skill.descriptor.definition_revision())
+        || (path == SKILL_DEFINITION_FILE
+            && sha256_hex(&bytes) != skill.descriptor.definition_revision())
     {
         return Err("skill_definition_changed".to_string());
     }
-    let response = RunnerSkillReadResponse {
-        format: RUNNER_SKILL_RESPONSE_FORMAT.to_string(),
-        skill: skill.descriptor,
-        path: path.clone(),
-        sha256: read.sha256,
-        text: read.content,
-        start_line: read.start_line,
-        end_line: read.end_line,
-        returned_lines: read.returned_lines,
-        has_more: read.has_more,
-        next_start_line: read.next_start_line,
-    };
-    response
-        .validate_for_request(
-            skill_id,
-            RunnerSkillSource::Configured,
-            &path,
-            start_line,
-            limit,
-        )
-        .map_err(|_| "configured_skill_response_invalid".to_string())?;
-    Ok(response)
+    Ok((
+        target,
+        SkillResource {
+            skill: skill.descriptor,
+            path,
+            bytes,
+        },
+    ))
 }
 
 fn resolve_regular_package_file(

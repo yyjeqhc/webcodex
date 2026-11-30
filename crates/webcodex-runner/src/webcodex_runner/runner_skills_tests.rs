@@ -50,7 +50,7 @@ fn configured_fixture() -> (TempDir, SkillsConfig, RunnerSkillDescriptor) {
     (root, config, descriptor)
 }
 
-fn archive_bytes() -> Vec<u8> {
+fn archive_bytes(path: &str, script: &str) -> Vec<u8> {
     let cursor = Cursor::new(Vec::new());
     let mut writer = zip::ZipWriter::new(cursor);
     let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
@@ -62,8 +62,8 @@ fn archive_bytes() -> Vec<u8> {
     writer.write_all(b"managed resource\n").unwrap();
     writer.start_file("scripts/helper.py", options).unwrap();
     writer.write_all(MANAGED_PYTHON_HELPER.as_bytes()).unwrap();
-    writer.start_file("scripts/probe.py", options).unwrap();
-    writer.write_all(PYTHON_PROBE.as_bytes()).unwrap();
+    writer.start_file(path, options).unwrap();
+    writer.write_all(script.as_bytes()).unwrap();
     writer.finish().unwrap().into_inner()
 }
 
@@ -215,10 +215,17 @@ fn assert_python_package_context(
 }
 
 fn managed_fixture() -> (TempDir, SkillStore, RunnerSkillDescriptor) {
+    managed_fixture_with_script("scripts/probe.py", PYTHON_PROBE)
+}
+
+fn managed_fixture_with_script(
+    path: &str,
+    script: &str,
+) -> (TempDir, SkillStore, RunnerSkillDescriptor) {
     let root = tempfile::tempdir().unwrap();
     let source = tempfile::tempdir().unwrap();
     let store = SkillStore::for_test(root.path().join("store"), "runner-test");
-    let archive = archive_bytes();
+    let archive = archive_bytes(path, script);
     let archive_sha = sha256_hex(&archive);
     fs::write(source.path().join("skill.zip"), &archive).unwrap();
     let policy = RunnerPolicy {
@@ -465,20 +472,71 @@ fn interpreter_argv_binds_python_file_and_shell_zero_to_runner_owned_target() {
     );
 }
 
+#[test]
+fn execution_metadata_and_native_preparation_enforce_full_resource_byte_bound() {
+    let (root, config, configured) = configured_fixture();
+    let path = "scripts/probe.sh";
+    for size in [
+        MAX_RUNNER_SKILL_RESOURCE_BYTES,
+        MAX_RUNNER_SKILL_RESOURCE_BYTES + 1,
+    ] {
+        let script = "#".repeat(size);
+        fs::write(root.path().join("configured").join(path), &script).unwrap();
+        let (_store_root, store, managed) = managed_fixture_with_script(path, &script);
+        for skill in [&configured, &managed] {
+            let mut request = execution_request(skill, path, &script);
+            let metadata = load_runner_skill_resource(
+                &config,
+                &store,
+                skill.skill_id(),
+                skill.source(),
+                path,
+                skill.package_revision(),
+                Some(skill.definition_revision()),
+            )
+            .and_then(SkillResource::execution_metadata);
+            let prepare = |req: &RunnerSkillExecutionRequest| {
+                prepare_skill_resource_execution_with_store(&config, &store, req)
+            };
+            if size > MAX_RUNNER_SKILL_RESOURCE_BYTES {
+                assert_eq!(metadata.unwrap_err(), "skill_resource_too_large");
+                assert_eq!(prepare(&request).err().unwrap(), "skill_resource_too_large");
+                continue;
+            }
+            let metadata = metadata.unwrap();
+            assert_eq!(metadata.size_bytes, size);
+            assert_eq!(metadata.sha256, request.expected_resource_sha256);
+            let wire = serde_json::to_value(metadata).unwrap();
+            assert!(wire.get("text").is_none());
+            assert!(wire.to_string().len() < 1024);
+            assert_eq!(prepare(&request).unwrap().script, script);
+            request.expected_resource_sha256 = sha256_hex(b"stale");
+            let expected_error = match skill.source() {
+                RunnerSkillSource::Configured => "skill_resource_changed",
+                RunnerSkillSource::Managed => "skill_store_revision_modified",
+            };
+            assert_eq!(prepare(&request).err().unwrap(), expected_error);
+        }
+    }
+}
+
 #[cfg(feature = "runner-real-process-tests")]
 #[test]
 fn configured_python_skill_supports_sibling_import_file_identity_and_project_cwd() {
-    let (_root, config, configured) = configured_fixture();
+    let (root, config, configured) = configured_fixture();
+    let script = "#".repeat(MAX_RUNNER_SKILL_READ_TEXT_BYTES + 1) + "\n" + PYTHON_PROBE;
+    fs::write(root.path().join("configured/scripts/probe.py"), &script).unwrap();
     let empty_store_root = tempfile::tempdir().unwrap();
     let store = SkillStore::for_test(empty_store_root.path().join("store"), "runner-empty");
-    let request = execution_request(&configured, "scripts/probe.py", PYTHON_PROBE);
+    let request = execution_request(&configured, "scripts/probe.py", &script);
     assert_python_package_context(&config, &store, &request, "configured-helper");
 }
 
 #[cfg(feature = "runner-real-process-tests")]
 #[test]
 fn managed_python_skill_supports_sibling_import_file_identity_and_project_cwd() {
-    let (_root, store, managed) = managed_fixture();
-    let request = execution_request(&managed, "scripts/probe.py", PYTHON_PROBE);
+    let script = "# padding\n".repeat(415 - PYTHON_PROBE.lines().count()) + PYTHON_PROBE;
+    let (_root, store, managed) = managed_fixture_with_script("scripts/probe.py", &script);
+    let request = execution_request(&managed, "scripts/probe.py", &script);
     assert_python_package_context(&SkillsConfig::default(), &store, &request, "managed-helper");
 }

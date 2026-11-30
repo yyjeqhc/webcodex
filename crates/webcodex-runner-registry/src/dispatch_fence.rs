@@ -345,11 +345,7 @@ impl PendingDispatchFence {
                     );
                 }
                 let required = match operation {
-                    RunnerOperation::Skill(operation)
-                        if operation.requires_management_capability() =>
-                    {
-                        RunnerFeature::SkillManagement
-                    }
+                    RunnerOperation::Skill(operation) => operation.required_capability(),
                     _ => RunnerFeature::SkillRuntime,
                 };
                 (!runner.runner_features.supports(required)).then(|| format!(

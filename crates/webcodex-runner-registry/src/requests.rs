@@ -1915,7 +1915,7 @@ impl RunnerRegistry {
             .map_err(|_| EnqueueRunnerSkillError::InvalidRequest {
                 message: "invalid Runner Skill request".to_string(),
             })?;
-        let management = operation.requires_management_capability();
+        let required = operation.required_capability();
         let request_id = next_request_id();
         let (tx, rx) = oneshot::channel();
         let request = encode_runner_operation(
@@ -1943,11 +1943,6 @@ impl RunnerRegistry {
                 client_id: client_id.to_string(),
             });
         }
-        let required = if management {
-            RunnerFeature::SkillManagement
-        } else {
-            RunnerFeature::SkillRuntime
-        };
         if !runner.runner_features.supports(required) {
             return Err(EnqueueRunnerSkillError::UnsupportedCapability {
                 client_id: client_id.to_string(),

@@ -75,6 +75,8 @@ pub(crate) fn private_dir(path: &Path) -> BrowserResult<()> {
         builder.create(path).map_err(|_| state_error())?;
         true
     };
+    #[cfg(not(windows))]
+    let _ = created;
     let metadata = std::fs::symlink_metadata(path).map_err(|_| state_error())?;
     #[cfg(unix)]
     {

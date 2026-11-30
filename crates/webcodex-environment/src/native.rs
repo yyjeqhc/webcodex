@@ -947,6 +947,15 @@ impl NativeEnvironment {
         record: &EnvironmentRecord,
         token: &str,
     ) -> SetupResultValue<Value> {
+        self.authenticated_overview(record, token, false).await
+    }
+
+    async fn authenticated_overview(
+        &self,
+        record: &EnvironmentRecord,
+        token: &str,
+        omit_sessions: bool,
+    ) -> SetupResultValue<Value> {
         if token.starts_with("wc_agent_")
             || token.starts_with("wc_boot_")
             || token.starts_with("wc_acct_")
@@ -958,13 +967,15 @@ impl NativeEnvironment {
             .with_component("auth")
             .with_stage("user_authentication"));
         }
+        // Pre-v0.4.4 Servers require an empty JSON object and ignore the query.
+        // Fleet observation needs the authorized projects, but no Session history.
+        let path = if omit_sessions {
+            "/api/runtime-console/overview?include_sessions=false"
+        } else {
+            "/api/runtime-console/overview"
+        };
         let overview = self
-            .post(
-                &record.request.server_url,
-                "/api/runtime-console/overview",
-                Some(token),
-                json!({}),
-            )
+            .post(&record.request.server_url, path, Some(token), json!({}))
             .await?;
         if overview.get("service").and_then(Value::as_str) != Some("webcodex") {
             return Err(diagnostic(
@@ -1768,7 +1779,10 @@ impl EnvironmentBackend for NativeEnvironment {
                 return Ok(observation);
             }
         };
-        match self.authenticated(record, token.expose()).await {
+        match self
+            .authenticated_overview(record, token.expose(), record.request.local_server())
+            .await
+        {
             Ok(overview) => observation.fleet = fleet_from_overview(&overview),
             Err(error) => {
                 observation.server_reachable = matches!(
@@ -2358,7 +2372,7 @@ pub fn service_spec(
 }
 
 fn route_stage(route: &str) -> &'static str {
-    match route {
+    match route.split_once('?').map_or(route, |(path, _)| path) {
         "/api/users/create" => "user_create",
         "/api/tokens/register_hash" => "user_token_registration",
         "/api/agent-tokens/register_hash" => "runner_token_registration",

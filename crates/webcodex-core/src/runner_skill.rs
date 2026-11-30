@@ -5,7 +5,7 @@
 //! family, source identity, and bounded read/list/resolve responses.
 
 use crate::runner_protocol::{
-    PROCESS_ARGV_MAX_BYTES, PROCESS_ARG_MAX_BYTES, PROCESS_ARG_MAX_COUNT,
+    RunnerCapabilityId, PROCESS_ARGV_MAX_BYTES, PROCESS_ARG_MAX_BYTES, PROCESS_ARG_MAX_COUNT,
 };
 use crate::runtime_contract::{MAX_SKILL_READ_LINES, MAX_SKILL_RESOURCE_PATH_CHARS};
 use crate::skill_metadata::{MAX_SKILL_DESCRIPTION_CHARS, MAX_SKILL_NAME_CHARS};
@@ -23,6 +23,7 @@ pub const RUNNER_SKILL_EXECUTION_REQUEST_KIND: &str = "skill_resource_execution"
 pub const RUNNER_SKILL_EXECUTION_REQUEST_MAX_BYTES: usize = 128 * 1024;
 pub const MAX_RUNNER_SKILLS: usize = 512;
 pub const MAX_RUNNER_SKILL_DIAGNOSTICS: usize = 8;
+pub const MAX_RUNNER_SKILL_RESOURCE_BYTES: usize = 512 * 1024;
 pub const MAX_RUNNER_SKILL_READ_TEXT_BYTES: usize = 48 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,34 +146,15 @@ pub struct RunnerSkillExecutionRequest {
 
 impl RunnerSkillExecutionRequest {
     pub fn validate(&self) -> Result<(), &'static str> {
-        if !valid_runner_skill_id(&self.skill_id)
-            || !valid_lower_sha256(&self.expected_definition_revision)
-            || !valid_lower_sha256(&self.expected_resource_sha256)
-        {
+        validate_execution_target(
+            &self.skill_id,
+            self.expected_source,
+            &self.path,
+            &self.expected_definition_revision,
+            self.expected_package_revision.as_deref(),
+        )?;
+        if !valid_lower_sha256(&self.expected_resource_sha256) {
             return Err("invalid Runner Skill execution request");
-        }
-        let path = normalize_runner_skill_resource_path(&self.path)?;
-        let extension = Path::new(&path)
-            .extension()
-            .and_then(|value| value.to_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if !path.starts_with("scripts/") || !matches!(extension.as_str(), "py" | "sh") {
-            return Err("invalid Runner Skill executable resource");
-        }
-        match self.expected_source {
-            RunnerSkillSource::Configured if self.expected_package_revision.is_some() => {
-                return Err("configured Runner Skill cannot pin package revision");
-            }
-            RunnerSkillSource::Managed => {
-                let Some(revision) = self.expected_package_revision.as_deref() else {
-                    return Err("managed Runner Skill execution requires package revision");
-                };
-                if !valid_package_revision(revision) {
-                    return Err("invalid Runner Skill package revision");
-                }
-            }
-            RunnerSkillSource::Configured => {}
         }
         if self.args.len() > PROCESS_ARG_MAX_COUNT {
             return Err("too many Runner Skill execution arguments");
@@ -189,6 +171,42 @@ impl RunnerSkillExecutionRequest {
         }
         Ok(())
     }
+}
+
+fn validate_execution_target(
+    skill_id: &str,
+    expected_source: RunnerSkillSource,
+    path: &str,
+    expected_definition_revision: &str,
+    expected_package_revision: Option<&str>,
+) -> Result<(), &'static str> {
+    if !valid_runner_skill_id(skill_id) || !valid_lower_sha256(expected_definition_revision) {
+        return Err("invalid Runner Skill execution request");
+    }
+    let path = normalize_runner_skill_resource_path(path)?;
+    let extension = Path::new(&path)
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if !path.starts_with("scripts/") || !matches!(extension.as_str(), "py" | "sh") {
+        return Err("invalid Runner Skill executable resource");
+    }
+    match expected_source {
+        RunnerSkillSource::Configured if expected_package_revision.is_some() => {
+            return Err("configured Runner Skill cannot pin package revision");
+        }
+        RunnerSkillSource::Managed => {
+            let Some(revision) = expected_package_revision else {
+                return Err("managed Runner Skill execution requires package revision");
+            };
+            if !valid_package_revision(revision) {
+                return Err("invalid Runner Skill package revision");
+            }
+        }
+        RunnerSkillSource::Configured => {}
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -208,6 +226,14 @@ pub enum RunnerSkillRequest {
         expected_package_revision: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_definition_revision: Option<String>,
+    },
+    ResourceMetadata {
+        skill_id: String,
+        expected_source: RunnerSkillSource,
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_package_revision: Option<String>,
+        expected_definition_revision: String,
     },
     Versions {
         skill_key: String,
@@ -242,14 +268,21 @@ pub enum RunnerSkillRequest {
 }
 
 impl RunnerSkillRequest {
-    pub fn requires_management_capability(&self) -> bool {
-        matches!(
-            self,
+    pub fn required_capability(&self) -> RunnerCapabilityId {
+        match self {
+            Self::ResourceMetadata { .. } => RunnerCapabilityId::SkillResourceMetadata,
+            Self::List | Self::Resolve { .. } | Self::Read { .. } => {
+                RunnerCapabilityId::SkillRuntime
+            }
             Self::Versions { .. }
-                | Self::Install { .. }
-                | Self::Activate { .. }
-                | Self::RemoveRevision { .. }
-        )
+            | Self::Install { .. }
+            | Self::Activate { .. }
+            | Self::RemoveRevision { .. } => RunnerCapabilityId::SkillManagement,
+        }
+    }
+
+    pub fn requires_management_capability(&self) -> bool {
+        self.required_capability() == RunnerCapabilityId::SkillManagement
     }
 
     pub fn is_mutation(&self) -> bool {
@@ -304,6 +337,19 @@ impl RunnerSkillRequest {
                 }
                 Ok(())
             }
+            Self::ResourceMetadata {
+                skill_id,
+                expected_source,
+                path,
+                expected_package_revision,
+                expected_definition_revision,
+            } => validate_execution_target(
+                skill_id,
+                *expected_source,
+                path,
+                expected_definition_revision,
+                expected_package_revision.as_deref(),
+            ),
             Self::Versions {
                 skill_key, limit, ..
             } => {
@@ -379,6 +425,41 @@ impl RunnerSkillResolveResponse {
             if skill.skill_id() != skill_id {
                 return Err("Runner Skill resolve identity mismatch");
             }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunnerSkillResourceMetadata {
+    pub format: String,
+    pub skill: RunnerSkillDescriptor,
+    pub path: String,
+    pub sha256: String,
+    pub size_bytes: usize,
+}
+
+impl RunnerSkillResourceMetadata {
+    pub fn validate_for_request(
+        &self,
+        skill_id: &str,
+        source: RunnerSkillSource,
+        path: &str,
+        definition_revision: &str,
+        package_revision: Option<&str>,
+    ) -> Result<(), &'static str> {
+        self.skill.validate()?;
+        if self.format != RUNNER_SKILL_RESPONSE_FORMAT
+            || self.skill.skill_id() != skill_id
+            || self.skill.source() != source
+            || self.path != path
+            || self.skill.definition_revision() != definition_revision
+            || self.skill.package_revision() != package_revision
+            || !valid_lower_sha256(&self.sha256)
+            || self.size_bytes > MAX_RUNNER_SKILL_RESOURCE_BYTES
+        {
+            return Err("invalid Runner Skill resource metadata");
         }
         Ok(())
     }
@@ -544,6 +625,13 @@ mod tests {
                 expected_state_revision: state_revision,
                 idempotency_key: "remove-key".to_string(),
             },
+            RunnerSkillRequest::ResourceMetadata {
+                skill_id: managed_id.clone(),
+                expected_source: RunnerSkillSource::Managed,
+                path: "scripts/probe.py".to_string(),
+                expected_package_revision: managed().package_revision().map(str::to_string),
+                expected_definition_revision: "e".repeat(64),
+            },
             RunnerSkillRequest::Read {
                 skill_id: managed_id,
                 expected_source: RunnerSkillSource::Managed,
@@ -567,6 +655,46 @@ mod tests {
             );
             assert_eq!(decoded.is_mutation(), (4..=6).contains(&index));
         }
+    }
+
+    #[test]
+    fn metadata_response_is_bound_to_the_resource_source_and_revisions() {
+        let skill = managed();
+        let path = "scripts/probe.py";
+        let mut metadata = RunnerSkillResourceMetadata {
+            format: RUNNER_SKILL_RESPONSE_FORMAT.to_string(),
+            skill: skill.clone(),
+            path: path.to_string(),
+            sha256: "a".repeat(64),
+            size_bytes: MAX_RUNNER_SKILL_RESOURCE_BYTES,
+        };
+        let validate = |metadata: &RunnerSkillResourceMetadata| {
+            metadata.validate_for_request(
+                skill.skill_id(),
+                skill.source(),
+                path,
+                skill.definition_revision(),
+                skill.package_revision(),
+            )
+        };
+        validate(&metadata).unwrap();
+        for (key, value) in [
+            ("skill_id", configured().skill_id().to_string()),
+            ("definition_revision", "c".repeat(64)),
+            (
+                "package_revision",
+                "wc_skillpkg___________________________________________8".to_string(),
+            ),
+        ] {
+            let mut other = serde_json::to_value(&metadata).unwrap();
+            other["skill"][key] = value.into();
+            assert!(validate(&serde_json::from_value(other).unwrap()).is_err());
+        }
+        metadata.path = "scripts/other.py".to_string();
+        assert!(validate(&metadata).is_err());
+        metadata.path = path.to_string();
+        metadata.size_bytes += 1;
+        assert!(validate(&metadata).is_err());
     }
 
     #[test]

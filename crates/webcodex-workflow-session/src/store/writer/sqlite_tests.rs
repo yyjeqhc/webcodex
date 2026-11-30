@@ -612,3 +612,126 @@ fn busy_writer_stops_after_bounded_automatic_retries() {
         super::super::SessionStore::with_persistence(temporary.path().join("sessions.json"), 1, 20);
     assert!(restored.contains_session(&id));
 }
+
+#[test]
+fn production_busy_timeout_is_not_multiplied_by_session_acquisition() {
+    let (temporary, store) = persistent_fixture(Duration::from_secs(60));
+    let mut peer = rusqlite::Connection::open(temporary.path().join("sessions.sqlite3")).unwrap();
+    let lock = peer
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    let id = store.start_session(None, None).session_id;
+    let started = Instant::now();
+    let (_, result, _, _) = persist_batch(&store.inner, &store.persistence_write_mutex);
+    let elapsed = started.elapsed();
+    assert!(result.unwrap_err().retryable_acquisition);
+    assert!(
+        elapsed >= Duration::from_secs(4) && elapsed < Duration::from_secs(12),
+        "{elapsed:?}"
+    );
+    lock.commit().unwrap();
+    store.flush_persistence();
+    assert!(store.status().last_persist_error.is_none());
+    drop(store);
+    let restored =
+        super::super::SessionStore::with_persistence(temporary.path().join("sessions.json"), 1, 20);
+    assert!(restored.contains_session(&id));
+}
+
+fn long_backoff_fixture() -> (tempfile::TempDir, super::super::SessionStore) {
+    let (temporary, mut store) = persistent_fixture(Duration::from_millis(20));
+    drop(store.writer.take());
+    store.writer = LedgerWriterGuard::spawn_with_timing(
+        store.inner.clone(),
+        store.persistence_write_mutex.clone(),
+        Duration::from_millis(20),
+        Duration::from_secs(60),
+    );
+    store
+        .inner
+        .lock()
+        .unwrap()
+        .persistence
+        .as_ref()
+        .unwrap()
+        .database
+        .connection_for_test()
+        .busy_timeout(Duration::from_millis(10))
+        .unwrap();
+    (temporary, store)
+}
+
+fn wait_for_failed_attempt(store: &super::super::SessionStore) {
+    let shared = &store.writer.as_ref().unwrap().shared;
+    let state = shared.state.lock().unwrap();
+    let (state, _) = shared
+        .cvar
+        .wait_timeout_while(state, Duration::from_secs(10), |state| {
+            state.failed_attempts == 0
+        })
+        .unwrap();
+    assert_eq!(state.failed_attempts, 1);
+    assert_eq!(state.write_attempts, 1);
+    assert!(state.dirty_generation > state.writes_completed);
+}
+
+#[tokio::test]
+async fn durability_request_interrupts_retry_backoff_and_requires_commit() {
+    let (temporary, store) = long_backoff_fixture();
+    let mut peer = rusqlite::Connection::open(temporary.path().join("sessions.sqlite3")).unwrap();
+    let lock = peer
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    let id = store.start_session(None, None).session_id;
+    wait_for_failed_attempt(&store);
+    // With the external lock still held, a durability barrier must wake the writer
+    // but must not report a successful commit.
+    let result = tokio::time::timeout(Duration::from_secs(10), store.flush())
+        .await
+        .unwrap();
+    assert!(result.is_err());
+    assert_eq!(
+        store
+            .persistence_observation()
+            .writer
+            .unwrap()
+            .failed_attempts,
+        2
+    );
+    lock.commit().unwrap();
+    tokio::time::timeout(Duration::from_secs(10), store.flush())
+        .await
+        .unwrap()
+        .unwrap();
+    let observed = store.persistence_observation().writer.unwrap();
+    assert_eq!(observed.failed_attempts, 2);
+    assert_eq!(observed.pending_notifications, 0);
+    assert!(observed.last_attempt.unwrap().success);
+    let restored =
+        super::super::SessionStore::with_persistence(temporary.path().join("sessions.json"), 1, 20);
+    assert!(restored.contains_session(&id));
+}
+
+#[test]
+fn shutdown_interrupts_retry_backoff_and_drains_pending_commit() {
+    let (temporary, store) = long_backoff_fixture();
+    let mut peer = rusqlite::Connection::open(temporary.path().join("sessions.sqlite3")).unwrap();
+    let lock = peer
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    let id = store.start_session(None, None).session_id;
+    wait_for_failed_attempt(&store);
+    lock.commit().unwrap();
+    let (done, completed) = std::sync::mpsc::channel();
+    let join = std::thread::spawn(move || {
+        drop(store);
+        done.send(()).unwrap();
+    });
+    completed
+        .recv_timeout(Duration::from_secs(10))
+        .expect("shutdown must interrupt backoff");
+    join.join().unwrap();
+    let restored =
+        super::super::SessionStore::with_persistence(temporary.path().join("sessions.json"), 1, 20);
+    assert!(restored.contains_session(&id));
+}

@@ -515,3 +515,36 @@ fn concurrent_external_writer_preserves_audit_commits() {
         128
     );
 }
+
+#[test]
+fn production_busy_timeout_is_not_multiplied_by_audit_acquisition() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("audit-timeout.db");
+    let db = Database::open(&path).unwrap();
+    seed_session(&db);
+    let mut peer = rusqlite::Connection::open(&path).unwrap();
+    let lock = peer
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    let item = event("blocked-event", "window", "alice", "a", 100);
+    let started = std::time::Instant::now();
+    let err = db
+        .append_action_event_and_update_session(&item, &[], 1, 0, 0, 0, 1, 0, 0)
+        .unwrap_err();
+    let elapsed = started.elapsed();
+    assert!(err.to_string().contains("database is locked"), "{err}");
+    assert!(
+        elapsed >= std::time::Duration::from_secs(4)
+            && elapsed < std::time::Duration::from_secs(12),
+        "{elapsed:?}"
+    );
+    lock.commit().unwrap();
+    append(&db, item, &[]);
+    let conn = db.conn_for_tests();
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM action_events", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+}

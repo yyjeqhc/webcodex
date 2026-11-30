@@ -95,7 +95,34 @@ pub(super) fn private_path(path: &Path, created: bool) -> BrowserResult<()> {
     }
     let result = (|| {
         if sid_text(owner)? != expected {
-            return Err(state_error());
+            // Elevated Windows tokens can create files with Administrators as
+            // their default owner. Normalize ownership only for objects this
+            // call has just created; never take over existing Browser state.
+            if !created {
+                return Err(state_error());
+            }
+            let user_sid_text = format!("{expected}\0").encode_utf16().collect::<Vec<_>>();
+            let mut user_sid = ptr::null_mut();
+            if unsafe { ConvertStringSidToSidW(user_sid_text.as_ptr(), &mut user_sid) } == 0 {
+                return Err(state_error());
+            }
+            let status = unsafe {
+                SetNamedSecurityInfoW(
+                    name.as_mut_ptr(),
+                    SE_FILE_OBJECT,
+                    OWNER_SECURITY_INFORMATION,
+                    user_sid,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+            };
+            unsafe {
+                LocalFree(user_sid);
+            }
+            if status != 0 {
+                return Err(state_error());
+            }
         }
         if created {
             // Change only a directory this call created. Never take ownership or

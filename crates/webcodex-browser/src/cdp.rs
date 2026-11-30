@@ -360,9 +360,45 @@ const LINUX_CHROMIUM_EXECUTABLES: &[&str] = &[
     "brave",
 ];
 
+#[cfg(target_os = "windows")]
+fn windows_playwright_chromium_candidates(root: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut versions = entries
+        .flatten()
+        .filter_map(|entry| {
+            let revision = entry
+                .file_name()
+                .to_str()?
+                .strip_prefix("chromium-")?
+                .parse::<u32>()
+                .ok()?;
+            Some((revision, entry.path().join("chrome-win64/chrome.exe")))
+        })
+        .collect::<Vec<_>>();
+    versions.sort_by(|a, b| b.0.cmp(&a.0));
+    versions
+        .into_iter()
+        .map(|(_, executable)| executable)
+        .collect()
+}
+
 pub fn discover_chromium_executable() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     {
+        // A Playwright-installed Chromium is preferred when available: on
+        // elevated Windows Runners its child remains owned by this process,
+        // unlike some installed Edge/Chrome launcher shims.
+        if let Some(root) = std::env::var_os("PLAYWRIGHT_BROWSERS_PATH") {
+            let root = Path::new(&root);
+            if root.is_absolute() {
+                if let Some(browser) = first_existing(windows_playwright_chromium_candidates(root))
+                {
+                    return Some(browser);
+                }
+            }
+        }
         let bases = ["PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"]
             .into_iter()
             .filter_map(std::env::var_os)
@@ -502,6 +538,8 @@ impl CdpBackend {
         headless: bool,
     ) -> BrowserResult<Self> {
         let mut command = Command::new(executable);
+        #[cfg(target_os = "windows")]
+        command.arg("--disable-features=AutoDeElevate");
         if headless {
             command.arg("--headless=new");
         }
@@ -5043,6 +5081,52 @@ Connection: close
             )),
             Some(linux_brave)
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn playwright_chromium_cache_prefers_highest_numeric_revision() {
+        let fixture = tempfile::tempdir().unwrap();
+        for revision in [1208_u32, 1234] {
+            let browser = fixture
+                .path()
+                .join(format!("chromium-{revision}/chrome-win64/chrome.exe"));
+            std::fs::create_dir_all(browser.parent().unwrap()).unwrap();
+            std::fs::write(browser, b"").unwrap();
+        }
+        let candidates = windows_playwright_chromium_candidates(fixture.path());
+        assert!(candidates[0].to_string_lossy().contains("chromium-1234"));
+        assert!(candidates[1].to_string_lossy().contains("chromium-1208"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_owned_chromium_launch_reaches_real_cdp() {
+        let Some(root) = std::env::var_os("PLAYWRIGHT_BROWSERS_PATH") else {
+            return;
+        };
+        let Some(executable) =
+            first_existing(windows_playwright_chromium_candidates(Path::new(&root)))
+        else {
+            return;
+        };
+        assert_eq!(discover_chromium_executable(), Some(executable.clone()));
+
+        let mut ephemeral = CdpBackend::launch(&executable).unwrap();
+        let ephemeral_page = ephemeral.new_page().unwrap();
+        assert!(!ephemeral_page.is_empty());
+        assert!(!ephemeral.pages().unwrap().is_empty());
+        drop(ephemeral);
+
+        let fixture = tempfile::tempdir().unwrap();
+        let profile =
+            ManagedProfile::acquire(&fixture.path().join("browser"), "validation").unwrap();
+        let mut managed =
+            CdpBackend::launch_profile(&executable, OwnedProfile::Managed(profile), true).unwrap();
+        let page_id = managed.new_page().unwrap();
+        assert!(!page_id.is_empty());
+        assert!(!managed.pages().unwrap().is_empty());
+        drop(managed);
     }
 
     #[test]

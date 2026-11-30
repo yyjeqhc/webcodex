@@ -120,10 +120,8 @@ impl SessionDatabase {
         // would leave a deferred transaction with a snapshot it cannot promote.
         let mut retries = 0;
         let transaction = loop {
-            match rusqlite::Transaction::new_unchecked(
-                &connection,
-                TransactionBehavior::Immediate,
-            ) {
+            match rusqlite::Transaction::new_unchecked(&connection, TransactionBehavior::Immediate)
+            {
                 Ok(transaction) => break transaction,
                 Err(rusqlite::Error::SqliteFailure(code, _))
                     if retries < 2
@@ -136,7 +134,10 @@ impl SessionDatabase {
                     std::thread::sleep(std::time::Duration::from_millis(100 * retries));
                 }
                 Err(err @ rusqlite::Error::SqliteFailure(code, _))
-                    if matches!(code.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) =>
+                    if matches!(
+                        code.code,
+                        rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                    ) =>
                 {
                     return Err(io::Error::new(io::ErrorKind::WouldBlock, err));
                 }

@@ -351,7 +351,8 @@ fn writer_loop(
             }
             Err(error) => {
                 state.failed_attempts = state.failed_attempts.saturating_add(1);
-                if !state.shutdown && automatic_retries < 2
+                if !state.shutdown
+                    && automatic_retries < 2
                     && error.starts_with("Session persistence temporarily busy:")
                 {
                     automatic_retries += 1;

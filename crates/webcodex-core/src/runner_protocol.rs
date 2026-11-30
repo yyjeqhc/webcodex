@@ -901,6 +901,12 @@ runner_capabilities! {
         #[serde(default, skip_serializing_if = "is_false")]
         pub skill_runtime: bool = false;
     }
+    /// Source-pinned digest and byte size of a complete executable Skill resource.
+    SkillResourceMetadata => RUNNER_CAPABILITY_SKILL_RESOURCE_METADATA("skill_resource_metadata"),
+    v2_baseline = false {
+        #[serde(default, skip_serializing_if = "is_false")]
+        pub skill_resource_metadata: bool = false;
+    }
     /// Runner-owned package-context execution for trusted Skill resources.
     /// Missing on older Runners is false; never infer it from generic process support.
     SkillResourceExecution => RUNNER_CAPABILITY_SKILL_RESOURCE_EXECUTION("skill_resource_execution"),
@@ -3056,6 +3062,7 @@ mod envelope_tests {
                 project_path_registration: false,
                 managed_worktree: false,
                 skill_runtime: false,
+                skill_resource_metadata: false,
                 skill_resource_execution: false,
                 skill_management: false,
                 browser_observe: false,

@@ -59,6 +59,8 @@ Skill 读取返回 `has_more=true` 时，直接使用完整的 `suggested_call` 
 
 完整读取不附加建议，现有分页字段保留。续读元数据计入既有 64 KiB 结果预算（正文 48 KiB、最多 400 行），Skill 页在选定范围超出正文预算时于完整行边界停止，仍校验全文哈希及 UTF-8。单行本身超过预算时继续失败，不返回无法前进的游标。普通文件范围读取仍沿用原有严格溢出行为。不推断 Session。MCP 沿已有准入和 gateway 路由投影建议，并移除不可用工具；建议不会自动读取或授予权限。
 
+对于可信的 `scripts/` 资源，`run_skill_resource` 可执行最多 512 KiB 的 UTF-8 脚本，包括超过 400 行或单行超过 48 KiB 的脚本。声明 `skill_resource_metadata` 能力的 Runner 在预检时校验完整资源，返回 SHA-256 和字节数。原生执行请求携带该摘要，Runner 在启动解释器前再次校验。对于 v0.5.1 Runner，预检从单行读取结果中获取全文摘要，并遵循该版本的读取与执行限制。
+
 跨轮次的重要工作可以用 durable Goal 记录目标和完成标准，无需用户管理步骤。`update_goal` 使用精确的 `expected_revision` 和 `idempotency_key` 编辑 active Goal：省略 `completion_conditions` 会保留原列表，传入 `[]` 则清空。替换条件沿用创建时的限制（最多八项，每项去除首尾空白后非空，且不超过 512 UTF-8 字节）。编辑完成标准保留已有步骤、checkpoint 和进度；不会自动判断验收、恢复执行或重新打开 completed/cancelled Goal。revision 冲突时重新读取；结果不确定时复用同一个 key 和完全相同的请求。
 
 ## Workbench 应用

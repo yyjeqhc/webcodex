@@ -28,8 +28,6 @@ pub const MAX_SKILL_STORE_FILE_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_SKILL_STORE_FILE_COUNT: usize = 512;
 pub const MAX_SKILL_STORE_PATH_CHARS: usize = 512;
 pub const MAX_SKILL_STORE_PATH_DEPTH: usize = 16;
-pub const MAX_SKILL_STORE_READ_LINES: usize = 400;
-pub const MAX_SKILL_STORE_READ_TEXT_BYTES: usize = 48 * 1024;
 pub const MAX_SKILL_STORE_VERSIONS_LIMIT: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

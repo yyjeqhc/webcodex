@@ -315,6 +315,7 @@ pub(crate) fn runner_register_capabilities(cfg: &RunnerConfig) -> RunnerCapabili
     // Configured live roots and managed active Skills share one Runner-local runtime
     // boundary; managed lifecycle authority remains independently advertised.
     capabilities.set(RunnerCapabilityId::SkillRuntime, true);
+    capabilities.set(RunnerCapabilityId::SkillResourceMetadata, true);
     capabilities.set(RunnerCapabilityId::SkillResourceExecution, true);
     capabilities.set(RunnerCapabilityId::SkillManagement, true);
     // Native Tool Plugins are a separate Runner-local gateway capability. Keep

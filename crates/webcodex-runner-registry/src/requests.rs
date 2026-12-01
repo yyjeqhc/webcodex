@@ -2665,7 +2665,19 @@ impl RunnerRegistry {
             }
             "computer_read_clipboard" => &[RunnerFeature::ComputerClipboardRead],
             "computer_write_clipboard" => &[RunnerFeature::ComputerClipboardWrite],
-            "computer_list_windows" | "computer_snapshot" => &[RunnerFeature::ComputerObserve],
+            "computer_list_windows" => {
+                let state: serde_json::Value = serde_json::from_str(&payload)
+                    .map_err(|_| "invalid computer window list payload".to_string())?;
+                if state.get("include_minimized") == Some(&serde_json::Value::Bool(true)) {
+                    &[
+                        RunnerFeature::ComputerObserve,
+                        RunnerFeature::ComputerMinimizedWindows,
+                    ]
+                } else {
+                    &[RunnerFeature::ComputerObserve]
+                }
+            }
+            "computer_snapshot" => &[RunnerFeature::ComputerObserve],
             "computer_snapshot_region" => &[
                 RunnerFeature::ComputerObserve,
                 RunnerFeature::ComputerSnapshotRegion,
@@ -2862,6 +2874,19 @@ impl RunnerRegistry {
                 RunnerFeature::BrowserSurfaceHandoff,
                 RunnerFeature::ComputerObserve,
             ],
+            BrowserKind::ResolveSurface
+                if serde_json::from_str::<serde_json::Value>(&payload)
+                    .map_err(|_| "invalid browser surface payload".to_string())?
+                    .get("include_minimized")
+                    == Some(&serde_json::Value::Bool(true)) =>
+            {
+                &[
+                    RunnerFeature::BrowserObserve,
+                    RunnerFeature::BrowserSurfaceHandoff,
+                    RunnerFeature::ComputerObserve,
+                    RunnerFeature::ComputerMinimizedWindows,
+                ]
+            }
             BrowserKind::ResolveSurface => &[
                 RunnerFeature::BrowserObserve,
                 RunnerFeature::BrowserSurfaceHandoff,

@@ -272,6 +272,7 @@ pub fn output_schema_for_tool(name: &str) -> Option<Value> {
                 ("height", json!({"type":"integer", "minimum":1})),
                 ("focused", json!({"type":["boolean","null"]})),
                 ("active", json!({"type":["boolean","null"]})),
+                ("minimized", json!({"type":"boolean", "description":"When true, explicitly activate the exact window and re-observe before native input or capture."})),
                 (
                     "pages",
                     json!({"type": "array", "maxItems": 32, "items": page_schema()}),

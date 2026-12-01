@@ -291,6 +291,11 @@ impl ToolRuntime {
             );
         }
         // Preserve the exact legacy response shape for old Servers and Runners.
+        let include_minimized = kind == "computer_list_windows"
+            && client.supports(RunnerFeature::ComputerMinimizedWindows);
+        if include_minimized {
+            payload["include_minimized"] = json!(true);
+        }
         if kind == "computer_element_state" && client.supports(RunnerFeature::ComputerSelection) {
             payload["include_selection"] = json!(true);
         }
@@ -636,6 +641,7 @@ impl ToolRuntime {
                 client_id,
                 kind,
                 list_limit,
+                include_minimized,
                 expected_surface_id,
                 accessibility_bounds,
                 expected_application_id,

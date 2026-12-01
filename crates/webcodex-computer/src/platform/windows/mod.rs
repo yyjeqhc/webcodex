@@ -1,4 +1,4 @@
-use super::{map_error, resolve_surface_window};
+use super::{map_error, resolve_surface_window, resolve_surface_window_with_minimized};
 use crate::{
     bounded_text, ensure_raw_capture_bound, prepare_clipboard_write_text, validate_input_text,
     AccessibilityTreeResult, ApplicationRecord, ClipboardWriteEffectState, ComputerAction,

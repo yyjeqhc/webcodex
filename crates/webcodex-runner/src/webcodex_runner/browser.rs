@@ -89,6 +89,14 @@ struct BrowserRequest {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct SurfaceRequest {
+    browser_id: String,
+    #[serde(default)]
+    include_minimized: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct BeginUserHandoffRequest {
     browser_id: String,
     session_id: String,
@@ -394,7 +402,7 @@ pub(crate) fn handle_browser_operation(
                     .map(|_| json!({"browser_id": request.browser_id, "needs_snapshot": true}))
             })
         }
-        RunnerBrowserOperationKind::ResolveSurface => parse::<BrowserRequest>(&operation.payload)
+        RunnerBrowserOperationKind::ResolveSurface => parse::<SurfaceRequest>(&operation.payload)
             .and_then(|request| {
                 if super::computer_session::configured() {
                     return Err(BrowserError::not_started(
@@ -407,7 +415,11 @@ pub(crate) fn handle_browser_operation(
                         .bounds
                         .map(|bounds| (bounds.x, bounds.y, bounds.width, bounds.height));
                     super::computer::computer_runtime()
-                        .surface_for_process_window(hint.process_id, bounds)
+                        .surface_for_process_window_with_minimized(
+                            hint.process_id,
+                            bounds,
+                            request.include_minimized,
+                        )
                         .map_err(|message| {
                             BrowserError::not_started("browser_surface_unavailable", message)
                         })

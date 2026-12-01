@@ -1,6 +1,65 @@
 use super::*;
 
 #[tokio::test]
+async fn minimized_inventory_requests_require_explicit_runner_capability() {
+    for supported in [false, true] {
+        let registry = RunnerRegistry::default();
+        let mut registration =
+            runner_registration("minimized-inventory", "minimized-instance", vec![]);
+        registration.owner = Some("alice".into());
+        registration.capabilities.computer_observe = true;
+        registration.capabilities.browser_observe = true;
+        registration.capabilities.browser_surface_handoff = true;
+        registration.capabilities.computer_minimized_windows = supported;
+        registry
+            .register(current_runner_registration(registration))
+            .await
+            .unwrap();
+        let alice = auth_context(Some("alice"), false);
+        for include in [false, true] {
+            let windows = if include {
+                r#"{"limit":1,"include_minimized":true}"#
+            } else {
+                r#"{"limit":1}"#
+            };
+            let surface = if include {
+                r#"{"browser_id":"browser_test","include_minimized":true}"#
+            } else {
+                r#"{"browser_id":"browser_test"}"#
+            };
+            for result in [
+                registry
+                    .enqueue_computer(
+                        "minimized-inventory".into(),
+                        "computer_list_windows",
+                        windows.into(),
+                        "alice".into(),
+                        Some(&alice),
+                        5,
+                    )
+                    .await,
+                registry
+                    .enqueue_browser(
+                        "minimized-inventory".into(),
+                        "browser_surface",
+                        surface.into(),
+                        "alice".into(),
+                        Some(&alice),
+                        5,
+                    )
+                    .await,
+            ] {
+                if include && !supported {
+                    assert!(result.unwrap_err().contains("computer_minimized_windows"));
+                } else {
+                    assert!(result.is_ok());
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn brokered_computer_requires_current_session_availability() {
     let registry = RunnerRegistry::default();
     let mut registration = runner_registration("computer-brokered", "broker-instance", Vec::new());

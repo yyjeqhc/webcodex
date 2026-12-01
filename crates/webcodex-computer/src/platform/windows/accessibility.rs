@@ -582,7 +582,20 @@ pub(super) fn exact_uia_window(
     context: &UiaContext,
     surface: &SurfaceRecord,
 ) -> Result<IUIAutomationElement, String> {
-    let _window = resolve_surface_window(surface)?;
+    exact_uia_window_with_minimized(context, surface, false)
+}
+
+#[cfg(windows)]
+fn exact_uia_window_with_minimized(
+    context: &UiaContext,
+    surface: &SurfaceRecord,
+    allow_minimized: bool,
+) -> Result<IUIAutomationElement, String> {
+    let _window = if allow_minimized {
+        resolve_surface_window_with_minimized(surface, true)?
+    } else {
+        resolve_surface_window(surface)?
+    };
     let hwnd = win_hwnd(surface.native_id)?;
     context.deadline.ensure_remaining()?;
     let root = unsafe { context.automation.ElementFromHandle(hwnd) }
@@ -1019,7 +1032,7 @@ pub(crate) fn activate_window(
 ) -> Result<Value, String> {
     // Resolve the exact xcap identity immediately before the first native
     // effect. This never falls back to an application name, PID, or title.
-    let _window = resolve_surface_window(surface)?;
+    let _window = resolve_surface_window_with_minimized(surface, true)?;
     let hwnd = win_hwnd(surface.native_id)?;
     let already_foreground = unsafe { GetForegroundWindow() == hwnd };
     let minimized = unsafe { IsIconic(hwnd).as_bool() };
@@ -1034,7 +1047,7 @@ pub(crate) fn activate_window(
     // Obtain the exact UIA root before the first effect. This revalidates
     // the same HWND/PID lineage used by read-only Windows observation.
     let context = UiaContext::new()?;
-    let root = exact_uia_window(&context, surface)?;
+    let root = exact_uia_window_with_minimized(&context, surface, true)?;
     context.deadline.ensure_remaining()?;
     let control_type = unsafe { root.CurrentControlType() }
         .map_err(|error| uia_error("IUIAutomationElement::CurrentControlType", &error))?;
@@ -1076,6 +1089,15 @@ pub(crate) fn activate_window(
         return Err(error);
     }
     let focus_result = if prior_effect {
+        // Restore may change the native geometry. Check the exact HWND/PID
+        // again before focusing the already resolved UIA root.
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        if pid != surface.pid || unsafe { IsIconic(hwnd).as_bool() } {
+            return Err(windows_window_activation_attempt_error(
+                "window identity or visibility changed during restore",
+            ));
+        }
         unsafe { root.SetFocus() }
     } else {
         control.commit(|| unsafe { root.SetFocus() })?

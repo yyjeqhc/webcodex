@@ -12,6 +12,7 @@ fn window(pid: u32, native_id: u32, title: &str) -> PlatformWindow {
         height: 600,
         focused: Some(false),
         active: Some(false),
+        minimized: false,
     }
 }
 #[test]
@@ -54,6 +55,17 @@ fn multiple_windows_and_truncated_inventory_are_not_guessed() {
     .is_err());
     assert!(exact_process_window(Vec::new(), 22).is_err());
     assert!(exact_process_window(vec![window(0, 1, "tab")], 0).is_err());
+}
+
+#[test]
+fn minimized_windows_are_resolved_by_exact_process_without_guessing() {
+    let mut minimized = window(22, 2, "minimized");
+    minimized.minimized = true;
+    let found =
+        exact_process_window(vec![window(11, 1, "minimized"), minimized.clone()], 22).unwrap();
+    assert!(found.minimized);
+    assert_eq!(found.native_id, 2);
+    assert!(exact_process_window(vec![window(22, 3, "visible"), minimized], 22).is_err());
 }
 
 fn runtime() -> ComputerRuntime {

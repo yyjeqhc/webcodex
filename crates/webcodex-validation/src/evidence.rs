@@ -461,7 +461,10 @@ pub fn current_validation_evidence_for_session(
 
 #[path = "required_evidence.rs"]
 mod required_evidence;
-pub use required_evidence::{required_project_validation_evidence, RequiredValidationStatus};
+pub use required_evidence::{
+    required_project_validation_evidence, required_project_validation_evidence_from_retained,
+    RequiredValidationStatus,
+};
 
 fn latest_material_workspace_change(
     summary: &SessionSummary,

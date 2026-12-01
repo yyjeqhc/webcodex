@@ -788,6 +788,48 @@ fn instruction_survives_outside_activity_window_without_claiming_complete_histor
 }
 
 #[test]
+fn retained_attempt_evidence_is_revision_fenced_and_distinct_from_display_truncation() {
+    for capacity in [20, 500] {
+        let store = store(capacity);
+        let session = create_session(&store, "long retained attempt");
+        add_instruction(&store, &session, "do work");
+        for _ in 0..110 {
+            record_read(&store, &session, "src/read.rs", json!({}));
+        }
+        let display = store.summary(&session, Some(500)).unwrap();
+        assert!(display.events_truncated);
+        assert!(display.events.len() <= 200);
+        assert!(!crate::current_attempt_event_view(&display).complete);
+        let revision = store.handoff_revision(&session).unwrap();
+        let retained = store
+            .retained_attempt_evidence_at(&session, revision)
+            .unwrap();
+        assert_eq!(retained.summary().events_total, display.events_total);
+        assert_eq!(retained.summary().retention_truncated, capacity == 20);
+        assert_eq!(retained.attempt_start().is_some(), capacity == 500);
+        if capacity == 500 {
+            let attempt = crate::current_attempt_event_view(retained.summary());
+            let boundary = &retained.summary().events[attempt.boundary_event_index.unwrap()];
+            assert_eq!(retained.attempt_start(), Some(attempt.attempt_start));
+            assert_eq!(
+                Some(boundary.event_id.clone()),
+                store.retained_task_instruction_event_id_at(
+                    &session,
+                    retained.summary().events_total
+                )
+            );
+        }
+        assert!(store
+            .retained_attempt_evidence_at(&session, (revision.0, revision.1 + 1))
+            .is_none());
+        record_read(&store, &session, "src/another.rs", json!({}));
+        assert!(store
+            .retained_attempt_evidence_at(&session, revision)
+            .is_none());
+    }
+}
+
+#[test]
 fn retained_task_instruction_still_segments_and_reports_complete() {
     let store = store(200);
     let session = create_session(&store, "retained instruction");

@@ -154,6 +154,87 @@ fn required_project_validation_uncrossed_proves_execution_not_freshness() {
 }
 
 #[test]
+fn quality_policy_distinguishes_durable_attempt_identity_from_evicted_evidence() {
+    use crate::{required_project_validation_evidence_from_retained, RequiredValidationStatus};
+    use webcodex_core::project_validation::{ProjectValidationAction, ProjectValidationAdapter};
+    use webcodex_core::workflow_session_contract::SessionMode;
+    for durable in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let store = if durable {
+            SessionStore::with_persistence(temp.path().join("sessions.json"), 16, 20)
+        } else {
+            SessionStore::new(16, 20)
+        };
+        let project = "agent:eval:demo";
+        let session = store
+            .ensure_coding_session(sessions::CodingSessionRequest {
+                project_identity: None,
+                project: project.into(),
+                authority_fingerprint: "f".repeat(64),
+                resume_session_id: None,
+                instruction: Some("validate the project".into()),
+                mode: SessionMode::Normal,
+                guards: sessions::SessionGuards::default(),
+                execution_context: None,
+                project_instructions: None,
+                transport: sessions::SessionTransport::Api,
+                context_refreshed: true,
+                write_scope_verified: true,
+            })
+            .unwrap()
+            .summary;
+        for _ in 0..110 {
+            record_finished_tool(
+                &store,
+                &session.session_id,
+                "read_files",
+                json!({"project":project}),
+                true,
+                json!({}),
+            );
+        }
+        let input = session_log_arguments_for_tool_request(
+            "project_validate",
+            &json!({"project":project, "cwd":".", "action":"check", "adapter":"rust"}),
+        );
+        record_finished_tool(
+            &store,
+            &session.session_id,
+            "project_validate",
+            input,
+            true,
+            json!({"exit_code":0, "execution_state":"completed", "cwd":".",
+                "backend":"rust", "action":"check", "adapter":"cargo_check",
+                "validation_target_id":"target:0123456789abcdef01234567",
+                "stdout_tail":"", "stderr_tail":"",
+                "source_state":ValidationSourceState::observe(Some(&marker(1)),Some(&marker(1)))}),
+        );
+        if durable {
+            store.flush_persistence();
+        }
+        let revision = store.handoff_revision(&session.session_id).unwrap();
+        let retained = store
+            .retained_attempt_evidence_at(&session.session_id, revision)
+            .unwrap();
+        assert_eq!(retained.summary().retention_truncated, !durable);
+        assert_eq!(retained.attempt_start(), durable.then_some(0));
+        assert_eq!(
+            required_project_validation_evidence_from_retained(
+                &retained,
+                ProjectValidationAdapter::Rust,
+                ProjectValidationAction::Check,
+                None
+            ),
+            if durable {
+                RequiredValidationStatus::Satisfied
+            } else {
+                RequiredValidationStatus::Unavailable
+            }
+        );
+    }
+}
+
+#[test]
 fn required_test_evidence_rejects_partial_or_uncertain_validation() {
     use crate::{required_project_validation_evidence, RequiredValidationStatus as Status};
     use webcodex_core::project_validation::{ProjectValidationAction, ProjectValidationAdapter};

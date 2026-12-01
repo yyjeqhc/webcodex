@@ -572,6 +572,7 @@ impl ToolRuntime {
                 policy_root.as_deref(),
                 &evidence.summary,
                 session_changed_during_snapshot || external_observations_changed_during_snapshot,
+                evidence.revision,
             );
         }
         // --- bounded suggested next actions ---

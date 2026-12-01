@@ -386,6 +386,7 @@ impl ToolRuntime {
                 .flatten(),
             &evidence.summary,
             session_changed_during_snapshot || external_observations_changed_during_snapshot,
+            evidence.revision,
         );
         let acceptance_context = || AcceptanceContext {
             outputs: task_outputs.as_ref(),

@@ -1444,6 +1444,144 @@ async fn quality_policy_blocks_finish_even_when_validation_summary_is_omitted() 
 }
 
 #[tokio::test]
+async fn quality_policy_long_attempt_finishes_with_required_evidence() {
+    use crate::tool_runtime::kernel::*;
+    use crate::tool_runtime::tool_audit::session_log_arguments_for_tool_request;
+
+    use webcodex_core::validation_source::ValidationSourceState;
+    let tmp = tempfile::tempdir().unwrap();
+    init_git_repo(tmp.path());
+    commit_file(tmp.path(), "README.md", "base\n", "base");
+    let client = "coding-finish-quality-long";
+    let canonical = format!("agent:{client}:demo");
+    let root = format!("wc_projroot_{}", "a".repeat(64));
+    let policies = crate::project_quality_policy::ProjectQualityPolicies::from_json(
+        &serde_json::to_vec(&json!({"projects":[{
+            "project":canonical,"expected_root_fingerprint":root,
+            "adapter":"rust","required":{"check":true,"test":{"min_tests":2}}
+        }]}))
+        .unwrap(),
+    )
+    .unwrap();
+    let runtime = test_runtime().with_project_quality_policies(policies);
+    let auth = auth_context(None, true);
+    let project =
+        register_runner_project_at_path_with_auth(&runtime, client, "demo", tmp.path(), &auth)
+            .await;
+    assert_eq!(project, canonical);
+    let mut row =
+        named_registered_project(client, "demo", "demo", &tmp.path().to_string_lossy(), 1);
+    row.root_fingerprint = Some(root);
+    crate::test_support::apply_project_inventory_snapshot(
+        &runtime.runner_registry,
+        client,
+        "inst",
+        vec![row],
+    )
+    .await;
+    let start =
+        work_on_project_serviced(&runtime, client, &project, "long quality closeout", &auth).await;
+    assert!(start.success, "{:?}", start.error);
+    let session_id = start.output["session_id"].as_str().unwrap().to_string();
+    for _ in 0..110 {
+        record_coding_task_tool_event(
+            &runtime,
+            &session_id,
+            "read_files",
+            json!({"project":project}),
+            true,
+            json!({}),
+        );
+    }
+    let display = runtime.sessions.summary(&session_id, Some(200)).unwrap();
+    assert!(display.events_truncated);
+    assert!(!webcodex_workflow_session::current_attempt_event_view(&display).complete);
+    let fence = runtime.validation_sources.capture(&project).unwrap();
+    for action in ["check", "test"] {
+        let input = session_log_arguments_for_tool_request(
+            "project_validate",
+            &json!({"project":project,"cwd":".","action":action,"adapter":"rust"}),
+        );
+        record_coding_task_tool_event(
+            &runtime,
+            &session_id,
+            "project_validate",
+            input,
+            true,
+            json!({"exit_code":0,"execution_state":"completed","cwd":".","backend":"rust",
+                "action":action,"adapter":if action=="check" {"cargo_check"} else {"cargo_test"},
+                "validation_target_id": if action=="check" {"target:0123456789abcdef01234567"} else {"target:abcdef0123456789abcdef01"},
+                "stdout_tail":"","stderr_tail":"","tests_detected":true,"tests_run_count":2,
+                "tests_passed":2,"tests_failed":0,"zero_tests_run":false,
+                "source_state":ValidationSourceState::observe(Some(&fence),Some(&fence))}),
+        );
+    }
+    for summary_only in [false, true] {
+        let task = tokio::spawn({
+            let runtime = runtime.clone();
+            let project = project.clone();
+            let session_id = session_id.clone();
+            let auth = auth.clone();
+            async move {
+                let outcome = runtime.call_tool_with_invocation_metadata(
+                    ToolCallRequest {
+                        tool_name: "finish_coding_task".into(),
+                        arguments: json!({"project":project,"session_id":session_id,"summary_only":summary_only,
+                            "include_diff":false,"include_workspace":true,"include_hygiene":true,
+                            "include_handoff":false,"include_validation_summary":false}),
+                    },
+                    ToolCallContext {
+                        transport: ToolTransport::Mcp, session_id:None, auth:Some(&auth), window:None,
+                        record_oauth_scope_denials:false, host_file_import_trust:HostFileImportTrust::Untrusted,
+                    },
+                    ToolInvocationMetadata {
+                        control: summary_only.then(|| serde_json::from_value(
+                            json!({"after_success":{"session_close":{"session_id":session_id}}})
+                        ).unwrap()),
+                        ..Default::default()
+                    },
+                    ToolProtocolCapabilities { control_sidecars:true, ..Default::default() },
+                ).await;
+                assert!(outcome.error_status.is_none(), "{:?}", outcome.error_status);
+                outcome.result.unwrap()
+            }
+        });
+        service_agent_task_until_finished(&runtime, client, &task, "long quality finish").await;
+        let result = task.await.unwrap();
+        assert!(result.success, "{:?}", result.error);
+        assert_eq!(
+            result.output["task_outcome"]["blocking"], false,
+            "{}",
+            result.output
+        );
+        assert!(
+            result.output["task_outcome"]["warning_reasons"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("required_validation_source_unproven")),
+            "{}",
+            result.output
+        );
+        if summary_only {
+            assert_eq!(
+                result.output["control"]["after_success"]["success"], true,
+                "{}",
+                result.output
+            );
+        }
+        assert_eq!(
+            runtime
+                .sessions
+                .summary(&session_id, None)
+                .unwrap()
+                .lifecycle
+                .allows_mutation(),
+            !summary_only
+        );
+    }
+}
+
+#[tokio::test]
 async fn finish_coding_task_blocking_closeout_does_not_seal_final_changes() {
     let tmp = tempfile::tempdir().unwrap();
     init_git_repo(tmp.path());

@@ -68,6 +68,40 @@ pub fn required_project_validation_evidence(
     action: ProjectValidationAction,
     min_tests: Option<u64>,
 ) -> RequiredValidationStatus {
+    let attempt = current_attempt_event_view(summary);
+    required_project_validation_evidence_at(
+        summary,
+        attempt.complete.then_some(attempt.attempt_start),
+        adapter,
+        action,
+        min_tests,
+    )
+}
+
+/// Evaluate the store's revision-fenced bounded suffix without treating
+/// display truncation as evidence loss or claiming full attempt completeness.
+pub fn required_project_validation_evidence_from_retained(
+    evidence: &webcodex_workflow_session::RetainedAttemptEvidence,
+    adapter: ProjectValidationAdapter,
+    action: ProjectValidationAction,
+    min_tests: Option<u64>,
+) -> RequiredValidationStatus {
+    required_project_validation_evidence_at(
+        evidence.summary(),
+        evidence.attempt_start(),
+        adapter,
+        action,
+        min_tests,
+    )
+}
+
+fn required_project_validation_evidence_at(
+    summary: &SessionSummary,
+    attempt_start: Option<usize>,
+    adapter: ProjectValidationAdapter,
+    action: ProjectValidationAction,
+    min_tests: Option<u64>,
+) -> RequiredValidationStatus {
     use RequiredValidationStatus as Status;
     let Some(project) = summary.project.as_deref() else {
         return Status::Unavailable;
@@ -84,16 +118,18 @@ pub fn required_project_validation_evidence(
         (ProjectValidationAction::Test, Some(1..=1_000_000)) => "test",
         _ => return Status::Unavailable,
     };
-    let attempt = current_attempt_event_view(summary);
-    if !attempt.complete || summary.unclosed_mutating_call {
+    let Some(attempt_start) = attempt_start else {
+        return Status::Unavailable;
+    };
+    if summary.unclosed_mutating_call {
         return Status::Unavailable;
     }
-    let latest_change = latest_material_workspace_change(summary, attempt.attempt_start);
+    let latest_change = latest_material_workspace_change(summary, attempt_start);
     let Some((latest_index, latest)) = summary
         .events
         .iter()
         .enumerate()
-        .skip(attempt.attempt_start)
+        .skip(attempt_start)
         .filter(|(_, start)| {
             default_target(start, project, &summary.session_id, adapter, action_name)
         })
@@ -120,7 +156,7 @@ pub fn required_project_validation_evidence(
     else {
         return Status::Unavailable;
     };
-    if start_index < attempt.attempt_start {
+    if start_index < attempt_start {
         return Status::Unavailable;
     }
     if latest_change.is_some_and(|change| start_index <= change) {

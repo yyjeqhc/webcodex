@@ -160,6 +160,14 @@ boundary：installer 会 fail closed，避免与旧进程争抢地址。先停�
 加载文件，修改后需重启。未设置时，closeout 行为保持不变。无效配置会导致
 启动失败（文件上限为 64 KiB，最多 128 个项目条目）。
 
+通过已授权的 operator runtime 连接调用
+`list_runners(client_id="<runner-id>", include_projects=true, summary_only=false)`。
+在已连接 Runner 的完整 inventory（`runners[].projects[]`）中选择准确的已启用
+Project；如有需要，使用同一 client ID 和 `projects_next_offset` 继续分页。
+canonical Project ID 为 `agent:<client_id>:<project.id>`，将该条目的
+`root_fingerprint` 原样复制到 `expected_root_fingerprint`。若 inventory 不完整
+或 fingerprint 缺失，应等待 Runner 的当前 inventory，不要从路径推断 fingerprint。
+
 示例（请替换为已注册 Project 的 canonical ID 和根目录 fingerprint）：
 
 ```json
@@ -182,6 +190,11 @@ boundary：installer 会 fail closed，避免与旧进程争抢地址。先停�
 不可用、fence 未知或测试数量不足的证据都会阻止完成，即使调用者省略验证摘要。
 未跨越的 observed mutation fence 只满足执行证据要求，**不能**证明源码新鲜度；
 源码新鲜度仍为 unproven。注册根目录身份不匹配或不可用也会阻止 closeout。
+
+执行证据从相同 closeout revision 的有界保留 Session 历史读取，不依赖公开摘要的
+200 条事件限制。即使较早的 attempt 指令离开近期事件缓存，也可通过现有持久账本
+确认其身份。精确调用及终态结果必须保留在近期窗口中；可在同一 attempt 中重新
+运行所需验证以提供新证据。若 attempt 身份确实丢失或执行证据不完整，仍阻止完成。
 
 该功能不是自动运行测试、OS sandbox、commit/deploy gate，也不改变本地 CLI
 执行或显式放弃 Session 的行为。它复用现有 Runner 验证契约，无需 Runner 端配置。

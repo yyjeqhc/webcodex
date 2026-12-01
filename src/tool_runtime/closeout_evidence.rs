@@ -88,10 +88,11 @@ impl ToolRuntime {
         root_fingerprint: Option<&str>,
         summary: &SessionSummary,
         snapshot_changed: bool,
+        revision: Option<(u64, u64)>,
     ) {
         use super::closeout_facts::RequiredValidationFact;
         use webcodex_core::project_validation::ProjectValidationAction;
-        use webcodex_validation::required_project_validation_evidence;
+        use webcodex_validation::required_project_validation_evidence_from_retained;
         let Some(policy) = self.project_quality_policies.get(project) else {
             return;
         };
@@ -105,16 +106,26 @@ impl ToolRuntime {
             facts.quality_policy_error = Some("required_validation_snapshot_changed");
             return;
         }
+        // Use the existing retained ledger, not the public 200-event display
+        // window. The store checks the exact event/message revision under its
+        // lock and proves the current-attempt identity for the bounded suffix.
+        let Some(mut retained) = revision.and_then(|revision| {
+            self.sessions
+                .retained_attempt_evidence_at(&summary.session_id, revision)
+        }) else {
+            facts.quality_policy_error = Some("required_validation_snapshot_changed");
+            return;
+        };
         // Reobserve the existing source fence as late as the canonical decision.
         // This only detects observed mutations, not arbitrary external writes.
-        let summary = self.refresh_validation_source_summary(summary);
+        self.refresh_validation_source_states(retained.events_mut());
         let mut require = |action, min_tests| {
             facts.required_validation.push(RequiredValidationFact {
                 action,
                 adapter: policy.adapter,
                 min_tests,
-                status: required_project_validation_evidence(
-                    &summary,
+                status: required_project_validation_evidence_from_retained(
+                    &retained,
                     policy.adapter,
                     action,
                     min_tests,
@@ -126,6 +137,10 @@ impl ToolRuntime {
         }
         if let Some(test) = &policy.required.test {
             require(ProjectValidationAction::Test, Some(test.min_tests));
+        }
+        if revision != self.sessions.handoff_revision(&summary.session_id) {
+            facts.required_validation.clear();
+            facts.quality_policy_error = Some("required_validation_snapshot_changed");
         }
     }
 

@@ -537,6 +537,12 @@ fn mcp_tool_action_audit_ids(
         return None;
     }
     let mut ids = serde_json::Map::new();
+    if let Some(client_id) = &correlation.status_runner {
+        ids.insert(
+            "status_runner_sha256".into(),
+            Value::String(crate::action_audit_sessions::runner_digest(client_id)),
+        );
+    }
     if let Some(goal_id) = observed_goal_plan_id {
         ids.insert("goal_id".to_string(), Value::String(goal_id.to_string()));
     }
@@ -1051,6 +1057,31 @@ pub async fn mcp_post(req: &mut Request, depot: &mut Depot, res: &mut Response) 
             return;
         }
     };
+
+    if tool_correlation.status_runner.is_some() {
+        // The local Tunnel sets its marker after filtering ingress headers. Only the
+        // authenticated Server operator on a loopback listener may assert this source.
+        let mut marker = req
+            .headers()
+            .get_all(webcodex_openai_tunnel::LOCAL_FORWARD_HEADER)
+            .iter();
+        let local_forward = authority_config.is_loopback_bound()
+            && marker.next().is_some_and(|v| v.as_bytes() == b"1")
+            && marker.next().is_none();
+        let eligible = auth.as_ref().is_some_and(|a| {
+            a.personal_user_id().is_some()
+                || a.managed_oauth_window_identity().is_some()
+                || (a.kind == crate::auth::AuthKind::Bootstrap && local_forward)
+        });
+        if !eligible
+            || !window
+                .identity
+                .as_ref()
+                .is_some_and(|w| w.source() == "openai-session")
+        {
+            tool_correlation.status_runner = None;
+        }
+    }
 
     let job_correlation = match &outcome {
         McpOutcome::Ok(body) => mcp_tool_job_audit_correlation(tool_name.as_deref(), body),

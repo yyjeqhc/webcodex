@@ -3,6 +3,8 @@ import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { useLocale } from "../../i18n/locale";
 import { useProduct } from "../../i18n/product";
 import type { DesktopState } from "../../models/topology";
+import { desktopIdentity } from "../../lib/desktop-observation";
+import { ChatgptRunnerCheck } from "../connection/ChatgptRunnerCheck";
 import { ChatgptObservation } from "../workspace/WorkspaceStatus";
 
 // Runtime IDs, never an inferred folder name or user-provided label.
@@ -15,7 +17,7 @@ export function FirstReadGuide({ state, onProjects }: { state: DesktopState; onP
   const { t } = useLocale(); const p = useProduct();
   const target = firstReadTarget(state);
   const runner = state.topology?.runner.kind === "local" ? state.workspace_runner?.client_id : null;
-  const identity = JSON.stringify([state.persistent_environment, state.workspace_runner?.client_id, target?.project]);
+  const identity = desktopIdentity(state);
   // An ephemeral user report never changes native observation or readiness.
   const [reportedIdentity, setReportedIdentity] = useState<string | null>(null);
   const [copiedIdentity, setCopiedIdentity] = useState<string | null>(null);
@@ -41,7 +43,8 @@ export function FirstReadGuide({ state, onProjects }: { state: DesktopState; onP
       <p>{t(!localRunner ? "completion.noRunner" : !state.workspace_runner ? "completion.identityPending" : "completion.projectNeeded")}</p>
       {localRunner && onProjects && <button type="button" className="secondary-button" disabled={busy} onClick={onProjects}>{p("projects")}</button>}
     </>}
-    <ChatgptObservation state={state} />
+    {runner && <ChatgptRunnerCheck key={identity} runner={runner} ready={state.readiness.runtime_ready && !busy} />}
+    {target && <ChatgptObservation state={state} />}
   </section>;
 }
 export function FirstRunCompletion({ onComplete, onProjects, onConnection }: {

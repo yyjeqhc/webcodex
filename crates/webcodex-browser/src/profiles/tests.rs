@@ -75,3 +75,20 @@ fn live_chrome_singleton_cannot_be_replaced_or_adopted() {
         })
     ));
 }
+
+#[cfg(windows)]
+#[test]
+fn old_elevated_creation_does_not_discard_existing_data() {
+    // An older elevated Runner could leave this directory with Administrators
+    // ownership. This test observes the real Windows owner when available and
+    // never alters existing test fixture ownership.
+    let (_temp, root) = root();
+    std::fs::create_dir(&root).unwrap();
+    let marker = root.join("retained-profile-data");
+    std::fs::write(&marker, b"must-be-preserved").unwrap();
+    let outcome = private_dir(&root);
+    if let Err(error) = outcome {
+        assert_eq!(error.kind, "browser_state_owner_recovery_required");
+    }
+    assert_eq!(std::fs::read(&marker).unwrap(), b"must-be-preserved");
+}

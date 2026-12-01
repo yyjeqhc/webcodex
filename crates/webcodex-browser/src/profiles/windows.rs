@@ -1,5 +1,5 @@
 //! Private Browser profiles/bridge credentials use a protected user DACL.
-use super::{state_error, BrowserResult};
+use super::{owner_recovery_required, state_error, BrowserResult};
 use std::{ffi::c_void, os::windows::ffi::OsStrExt, path::Path, ptr};
 use windows_sys::Win32::{
     Foundation::{CloseHandle, LocalFree},
@@ -72,6 +72,49 @@ fn current_sid() -> BrowserResult<String> {
     result
 }
 
+pub(super) fn runner_is_elevated() -> BrowserResult<bool> {
+    let mut token = ptr::null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return Err(state_error());
+    }
+    let result = (|| {
+        let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut returned = 0;
+        if unsafe {
+            GetTokenInformation(
+                token,
+                TokenElevation,
+                (&mut elevation as *mut TOKEN_ELEVATION).cast(),
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut returned,
+            )
+        } == 0
+        {
+            return Err(state_error());
+        }
+        Ok(elevation.TokenIsElevated != 0)
+    })();
+    unsafe {
+        CloseHandle(token);
+    }
+    result
+}
+
+fn owner_mismatch_policy(
+    expected: &str,
+    owner: &str,
+    created: bool,
+    path: &Path,
+) -> BrowserResult<bool> {
+    if owner == expected {
+        return Ok(false);
+    }
+    if !created {
+        return Err(owner_recovery_required(path));
+    }
+    Ok(true)
+}
+
 pub(super) fn private_path(path: &Path, created: bool) -> BrowserResult<()> {
     let expected = current_sid()?;
     let mut name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -94,13 +137,10 @@ pub(super) fn private_path(path: &Path, created: bool) -> BrowserResult<()> {
         return Err(state_error());
     }
     let result = (|| {
-        if sid_text(owner)? != expected {
+        if owner_mismatch_policy(&expected, &sid_text(owner)?, created, path)? {
             // Elevated Windows tokens can create files with Administrators as
             // their default owner. Normalize ownership only for objects this
             // call has just created; never take over existing Browser state.
-            if !created {
-                return Err(state_error());
-            }
             let user_sid_text = format!("{expected}\0").encode_utf16().collect::<Vec<_>>();
             let mut user_sid = ptr::null_mut();
             if unsafe { ConvertStringSidToSidW(user_sid_text.as_ptr(), &mut user_sid) } == 0 {
@@ -200,4 +240,23 @@ pub(super) fn private_path(path: &Path, created: bool) -> BrowserResult<()> {
         LocalFree(descriptor);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_elevated_creation_requires_manual_recovery_not_reownership() {
+        let user = "S-1-5-21-123";
+        let admins = "S-1-5-32-544";
+        let existing =
+            owner_mismatch_policy(user, admins, false, Path::new("legacy-browser")).unwrap_err();
+        assert_eq!(existing.kind, "browser_state_owner_recovery_required");
+        assert!(existing.message.contains("legacy-browser"));
+        assert!(owner_mismatch_policy(user, admins, true, Path::new("new-browser")).unwrap());
+        assert!(
+            !owner_mismatch_policy(user, user, false, Path::new("existing-good-browser")).unwrap()
+        );
+    }
 }

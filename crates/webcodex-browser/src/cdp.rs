@@ -361,43 +361,18 @@ const LINUX_CHROMIUM_EXECUTABLES: &[&str] = &[
 ];
 
 #[cfg(target_os = "windows")]
-fn windows_playwright_chromium_candidates(root: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return Vec::new();
-    };
-    let mut versions = entries
-        .flatten()
-        .filter_map(|entry| {
-            let revision = entry
-                .file_name()
-                .to_str()?
-                .strip_prefix("chromium-")?
-                .parse::<u32>()
-                .ok()?;
-            Some((revision, entry.path().join("chrome-win64/chrome.exe")))
-        })
-        .collect::<Vec<_>>();
-    versions.sort_by(|a, b| b.0.cmp(&a.0));
-    versions
-        .into_iter()
-        .map(|(_, executable)| executable)
-        .collect()
+fn windows_explicit_browser_path(raw: &std::ffi::OsStr) -> Option<PathBuf> {
+    let path = PathBuf::from(raw);
+    (path.is_absolute() && path.is_file()).then_some(path)
 }
 
 pub fn discover_chromium_executable() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     {
-        // A Playwright-installed Chromium is preferred when available: on
-        // elevated Windows Runners its child remains owned by this process,
-        // unlike some installed Edge/Chrome launcher shims.
-        if let Some(root) = std::env::var_os("PLAYWRIGHT_BROWSERS_PATH") {
-            let root = Path::new(&root);
-            if root.is_absolute() {
-                if let Some(browser) = first_existing(windows_playwright_chromium_candidates(root))
-                {
-                    return Some(browser);
-                }
-            }
+        // A pinned WebCodex override is deliberate; unrelated Playwright
+        // caches must not change an existing managed profile's browser.
+        if let Some(executable) = std::env::var_os("WEBCODEX_BROWSER_EXECUTABLE") {
+            return windows_explicit_browser_path(&executable);
         }
         let bases = ["PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"]
             .into_iter()
@@ -539,7 +514,11 @@ impl CdpBackend {
     ) -> BrowserResult<Self> {
         let mut command = Command::new(executable);
         #[cfg(target_os = "windows")]
-        command.arg("--disable-features=AutoDeElevate");
+        if crate::profiles::runner_is_elevated()? {
+            // Only owned launches from elevated Runners need this workaround.
+            // This retains elevation; Chromium renderer sandboxing is separate.
+            command.arg("--disable-features=AutoDeElevate");
+        }
         if headless {
             command.arg("--headless=new");
         }
@@ -5085,18 +5064,19 @@ Connection: close
 
     #[cfg(windows)]
     #[test]
-    fn playwright_chromium_cache_prefers_highest_numeric_revision() {
+    fn explicit_browser_selection_requires_absolute_existing_file() {
+        use std::ffi::OsStr;
         let fixture = tempfile::tempdir().unwrap();
-        for revision in [1208_u32, 1234] {
-            let browser = fixture
-                .path()
-                .join(format!("chromium-{revision}/chrome-win64/chrome.exe"));
-            std::fs::create_dir_all(browser.parent().unwrap()).unwrap();
-            std::fs::write(browser, b"").unwrap();
-        }
-        let candidates = windows_playwright_chromium_candidates(fixture.path());
-        assert!(candidates[0].to_string_lossy().contains("chromium-1234"));
-        assert!(candidates[1].to_string_lossy().contains("chromium-1208"));
+        let browser = fixture.path().join("chrome.exe");
+        std::fs::write(&browser, b"").unwrap();
+        assert_eq!(
+            windows_explicit_browser_path(browser.as_os_str()),
+            Some(browser)
+        );
+        assert!(windows_explicit_browser_path(OsStr::new("chrome.exe")).is_none());
+        assert!(
+            windows_explicit_browser_path(fixture.path().join("missing.exe").as_os_str()).is_none()
+        );
     }
 
     #[test]

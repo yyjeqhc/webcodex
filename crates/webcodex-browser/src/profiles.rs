@@ -25,6 +25,28 @@ pub(crate) fn state_error() -> BrowserError {
     )
 }
 
+#[cfg(windows)]
+pub(crate) fn owner_recovery_required(path: &Path) -> BrowserError {
+    BrowserError::not_started(
+        "browser_state_owner_recovery_required",
+        format!(
+            concat!(
+                "Existing Browser state at {} has an unexpected Windows owner. ",
+                "No existing ownership or permissions were changed. ",
+                "Stop owned Browser sessions, inspect this exact path, and follow ",
+                "the safe manual recovery procedure in ",
+                "docs/architecture/browser-cdp-runtime.md."
+            ),
+            path.display()
+        ),
+    )
+}
+
+#[cfg(windows)]
+pub(crate) fn runner_is_elevated() -> BrowserResult<bool> {
+    windows::runner_is_elevated()
+}
+
 fn is_link(metadata: &std::fs::Metadata) -> bool {
     #[cfg(windows)]
     {

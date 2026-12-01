@@ -1,18 +1,13 @@
 use super::*;
 
 #[test]
+#[ignore = "requires explicit WEBCODEX_BROWSER_EXECUTABLE for real Windows CDP"]
 fn windows_owned_chromium_launch_reaches_real_cdp() {
-    let Some(root) = std::env::var_os("PLAYWRIGHT_BROWSERS_PATH") else {
-        return;
-    };
-    // Production ignores relative cache roots and falls back to other browsers.
-    if !Path::new(&root).is_absolute() {
-        return;
-    }
-    let Some(executable) = first_existing(windows_playwright_chromium_candidates(Path::new(&root)))
-    else {
-        return;
-    };
+    let executable = PathBuf::from(
+        std::env::var_os("WEBCODEX_BROWSER_EXECUTABLE")
+            .expect("set WEBCODEX_BROWSER_EXECUTABLE to an absolute Chromium executable"),
+    );
+    assert!(executable.is_absolute() && executable.is_file());
     assert_eq!(discover_chromium_executable(), Some(executable.clone()));
 
     let mut ephemeral = CdpBackend::launch(&executable).unwrap();

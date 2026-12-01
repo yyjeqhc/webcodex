@@ -302,11 +302,15 @@ impl DesktopCore {
     }
 
     fn publish_snapshot(&mut self) -> DesktopStateSnapshot {
+        self.project_connections();
+        self.publish_projected_snapshot()
+    }
+
+    fn publish_projected_snapshot(&mut self) -> DesktopStateSnapshot {
         self.snapshot.mcp_providers = self.mcp_providers.snapshot(self.mcp_applied_revision);
         self.snapshot.coding_agents = self
             .coding_agents
             .snapshot(self.coding_agents_applied_revision);
-        self.project_connections();
         self.snapshot.current_operation = None;
         self.snapshot.state_generation = self.snapshot.state_generation.saturating_add(1);
         self.snapshot.activity_sequence = self.activity.latest_sequence();

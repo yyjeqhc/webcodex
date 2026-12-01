@@ -84,8 +84,9 @@ pub use upgrade::{
 };
 
 pub use tunnel::{
-    tunnel_profile_credentials, tunnel_profile_snapshots, tunnel_profiles, tunnel_service_spec,
-    write_embedded_tunnel_health, write_embedded_tunnel_observation, write_tunnel_health,
+    tunnel_profile_credentials, tunnel_profile_observations, tunnel_profile_snapshots,
+    tunnel_profiles, tunnel_service_spec, write_embedded_tunnel_health,
+    write_embedded_tunnel_observation, write_tunnel_health, ObservedTunnelProfiles,
     TunnelConfigurationNextAction, TunnelConfigurationResult, TunnelCredentials,
     TunnelDiagnosticObservation, TunnelHostMode, TunnelProfileSnapshot, TunnelProxyUpdate,
     TunnelRecord, TunnelRuntimeObservation, TunnelState,

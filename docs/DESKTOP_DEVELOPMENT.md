@@ -132,30 +132,28 @@ and Tunnel probes through one scheduler connection; identical saved service
 specifications share one result. Embedded Tunnels continue to share their Server
 owner. A batch contains at most 18 probes (Server, Runner, and 16 profiles).
 
-Desktop's periodic UI and tray observers share in-flight work. For a persistent
-environment, a published native observation can be reused for three seconds
-while an authenticated HTTP heartbeat still agrees. Heartbeats do not extend
-that lifetime. A changed or failed heartbeat triggers a fresh native read.
-Explicit refresh, operation admission/completion, and changed environment or
-operation generations invalidate display evidence. Bootstrap, diagnostics, and
-service controls keep their fresh-read paths. Three seconds is a cache lifetime,
-not a promise that every external task change is detected within three seconds:
-detection also depends on the next observer tick and native query completion.
+Overlapping Desktop UI and tray refreshes can share a published snapshot.
+Each subsequent refresh reads current HTTP and service state, including after
+repeated authentication or Runner query failures. Within a refresh, Connections
+reuses the exact owner observations from local status, including per-owner errors.
+Each Tunnel still checks its own health file, PID and configured revision. The
+Desktop catalog can contain up to 64 profiles. Owners outside the 16-profile
+local status report are inspected separately.
 
-The cache is presentation-only. Start, stop, restart, install, and uninstall still
-use the existing control adapter and independently verify the saved task and
-live process identity. Native observations preserve task metadata, account/SID,
-action and arguments, working directory, triggers and settings, instance GUID,
-process creation time, and direct host/child ownership checks. An unconfirmed PID
-stays unconfirmed. Command-line reads dynamically resolve
-`NtQueryInformationProcess`; an unavailable or incompatible information class
-does not authorize a process or trigger a PowerShell fallback.
+The process has one native observation worker and at most eight queued batches.
+The 55-second caller deadline includes queue time. The worker returns results in
+order as each probe completes. At the deadline only outstanding probes become
+unknown. An overdue RPC rejects further reads until it returns. Expired queued
+requests and late replies are discarded. A permanently blocked RPC requires a
+process restart to restore observation.
 
-Task Scheduler RPC can stall. The reader has one worker, a queue of at most eight
-batches, and a 55-second caller deadline. Expired queued reads and late results
-are discarded. A stuck worker is not replaced with another thread; observations
-remain unavailable until the owning process is restarted. Failures never become
-evidence that an inaccessible task is absent or belongs to WebCodex.
+Start, stop, restart, install and uninstall run their live prechecks and actions
+in the existing bounded PowerShell subprocess adapter, independently of the
+observation worker. Task identity checks cover the saved account/SID, definition,
+action, arguments and working directory. Live PID checks also verify the
+instance GUID, process creation time and direct host/child relationship.
+If the native command-line query via `NtQueryInformationProcess` is unavailable,
+the PID remains unconfirmed.
 
 Focused Windows checks (in addition to the frontend checks above):
 Constructing Desktop's `AppState` can still adopt the default Environment; a
@@ -171,7 +169,7 @@ powershell -NoLogo -NoProfile -NonInteractive -Command {
   $env:APPDATA = Join-Path $testProfile 'Roaming'
   $env:LOCALAPPDATA = Join-Path $testProfile 'Local'
   New-Item -ItemType Directory -Path $env:APPDATA, $env:LOCALAPPDATA | Out-Null
-  cargo test --locked --profile dogfood --manifest-path apps/desktop/src-tauri/Cargo.toml --lib runtime_observation
+  cargo test --locked --profile dogfood --manifest-path apps/desktop/src-tauri/Cargo.toml --lib persistent_display
   exit $LASTEXITCODE
 }
 if ($LASTEXITCODE -ne 0) { throw 'Desktop observation tests failed' }

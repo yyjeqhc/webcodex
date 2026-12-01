@@ -220,6 +220,9 @@ impl ServiceErrorCode {
     }
 }
 
+/// One Server, one Runner and the sixteen profiles in a local status report.
+const MAX_BATCH_PROBES: usize = 18;
+
 pub struct ServiceManager;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -295,6 +298,28 @@ impl ServiceManager {
         platform::inspect(spec)
     }
 
+    /// Fresh service checks for lifecycle decisions. Windows user tasks use
+    /// the bounded control subprocess, independently of the observer.
+    pub(crate) fn inspect_for_control(spec: &ServiceSpec) -> Result<ServiceStatus, ServiceError> {
+        #[cfg(windows)]
+        if spec.scope == ServiceScope::User {
+            validate_spec(spec)?;
+            return windows_user::inspect_for_control(spec, false).map(|(status, _)| status);
+        }
+        Self::inspect(spec)
+    }
+
+    pub(crate) fn inspect_with_pid_for_control(
+        spec: &ServiceSpec,
+    ) -> Result<(ServiceStatus, Option<u32>), ServiceError> {
+        #[cfg(windows)]
+        if spec.scope == ServiceScope::User {
+            validate_spec(spec)?;
+            return windows_user::inspect_for_control(spec, true);
+        }
+        Self::inspect_with_pid(spec)
+    }
+
     /// Observe the owner and its live action PID in one user Task Scheduler
     /// request. Other managers keep their platform-specific PID verification.
     pub fn inspect_with_pid(
@@ -319,8 +344,7 @@ impl ServiceManager {
     pub(crate) fn inspect_many(
         probes: &[(&ServiceSpec, bool)],
     ) -> Vec<Result<(ServiceStatus, Option<u32>), ServiceError>> {
-        // One Server, one Runner, and the existing sixteen-profile limit.
-        if probes.len() > 18 {
+        if probes.len() > MAX_BATCH_PROBES {
             return probes
                 .iter()
                 .map(|_| {
@@ -332,15 +356,15 @@ impl ServiceManager {
                 .collect();
         }
         #[cfg(windows)]
-        let mut user_probes = Vec::new();
+        let (mut user_indices, mut user_probes) = (Vec::new(), Vec::new());
         let results: Vec<_> = probes
             .iter()
-            .map(|(spec, with_pid)| {
-                if let Err(error) = validate_spec(spec) {
-                    return Err(error);
-                }
+            .enumerate()
+            .map(|(_index, (spec, with_pid))| {
+                validate_spec(spec)?;
                 #[cfg(windows)]
                 if spec.scope == ServiceScope::User {
+                    user_indices.push(_index);
                     user_probes.push((*spec, *with_pid));
                     // Replaced by the native batch below, including failures.
                     return Err(ServiceError::new(
@@ -358,17 +382,12 @@ impl ServiceManager {
         #[cfg(windows)]
         {
             let mut results = results;
-            let observations = windows_user::inspect_many(&user_probes);
-            let mut observed = observations.into_iter();
-            for ((spec, _), result) in probes.iter().zip(&mut results) {
-                if spec.scope == ServiceScope::User && validate_spec(spec).is_ok() {
-                    *result = observed.next().unwrap_or_else(|| {
-                        Err(ServiceError::new(
-                            ServiceErrorCode::OwnershipUnknown,
-                            "Native service observation was incomplete",
-                        ))
-                    });
-                }
+            // Unfilled positions retain the unknown result assigned above.
+            for (index, observation) in user_indices
+                .into_iter()
+                .zip(windows_user::inspect_many(&user_probes))
+            {
+                results[index] = observation;
             }
             results
         }

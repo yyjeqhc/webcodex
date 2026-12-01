@@ -412,7 +412,7 @@ impl DesktopCore {
             ));
         }
         let observation = native
-            .tunnel_status(&store, id)
+            .tunnel_status_for_control(&store, id)
             .map_err(super::environment::desktop_error)?;
         let ownership = observation.service_status.ownership;
         match action {
@@ -501,28 +501,11 @@ impl DesktopCore {
     }
 
     fn project_persistent_connections(&mut self) {
-        let projected = (|| -> DesktopResult<ConnectionsSnapshot> {
-            let store = super::environment::store()?;
-            self.tunnel_config
-                .ensure_persistent_catalog_compatible(&store)?;
-            let profiles = webcodex_environment::tunnel_profile_snapshots(&store)
-                .map_err(super::environment::desktop_error)?;
-            let native = webcodex_environment::NativeEnvironment::new()
-                .map_err(super::environment::desktop_error)?;
-            let mut snapshot = ConnectionsSnapshot::default();
-            for profile in profiles {
-                let observation = native.tunnel_status(&store, &profile.profile_id);
-                snapshot
-                    .profiles
-                    .push(persistent_connection_projection(profile, observation));
-            }
-            snapshot.recount();
-            Ok(snapshot)
-        })();
-        self.snapshot.connections = projected.unwrap_or_else(|_| ConnectionsSnapshot {
-            config_error: true,
-            ..Default::default()
+        let profiles = super::environment::store().and_then(|store| {
+            webcodex_environment::tunnel_profile_observations(&store)
+                .map_err(super::environment::desktop_error)
         });
+        self.snapshot.connections = observed_connections(&self.tunnel_config, profiles);
     }
 
     pub(super) async fn start_connection_process(
@@ -668,7 +651,7 @@ impl DesktopCore {
             let native = webcodex_environment::NativeEnvironment::new()
                 .map_err(super::environment::desktop_error)?;
             let observation = native
-                .tunnel_status(&store, &profile_id)
+                .tunnel_status_for_control(&store, &profile_id)
                 .map_err(super::environment::desktop_error)?;
             match observation.service_status.ownership {
                 webcodex_environment::service::Ownership::Owned => {
@@ -767,6 +750,31 @@ impl DesktopCore {
             .await?;
         self.get_state().await
     }
+}
+
+pub(super) fn observed_connections(
+    config: &TunnelConfig,
+    profiles: DesktopResult<webcodex_environment::ObservedTunnelProfiles>,
+) -> ConnectionsSnapshot {
+    let profiles = profiles.and_then(|profiles| {
+        config.ensure_observed_catalog_compatible(profiles.iter().map(|(profile, _)| profile))?;
+        Ok(profiles)
+    });
+    let Ok(profiles) = profiles else {
+        return ConnectionsSnapshot {
+            config_error: true,
+            ..Default::default()
+        };
+    };
+    let mut snapshot = ConnectionsSnapshot {
+        profiles: profiles
+            .into_iter()
+            .map(|(profile, observation)| persistent_connection_projection(profile, observation))
+            .collect(),
+        ..Default::default()
+    };
+    snapshot.recount();
+    snapshot
 }
 
 fn persistent_connection_projection(

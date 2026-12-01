@@ -118,24 +118,21 @@ Windows 用户服务的周期性状态读取使用 Task Scheduler COM 和只读�
 完全相同的已保存 service specification 复用同一结果。嵌入式 Tunnel 继续共享其
 Server owner。每批最多 18 个 probe，即 Server、Runner 和 16 个 profile。
 
-Desktop 的 UI 周期观察和托盘观察会合并正在执行的读取。对于持久环境，只要经过
-认证的 HTTP heartbeat 未变化，已发布的原生观察结果可以在三秒内复用；heartbeat
-不会延长这段有效期。heartbeat 变化或失败会触发新的原生读取。显式刷新、操作准入
-或完成，以及 environment / operation generation 变化，都会使展示证据失效。
-Bootstrap、诊断和服务控制保留实时读取路径。三秒是缓存有效期，并不承诺所有外部
-计划任务变化都在三秒内被发现；发现延迟还取决于下一次观察调度和原生查询完成时间。
+Desktop 的 UI 和托盘刷新重叠时可以共享本轮发布的快照。下一轮重新读取 HTTP 和
+服务状态，连续认证失败或 Runner 查询失败也会重新读取。同一轮内，连接列表复用
+本地状态中相同服务的观察结果，包括单项错误。每个 Tunnel 仍单独核对自己的健康
+文件、PID 和配置版本。Desktop 目录最多容纳 64 个配置，本地状态报告覆盖前 16 个；
+其余配置涉及的新服务另行查询。
 
-缓存仅用于展示。启动、停止、重启、安装和卸载继续使用现有控制适配器，独立验证
-已保存任务及实际运行进程的身份。原生观察保留任务元数据、账户 / SID、action 与
-参数、工作目录、trigger 与 settings、instance GUID、进程创建时间，以及直接
-host / child 归属检查。不能确认的 PID 仍保持未确认。命令行读取动态解析
-`NtQueryInformationProcess`；information class 不可用或不兼容时，不会据此授权
-操作进程，也不会触发 PowerShell 回退。
+每个进程使用一个原生观察 worker，最多排队八批。调用者的 55 秒期限包括排队时间。
+每项 probe 完成后按顺序交付结果，到期时仅未完成项标记为未知。正在执行的 RPC
+超期后，后续读取立即返回未知，直到该 RPC 结束。过期排队请求和迟到结果会被丢弃。
+如果 RPC 永久阻塞，需重启进程才能恢复观察。
 
-Task Scheduler RPC 可能阻塞。读取器固定使用一个 worker，最多排队八批，每个
-调用者有 55 秒 deadline；过期的排队请求和迟到结果会被丢弃。阻塞 worker 不会被
-新线程替换，此时观察保持不可用，直至所属进程重启。失败不能被解释为无权访问的
-任务不存在，或被解释为该任务属于 WebCodex。
+启动、停止、重启、安装和卸载通过既有的有时限 PowerShell 子进程独立完成实时预检
+和控制。任务身份核对保存的账户 / SID、任务定义、action、参数和工作目录。验证
+运行 PID 时还会核对实例 GUID、进程创建时间和直接父子关系。原生路径通过
+`NtQueryInformationProcess` 查询命令行；接口不可用时，PID 保持未确认。
 
 除前面的 frontend 检查外，Windows 聚焦验证命令为：
 Desktop 测试构造 `AppState` 时仍可能自动读取默认 Environment；只给 Desktop state
@@ -150,7 +147,7 @@ powershell -NoLogo -NoProfile -NonInteractive -Command {
   $env:APPDATA = Join-Path $testProfile 'Roaming'
   $env:LOCALAPPDATA = Join-Path $testProfile 'Local'
   New-Item -ItemType Directory -Path $env:APPDATA, $env:LOCALAPPDATA | Out-Null
-  cargo test --locked --profile dogfood --manifest-path apps/desktop/src-tauri/Cargo.toml --lib runtime_observation
+  cargo test --locked --profile dogfood --manifest-path apps/desktop/src-tauri/Cargo.toml --lib persistent_display
   exit $LASTEXITCODE
 }
 if ($LASTEXITCODE -ne 0) { throw 'Desktop observation tests failed' }

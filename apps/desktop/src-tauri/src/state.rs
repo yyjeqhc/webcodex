@@ -22,8 +22,9 @@ mod projectless_tests;
 #[cfg(test)]
 mod reconfiguration_tests;
 mod runner_capability_grant;
-mod runtime_observation;
 mod runtime_shell;
+#[cfg(test)]
+mod runtime_status_tests;
 #[cfg(test)]
 mod shutdown_tests;
 mod ssh_resources;
@@ -108,7 +109,6 @@ pub struct AppState {
     activity: ActivityLog,
     operations: OperationController,
     refresh_lock: tokio::sync::Mutex<()>,
-    runtime_observation: runtime_observation::RuntimeObservationCache,
     runner_settings_reader: Arc<Mutex<()>>,
     shutdown_signal: CancellationSignal,
     shutdown_started: AtomicBool,

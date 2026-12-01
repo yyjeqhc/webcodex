@@ -633,6 +633,36 @@ impl NativeEnvironment {
     }
 
     pub async fn status(&mut self, store: &EnvironmentStore) -> SetupResultValue<SetupResult> {
+        self.status_and_owners(store)
+            .await
+            .map(|(status, _)| status)
+    }
+
+    /// One fresh Desktop refresh, sharing the sampled owners with Connections.
+    pub async fn status_with_tunnels(
+        &mut self,
+        store: &EnvironmentStore,
+    ) -> SetupResultValue<(SetupResult, SetupResultValue<crate::ObservedTunnelProfiles>)> {
+        let (status, owners) = self.status_and_owners(store).await?;
+        let store = store.clone();
+        let record = status.environment.clone();
+        let profiles = tokio::task::spawn_blocking(move || {
+            crate::tunnel::observe_tunnel_profiles(&store, Some(&record), owners)
+        })
+        .await
+        .unwrap_or_else(|_| {
+            Err(diagnostic(
+                "local_observation_unavailable",
+                "Tunnel status could not be observed",
+            ))
+        });
+        Ok((status, profiles))
+    }
+
+    async fn status_and_owners(
+        &mut self,
+        store: &EnvironmentStore,
+    ) -> SetupResultValue<(SetupResult, crate::local_status::ObservedOwners)> {
         let record = store
             .load_environment()?
             .or_else(|| {
@@ -648,21 +678,30 @@ impl NativeEnvironment {
         let record_copy = record.clone();
         let api_ready = observation.server_reachable && observation.authenticated;
         let runner_online = observation.runner_online;
-        match tokio::task::spawn_blocking(move || {
+        let owners = match tokio::task::spawn_blocking(move || {
             crate::local_status::collect(&store_copy, &record_copy, api_ready, runner_online)
         })
         .await
         {
-            Ok(local) => observation.local = Some(local),
-            Err(_) => observation.diagnostics.push(diagnostic(
-                "local_observation_unavailable",
-                "Native service status could not be observed",
-            )),
-        }
-        Ok(SetupResult {
-            environment: record,
-            observation,
-        })
+            Ok((local, owners)) => {
+                observation.local = Some(local);
+                owners
+            }
+            Err(_) => {
+                observation.diagnostics.push(diagnostic(
+                    "local_observation_unavailable",
+                    "Native service status could not be observed",
+                ));
+                Vec::new()
+            }
+        };
+        Ok((
+            SetupResult {
+                environment: record,
+                observation,
+            },
+            owners,
+        ))
     }
 
     /// Read-only diagnosis for the CLI and Desktop. Each local service is
@@ -1492,8 +1531,9 @@ impl EnvironmentBackend for NativeEnvironment {
                 } else {
                     Component::Runner
                 };
-                let status = ServiceManager::inspect(&service_spec(store, record, component)?)
-                    .map_err(service_error)?;
+                let status =
+                    ServiceManager::inspect_for_control(&service_spec(store, record, component)?)
+                        .map_err(service_error)?;
                 match status.ownership {
                     Ownership::Foreign => Err(diagnostic(
                         "service_owner_conflict",
@@ -2127,7 +2167,7 @@ pub(crate) fn validate_existing_request(
             && saved.request.binaries == request.binaries
     }) {
         let spec = service_spec(store, &saved, Component::Server)?;
-        ServiceManager::inspect(&spec)
+        ServiceManager::inspect_for_control(&spec)
             .map_err(service_error)?
             .ownership
             == Ownership::Owned

@@ -1,15 +1,12 @@
 //! Fresh, read-only Task Scheduler observations. No shell, WMI, or PS fallback.
 //!
-//! COM can block in a local RPC. Exactly one worker and a bounded queue contain
-//! that failure: callers have a deadline, expired requests are discarded, and a
-//! timed-out worker is never replaced. A permanently blocked COM call therefore
-//! leaves observations unknown until this process is restarted, not an unbounded
-//! number of abandoned threads. COM interfaces never cross the worker boundary.
+//! One bounded worker owns the observation apartment. Lifecycle checks run in
+//! their own bounded control process and never depend on this queue.
 use super::{
     observed_status, task_plan, ServiceError, ServiceErrorCode, ServiceSpec, ServiceStatus,
     TaskPlan,
 };
-use std::sync::{mpsc, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::core::{Interface, BSTR};
 use windows::Win32::Foundation::VARIANT_BOOL;
@@ -24,7 +21,7 @@ mod process;
 mod tests;
 
 type Observation = Result<(ServiceStatus, Option<u32>), ServiceError>;
-const MAX_BATCH_PROBES: usize = 18; // Server, Runner, and sixteen Tunnel profiles.
+use super::super::MAX_BATCH_PROBES;
 const MAX_QUEUED_BATCHES: usize = 8;
 const OBSERVATION_TIMEOUT: Duration = Duration::from_secs(55);
 const MAX_TASKS: i32 = 4096;
@@ -38,7 +35,7 @@ struct Probe {
 struct Request {
     probes: Vec<Result<Probe, ServiceError>>,
     deadline: Instant,
-    response: mpsc::SyncSender<Vec<Observation>>,
+    response: mpsc::SyncSender<Observation>,
 }
 
 fn unknown() -> ServiceError {
@@ -100,76 +97,114 @@ fn make_probe(spec: &ServiceSpec, with_pid: bool) -> Result<Probe, ServiceError>
     Ok(Probe { plan, with_pid })
 }
 
+struct Worker {
+    queue: mpsc::SyncSender<Request>,
+    active_deadline: Arc<Mutex<Option<Instant>>>,
+}
+
+static DISPLAY: OnceLock<std::io::Result<Worker>> = OnceLock::new();
 pub(super) fn inspect_many(probes: &[(&ServiceSpec, bool)]) -> Vec<Observation> {
     if probes.is_empty() {
         return Vec::new();
     }
     if probes.len() > MAX_BATCH_PROBES {
-        return probes
-            .iter()
-            .map(|_| {
-                Err(ServiceError::new(
-                    ServiceErrorCode::InvalidSpec,
-                    "Task observation batch exceeds its native input budget",
-                ))
-            })
-            .collect();
+        return vec![
+            Err(ServiceError::new(
+                ServiceErrorCode::InvalidSpec,
+                "Task observation batch exceeds its native input budget"
+            ));
+            probes.len()
+        ];
     }
-    let prepared = probes
-        .iter()
-        .map(|(spec, pid)| make_probe(spec, *pid))
-        .collect();
-    static WORKER: OnceLock<Result<mpsc::SyncSender<Request>, ()>> = OnceLock::new();
-    let worker = WORKER.get_or_init(|| spawn_worker(observe_batch).map_err(|_| ()));
-    let result = match worker {
-        Ok(worker) => request(worker, prepared, OBSERVATION_TIMEOUT),
-        Err(()) => Err(unknown()),
-    };
-    result.unwrap_or_else(|error| probes.iter().map(|_| Err(error.clone())).collect())
+    let worker = DISPLAY.get_or_init(|| spawn_worker(observe_batch));
+    match worker {
+        Ok(worker) => worker.request(
+            probes
+                .iter()
+                .map(|(spec, pid)| make_probe(spec, *pid))
+                .collect(),
+            OBSERVATION_TIMEOUT,
+        ),
+        Err(_) => vec![Err(unknown()); probes.len()],
+    }
 }
 
-fn request(
-    worker: &mpsc::SyncSender<Request>,
-    probes: Vec<Result<Probe, ServiceError>>,
-    timeout: Duration,
-) -> Result<Vec<Observation>, ServiceError> {
-    let deadline = Instant::now() + timeout;
-    let (response, receive) = mpsc::sync_channel(1);
-    // Never block trying to enqueue behind a stalled COM call.
-    worker
-        .try_send(Request {
-            probes,
-            deadline,
-            response,
-        })
-        .map_err(|_| unknown())?;
-    let result = receive
-        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        .map_err(|_| unknown())?;
-    check_deadline(deadline)?;
-    Ok(result)
+impl Worker {
+    fn request(
+        &self,
+        probes: Vec<Result<Probe, ServiceError>>,
+        timeout: Duration,
+    ) -> Vec<Observation> {
+        let count = probes.len();
+        let deadline = Instant::now() + timeout;
+        // A wedged worker cannot drain its queue. In particular a subsequent
+        // Desktop projection must not wait another full timeout per profile.
+        if self
+            .active_deadline
+            .lock()
+            .unwrap()
+            .is_some_and(|active| active <= Instant::now())
+        {
+            return vec![Err(unknown()); count];
+        }
+        let (response, receive) = mpsc::sync_channel(count);
+        let mut results = Vec::with_capacity(count);
+        if self
+            .queue
+            .try_send(Request {
+                probes,
+                deadline,
+                response,
+            })
+            .is_ok()
+        {
+            while results.len() < count {
+                match receive.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                    Ok(observation) => results.push(observation),
+                    Err(_) => break,
+                }
+            }
+        }
+        results.resize_with(count, || Err(unknown()));
+        results
+    }
 }
 
-fn spawn_worker(
-    mut observe: impl FnMut(Vec<Result<Probe, ServiceError>>, Instant) -> Vec<Observation>
-        + Send
-        + 'static,
-) -> std::io::Result<mpsc::SyncSender<Request>> {
-    let (send, receive) = mpsc::sync_channel::<Request>(MAX_QUEUED_BATCHES);
+fn spawn_worker(mut observe: impl FnMut(Request) + Send + 'static) -> std::io::Result<Worker> {
+    let (queue, receive) = mpsc::sync_channel::<Request>(MAX_QUEUED_BATCHES);
+    let active_deadline = Arc::new(Mutex::new(None));
+    let active = Arc::clone(&active_deadline);
     std::thread::Builder::new()
         .name("webcodex-task-observer".into())
         .spawn(move || {
             while let Ok(request) = receive.recv() {
-                if check_deadline(request.deadline).is_err() {
-                    continue;
-                }
-                let result = observe(request.probes, request.deadline);
                 if check_deadline(request.deadline).is_ok() {
-                    let _ = request.response.try_send(result);
+                    *active.lock().unwrap() = Some(request.deadline);
+                    observe(request);
+                    *active.lock().unwrap() = None;
                 }
             }
         })?;
-    Ok(send)
+    Ok(Worker {
+        queue,
+        active_deadline,
+    })
+}
+
+impl Request {
+    // Results are emitted in input order. The reply channel has one slot per
+    // probe, so publication cannot block COM cleanup or a subsequent request.
+    fn observe(self, mut probe_one: impl FnMut(Probe) -> Observation) {
+        for probe in self.probes {
+            if check_deadline(self.deadline).is_err() {
+                break;
+            }
+            let result = probe.and_then(&mut probe_one);
+            if check_deadline(self.deadline).is_err() || self.response.try_send(result).is_err() {
+                break;
+            }
+        }
+    }
 }
 
 struct Apartment;
@@ -212,15 +247,15 @@ fn context() -> Result<Context, ServiceError> {
     })
 }
 
-fn observe_batch(probes: Vec<Result<Probe, ServiceError>>, deadline: Instant) -> Vec<Observation> {
+fn observe_batch(request: Request) {
+    let deadline = request.deadline;
     let apartment = Apartment::new();
     // Apartment is dropped only after every COM object (including Context).
     let context = apartment
         .as_ref()
         .map_err(Clone::clone)
         .and_then(|_| context());
-    probes.into_iter().map(|probe| {
-        let probe = probe?;
+    request.observe(|probe| {
         check_deadline(deadline)?;
         let context = context.as_ref().map_err(Clone::clone)?;
         if probe.plan.sid != context.owner.identity || probe.plan.home != context.owner.home {
@@ -228,7 +263,7 @@ fn observe_batch(probes: Vec<Result<Probe, ServiceError>>, deadline: Instant) ->
                 "Run this user service operation as the saved environment owner; no system fallback is allowed"));
         }
         observe(context, &probe, deadline)
-    }).collect()
+    });
 }
 
 fn read_task(

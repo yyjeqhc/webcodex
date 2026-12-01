@@ -304,68 +304,193 @@ fn native_task_absence_requires_explicit_file_not_found_not_access_or_rpc_failur
     }
 }
 
+fn probe(id: &str) -> Result<Probe, ServiceError> {
+    let mut plan = plan();
+    plan.id = id.to_owned();
+    Ok(Probe {
+        plan,
+        with_pid: false,
+    })
+}
+
 #[test]
-fn native_worker_timeout_does_not_spawn_replacements_or_observe_expired_queue_entries() {
+fn native_worker_keeps_finished_probes_and_recovers_after_a_stall() {
+    let (started, entered) = mpsc::sync_channel(1);
+    let (release, blocked) = mpsc::sync_channel(1);
+    let (resumed, finished) = mpsc::sync_channel(1);
     let calls = Arc::new(AtomicUsize::new(0));
-    let observed_calls = calls.clone();
-    let (started, receive_started) = mpsc::sync_channel(1);
-    let (release, wait_release) = mpsc::sync_channel(1);
-    let worker = spawn_worker(move |_, _| {
-        if observed_calls.fetch_add(1, Ordering::SeqCst) == 0 {
-            started.send(()).unwrap();
-            wait_release.recv_timeout(Duration::from_secs(2)).unwrap();
-        }
-        vec![Ok((ServiceStatus::absent("fixture"), None))]
+    let observed = Arc::clone(&calls);
+    let worker = spawn_worker(move |request| {
+        observed.fetch_add(1, Ordering::SeqCst);
+        request.observe(|probe| {
+            if probe.plan.id == "tunnel" {
+                started.send(()).unwrap();
+                blocked.recv_timeout(Duration::from_secs(10)).unwrap();
+                resumed.send(()).unwrap();
+            }
+            Ok((ServiceStatus::absent(&probe.plan.id), None))
+        });
     })
     .unwrap();
-    let (response, _first_receive) = mpsc::sync_channel(1);
-    assert!(worker
-        .try_send(Request {
-            probes: vec![],
-            deadline: Instant::now() + Duration::from_secs(2),
+    std::thread::scope(|scope| {
+        let batch = scope.spawn(|| {
+            worker.request(
+                vec![probe("server"), probe("runner"), probe("tunnel")],
+                Duration::from_secs(1),
+            )
+        });
+        entered.recv_timeout(Duration::from_secs(3)).unwrap();
+        // Saturate this worker's queue while the last probe is parked. These
+        // expired entries must be discarded, even after the RPC returns.
+        for _ in 0..MAX_QUEUED_BATCHES {
+            let (response, _) = mpsc::sync_channel(1);
+            assert!(worker
+                .queue
+                .try_send(Request {
+                    probes: vec![probe("expired")],
+                    deadline: Instant::now(),
+                    response,
+                })
+                .is_ok());
+        }
+        assert_eq!(
+            worker.request(vec![probe("overflow")], Duration::from_secs(1))[0]
+                .as_ref()
+                .unwrap_err()
+                .code,
+            ServiceErrorCode::OutcomeUnknown
+        );
+        let result = batch.join().unwrap();
+        assert_eq!(result[0].as_ref().unwrap().0.id, "server");
+        assert_eq!(result[1].as_ref().unwrap().0.id, "runner");
+        assert_eq!(
+            result[2].as_ref().unwrap_err().code,
+            ServiceErrorCode::OutcomeUnknown
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        release.send(()).unwrap();
+    });
+    finished.recv_timeout(Duration::from_secs(3)).unwrap();
+    // Wait for the worker to discard the expired entries, using a FIFO marker
+    // instead of a sleep. The late tunnel result belongs to the closed reply.
+    let (response, receive) = mpsc::sync_channel(1);
+    worker
+        .queue
+        .send(Request {
+            probes: vec![probe("fresh")],
+            deadline: Instant::now() + Duration::from_secs(3),
             response,
         })
-        .is_ok());
-    receive_started
-        .recv_timeout(Duration::from_secs(1))
         .unwrap();
-    // The worker is already inside the blocked observation before starting the
-    // caller deadline; thread-start scheduling cannot invalidate this fixture.
-    assert!(request(&worker, vec![], Duration::from_millis(20)).is_err());
-    for _ in 0..MAX_QUEUED_BATCHES - 2 {
+    assert_eq!(
+        receive
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap()
+            .0
+            .id,
+        "fresh"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let next = worker.request(vec![probe("next")], Duration::from_secs(3));
+    assert_eq!(next[0].as_ref().unwrap().0.id, "next");
+}
+
+#[test]
+fn stalled_display_worker_does_not_gate_service_control() {
+    // Use a separate libtest process so occupying the real process-wide display
+    // worker cannot interfere with any other concurrently running test.
+    const CHILD: &str = "WEBCODEX_ISOLATED_STALLED_OBSERVER_TEST";
+    if std::env::var_os(CHILD).is_none() {
+        use crate::process::CommandOutputExt;
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "service::windows_user::native::tests::stalled_display_worker_does_not_gate_service_control"])
+            .env(CHILD, "1").bounded_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        return;
+    }
+    use crate::service::{
+        current_account, Ownership, ServiceAccount, ServiceManager, ServiceScope,
+    };
+    let (started, entered) = mpsc::sync_channel(1);
+    let (_release, blocked) = mpsc::sync_channel::<()>(1);
+    let worker = spawn_worker(move |_| {
+        started.send(()).unwrap();
+        let _ = blocked.recv_timeout(Duration::from_secs(55));
+    });
+    assert!(DISPLAY.set(worker).is_ok());
+    let worker = DISPLAY.get().unwrap().as_ref().unwrap();
+    let (response, _) = mpsc::sync_channel(1);
+    worker
+        .queue
+        .send(Request {
+            probes: vec![probe("stuck")],
+            deadline: Instant::now() + Duration::from_secs(10),
+            response,
+        })
+        .unwrap();
+    entered.recv_timeout(Duration::from_secs(3)).unwrap();
+    // Fill the queue so accidental reads deterministically return unknown.
+    for _ in 0..MAX_QUEUED_BATCHES {
         let (response, _) = mpsc::sync_channel(1);
-        assert!(worker
+        worker
+            .queue
             .try_send(Request {
                 probes: vec![],
                 deadline: Instant::now(),
-                response
+                response,
             })
-            .is_ok());
+            .unwrap();
     }
-    let (response, receive) = mpsc::sync_channel(1);
-    assert!(worker
-        .try_send(Request {
-            probes: vec![],
-            deadline: Instant::now() + Duration::from_secs(1),
-            response
-        })
-        .is_ok());
-    assert!(
-        request(&worker, vec![], Duration::from_millis(20)).is_err(),
-        "a full queue returns unknown without waiting"
+    let temp = crate::test_tempdir().unwrap();
+    let mut spec = super::super::super::tests::sample_spec();
+    let owner = current_account().unwrap();
+    spec.scope = ServiceScope::User;
+    spec.account = ServiceAccount::SystemUser {
+        name: owner.name,
+        group: None,
+        expected_identity: owner.identity,
+        home: Some(owner.home),
+    };
+    spec.config_identity = uuid::Uuid::new_v4().to_string();
+    spec.program = std::env::current_exe().unwrap();
+    spec.working_directory = temp.path().join("intentionally-missing");
+    assert_eq!(
+        ServiceManager::inspect(&spec).unwrap_err().code,
+        ServiceErrorCode::OutcomeUnknown
     );
     assert_eq!(
-        calls.load(Ordering::SeqCst),
-        1,
-        "timeouts do not replace the blocked worker"
+        ServiceManager::preflight(&spec).unwrap().ownership,
+        Ownership::Absent
     );
-    release.send(()).unwrap();
-    let result = receive.recv_timeout(Duration::from_secs(1)).unwrap();
-    assert!(result[0].is_ok());
     assert_eq!(
-        calls.load(Ordering::SeqCst),
-        2,
-        "expired queue entries are never observed"
+        ServiceManager::inspect_for_control(&spec)
+            .unwrap()
+            .ownership,
+        Ownership::Absent
+    );
+    assert_eq!(
+        ServiceManager::install(&spec, None).unwrap_err().code,
+        ServiceErrorCode::MissingPrerequisite
+    );
+    for control in [
+        ServiceManager::start,
+        ServiceManager::stop,
+        ServiceManager::restart,
+    ] {
+        assert_eq!(
+            control(&spec).unwrap_err().code,
+            ServiceErrorCode::MissingPrerequisite
+        );
+    }
+    assert_eq!(
+        ServiceManager::uninstall(&spec).unwrap().ownership,
+        Ownership::Absent
     );
 }
 

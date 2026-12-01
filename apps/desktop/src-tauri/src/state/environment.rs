@@ -1397,7 +1397,7 @@ impl DesktopCore {
         self.get_state().await
     }
 
-    async fn apply_environment_record(
+    pub(super) async fn apply_environment_record(
         &mut self,
         store: &EnvironmentStore,
         record: &EnvironmentRecord,

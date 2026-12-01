@@ -10,10 +10,33 @@ $tokens = $null
 $parseErrors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($source, [ref]$tokens, [ref]$parseErrors)
 if ($parseErrors.Count) { throw 'service script contains parse errors' }
-foreach ($name in @('Resolve-AccountSid', 'Account-Sid', 'Owned-Task')) {
+foreach ($name in @('Read-Task', 'Resolve-AccountSid', 'Account-Sid', 'Owned-Task')) {
     $function = $ast.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $true)
     if ($null -eq $function) { throw "missing production function: $name" }
     . ([ScriptBlock]::Create($function.Extent.Text))
+}
+# A readable enumeration cannot establish absence after a denied/failed lookup.
+& {
+    $inputData = @{name='missing-fixture'}
+    $folder = [pscustomobject]@{ Code=-2147024894; Names=@(); Enumerations=0 }
+    $folder | Add-Member ScriptMethod GetTask { param($name) throw [Runtime.InteropServices.COMException]::new('fixture', $this.Code) }
+    $folder | Add-Member ScriptMethod GetTasks { param($flags)
+        if ($flags -ne 1) { throw 'expected hidden task enumeration' }
+        $this.Enumerations++
+        return ,$this.Names
+    }
+    if ($null -ne (Read-Task) -or $folder.Enumerations -ne 1) { throw 'missing task was not confirmed' }
+    foreach ($code in @(-2147024891, -2147023174)) {
+        $folder.Code = $code
+        $failed = $false
+        try { $null = Read-Task } catch { $failed = $true }
+        if (!$failed -or $folder.Enumerations -ne 1) { throw 'failed lookup was downgraded to absence' }
+    }
+    $folder.Code = -2147024894
+    $folder.Names = @([pscustomobject]@{Name='MISSING-FIXTURE'})
+    $failed = $false
+    try { $null = Read-Task } catch { $failed = $true }
+    if (!$failed) { throw 'enumerated task was misclassified as absent' }
 }
 function Collection($item) {
     $collection = [pscustomobject]@{ Count=1; Value=$item }
@@ -193,7 +216,7 @@ if ($NativeRoundtrip) {
     $scheduler.Connect()
     $folder=$scheduler.GetFolder('\')
     try {
-        foreach ($operation in @('install', 'install')) {
+        foreach ($operation in @('install', 'install', 'inspect')) {
             $observed=Invoke-ServiceScript $operation
             if ($observed.exists -ne $true -or $observed.owned -ne $true) { throw "registered task was not owned: $operation" }
         }
@@ -208,6 +231,8 @@ if ($NativeRoundtrip) {
         if (!$observed.owned) { throw 'repeated install changed task ownership' }
         # A changed expected marker must not adopt the registered native task.
         $request.description='foreign'
+        $observed=Invoke-ServiceScript 'inspect'
+        if ($observed.exists -ne $true -or $observed.owned -ne $false) { throw 'native foreign task was accepted' }
         $null=Invoke-ServiceScript 'install' -ExpectFailure
         $request.description=$name
         $observed=Invoke-ServiceScript 'uninstall'

@@ -277,6 +277,32 @@ fn observed_status(
     }
 }
 
+/// A running task can be queued, and its engine PID need not be its action PID.
+/// Accept only the exact live action observation made by the native adapter.
+fn decode_running_pid(status: &ServiceStatus, value: &Value) -> Result<Option<u32>, ServiceError> {
+    if status.ownership != Ownership::Owned || value["state"].as_u64() != Some(4) {
+        return Ok(None);
+    }
+    if value.get("process_id").is_none_or(Value::is_null) {
+        return Ok(None);
+    }
+    let pid = value["process_id"]
+        .as_u64()
+        .and_then(|pid| u32::try_from(pid).ok())
+        .filter(|pid| *pid != 0);
+    let instance = value["instance_guid"]
+        .as_str()
+        .and_then(|id| uuid::Uuid::parse_str(id).ok())
+        .filter(|id| !id.is_nil());
+    match (pid, instance) {
+        (Some(pid), Some(_)) => Ok(Some(pid)),
+        _ => Err(ServiceError::new(
+            ServiceErrorCode::OwnershipUnknown,
+            "Task Scheduler did not confirm a live action process",
+        )),
+    }
+}
+
 #[cfg(windows)]
 fn call_value(spec: &ServiceSpec, operation: &str) -> Result<Value, ServiceError> {
     use crate::process::CommandOutputExt;
@@ -363,6 +389,20 @@ pub(super) fn inspect(spec: &ServiceSpec) -> Result<ServiceStatus, ServiceError>
         .map(|(status, _)| status)
 }
 
+/// A lifecycle precheck runs in the same bounded process adapter as mutations.
+/// This decision remains independent of the presentation worker's queue or RPC.
+#[cfg(windows)]
+pub(super) fn inspect_for_control(
+    spec: &ServiceSpec,
+    with_pid: bool,
+) -> Result<(ServiceStatus, Option<u32>), ServiceError> {
+    let operation = if with_pid { "running_pid" } else { "inspect" };
+    let value = call_value(spec, operation)?;
+    let status = decode_status(spec, &value)?;
+    let pid = decode_running_pid(&status, &value)?;
+    Ok((status, pid))
+}
+
 /// A fresh batch shares one COM connection, never a cached ownership/PID result.
 #[cfg(windows)]
 pub(super) fn inspect_many(
@@ -373,7 +413,7 @@ pub(super) fn inspect_many(
 #[cfg(windows)]
 pub(super) fn preflight(spec: &ServiceSpec) -> Result<ServiceStatus, ServiceError> {
     check_files(spec)?;
-    let status = inspect(spec)?;
+    let (status, _) = inspect_for_control(spec, false)?;
     match status.ownership {
         Ownership::Owned | Ownership::Absent => Ok(status),
         _ => Err(ServiceError::new(
@@ -399,7 +439,7 @@ pub(super) fn install(
 }
 #[cfg(windows)]
 pub(super) fn control(spec: &ServiceSpec, operation: &str) -> Result<ServiceStatus, ServiceError> {
-    let state = inspect(spec)?;
+    let (state, _) = inspect_for_control(spec, false)?;
     if operation == "uninstall" && state.ownership == Ownership::Absent {
         return Ok(state);
     }
@@ -465,6 +505,48 @@ mod tests {
         );
         assert!(!request.to_string().contains("--windows-service"));
     }
+    #[test]
+    fn user_task_running_pid_requires_a_live_owned_action_observation() {
+        let spec = super::super::tests::sample_spec();
+        let decode = |value: &Value| decode_running_pid(&decode_status(&spec, value)?, value);
+        let current = json!({
+            "exists": true, "owned": true, "enabled": true, "state": 4,
+            "process_id": 4312,
+            "instance_guid": "{723A491B-825B-4C30-BB2B-F86AA98F94AA}"
+        });
+        assert_eq!(decode(&current).unwrap(), Some(4312));
+        for state in [0, 1, 2, 3] {
+            let mut observation = current.clone();
+            observation["state"] = json!(state);
+            assert_eq!(decode(&observation).unwrap(), None);
+        }
+        let mut foreign = current.clone();
+        foreign["owned"] = json!(false);
+        assert_eq!(decode(&foreign).unwrap(), None);
+        let mut missing = current.clone();
+        missing.as_object_mut().unwrap().remove("process_id");
+        assert_eq!(decode(&missing).unwrap(), None);
+        for pid in [
+            json!(0),
+            json!(-1),
+            json!(u64::from(u32::MAX) + 1),
+            json!("4312"),
+        ] {
+            let mut invalid = current.clone();
+            invalid["process_id"] = pid;
+            assert!(decode(&invalid).is_err());
+        }
+        for instance in [
+            Value::Null,
+            json!("unknown"),
+            json!(uuid::Uuid::nil().to_string()),
+        ] {
+            let mut invalid = current.clone();
+            invalid["instance_guid"] = instance;
+            assert!(decode(&invalid).is_err());
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn console_free_worker_has_no_console_and_preserves_exit_and_redirected_streams() {

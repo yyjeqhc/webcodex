@@ -506,6 +506,19 @@ impl TunnelConfig {
         }
         let snapshots = webcodex_environment::tunnel_profile_snapshots(store)
             .map_err(|_| persistent_catalog_conflict())?;
+        self.ensure_observed_catalog_compatible(snapshots.iter())
+    }
+
+    pub(crate) fn ensure_observed_catalog_compatible<'a>(
+        &self,
+        snapshots: impl Iterator<Item = &'a webcodex_environment::TunnelProfileSnapshot> + Clone,
+    ) -> DesktopResult<()> {
+        if self.invalid {
+            return Err(persistent_catalog_conflict());
+        }
+        if self.original.is_none() {
+            return Ok(());
+        }
         for profile in &self.stored.profiles {
             let tunnel_id = match &profile.credentials {
                 Some(pair) => Some(pair.tunnel_id.clone()),
@@ -522,7 +535,7 @@ impl TunnelConfig {
             };
             let id = profile.id.to_string();
             let Some(snapshot) = snapshots
-                .iter()
+                .clone()
                 .find(|candidate| candidate.profile_id == id)
             else {
                 return Err(persistent_catalog_conflict());

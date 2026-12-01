@@ -118,9 +118,20 @@ impl SessionDatabase {
         let mut connection = self.connection.lock().map_err(error)?;
         // Reserve the writer before reading revisions. An intervening WAL commit
         // would leave a deferred transaction with a snapshot it cannot promote.
+        // Only acquisition contention is retryable, never a row or commit error.
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(error)?;
+            .map_err(|err| match &err {
+                rusqlite::Error::SqliteFailure(code, _)
+                    if matches!(
+                        code.code,
+                        rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                    ) =>
+                {
+                    io::Error::new(io::ErrorKind::WouldBlock, err)
+                }
+                _ => error(err),
+            })?;
         let mut bytes = 0_u64;
         for write in writes {
             bytes = bytes.saturating_add(write_row(&transaction, write)?);

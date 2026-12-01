@@ -12,11 +12,16 @@ try {
     function Read-Task {
         try { return $folder.GetTask($inputData.name) }
         catch {
-            # Enumeration must succeed to classify absence. Registration below
-            # remains CREATE-only even if a concurrent task appears afterwards.
-            foreach ($candidate in $folder.GetTasks(1)) {
-                if ($candidate.Name -ceq $inputData.name) { throw 'task unreadable' }
+            # Only ERROR_FILE_NOT_FOUND plus a completed hidden-task enumeration
+            # establishes absence. Access errors and failed RPCs remain unknown.
+            if ($_.Exception.GetBaseException().HResult -ne -2147024894) { throw }
+            $tasks = $folder.GetTasks(1)
+            $count = $tasks.Count
+            if ($count -lt 0 -or $count -gt 4096) { throw 'task inventory too large' }
+            foreach ($candidate in $tasks) {
+                if ([string]::Equals($candidate.Name, $inputData.name, [StringComparison]::OrdinalIgnoreCase)) { throw 'task unreadable' }
             }
+            if ($tasks.Count -ne $count) { throw 'task inventory changed' }
             return $null
         }
     }

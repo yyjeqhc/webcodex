@@ -258,14 +258,15 @@ impl AppState {
                 let store = environment::store()?;
                 let mut native = webcodex_environment::NativeEnvironment::new()
                     .map_err(environment::desktop_error)?;
-                let observed = native.status(&store).await.map_err(|error| {
-                    environment::desktop_error(error).with_operation_context(
-                        None,
-                        Some(before_generation),
-                        Some(&environment_id),
-                        Some(self.activity.latest_sequence()),
-                    )
-                })?;
+                let (observed, profiles) =
+                    native.status_with_tunnels(&store).await.map_err(|error| {
+                        environment::desktop_error(error).with_operation_context(
+                            None,
+                            Some(before_generation),
+                            Some(&environment_id),
+                            Some(self.activity.latest_sequence()),
+                        )
+                    })?;
                 cancellation.check()?;
                 let mut slot = self.core.lock().await;
                 let Some(core) = slot.as_mut() else {
@@ -279,12 +280,16 @@ impl AppState {
                 {
                     return Ok(self.get_state());
                 }
-                core.project_environment_result(&store, observed).await?;
-                if operation_completion::reconcile_runtime_errors_after_observation(
+                core.apply_environment_record(&store, &observed.environment, &observed.observation)
+                    .await?;
+                core.snapshot.connections = connections::observed_connections(
+                    &core.tunnel_config,
+                    profiles.map_err(environment::desktop_error),
+                );
+                operation_completion::reconcile_runtime_errors_after_observation(
                     &mut core.snapshot,
-                ) {
-                    core.publish_snapshot();
-                }
+                );
+                core.publish_projected_snapshot();
                 Ok(self.get_state())
             }
             RefreshPlan::NonPersistent {

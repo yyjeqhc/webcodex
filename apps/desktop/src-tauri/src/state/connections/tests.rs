@@ -218,6 +218,57 @@ fn persistent_projection_preserves_cli_identity_and_surfaces_one_explicit_server
 }
 
 #[test]
+fn persistent_display_preserves_completed_connections_and_clears_only_the_recovered_error() {
+    use webcodex_environment::{SetupDiagnostic, TunnelHostMode, TunnelRuntimeObservation};
+    let dir = tempfile::tempdir().unwrap();
+    let config = TunnelConfig::load(&dir.path().join("tunnels.json"), false);
+    let first = environment_profile(TunnelHostMode::Embedded, true);
+    let mut last = environment_profile(TunnelHostMode::Standalone, true);
+    last.profile_id = "last".into();
+    last.tunnel_id = "tunnel_last".into();
+    let ready = |profile: &webcodex_environment::TunnelProfileSnapshot| TunnelRuntimeObservation {
+        profile_id: profile.profile_id.clone(),
+        tunnel_id: profile.tunnel_id.clone(),
+        service_status: service_status(true),
+        host_mode: profile.host_mode,
+        autostart: true,
+        ready: true,
+        tunnel_ready: true,
+        local_mcp_ready: true,
+        configured_revision: 3,
+        applied_revision: Some(3),
+        server_restart_required: false,
+        diagnostic: None,
+    };
+    for stalled in [true, false] {
+        let outcome = if stalled {
+            Err(SetupDiagnostic::new(
+                "service_outcomeunknown",
+                "Probe incomplete",
+                "Inspect again",
+            ))
+        } else {
+            Ok(ready(&last))
+        };
+        let view = observed_connections(
+            &config,
+            Ok(vec![
+                (first.clone(), Ok(ready(&first))),
+                (last.clone(), outcome),
+            ]),
+        );
+        assert!(!view.config_error);
+        assert!(view.profiles[0].runtime.ready);
+        assert_eq!(view.profiles[1].runtime.ready, !stalled);
+        assert_eq!(
+            view.profiles[1].runtime.reason_code.as_deref(),
+            stalled.then_some("service_outcomeunknown")
+        );
+        assert_eq!(view.needs_attention, usize::from(stalled));
+    }
+}
+
+#[test]
 fn persistent_projection_fails_closed_when_runtime_identity_differs_from_catalog() {
     let profile = environment_profile(webcodex_environment::TunnelHostMode::Embedded, true);
     let observation = webcodex_environment::TunnelRuntimeObservation {

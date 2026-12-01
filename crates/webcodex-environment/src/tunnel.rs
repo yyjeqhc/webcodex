@@ -466,11 +466,17 @@ pub(crate) fn validate_catalog(profiles: &[TunnelRecord]) -> SetupResultValue<()
 pub fn tunnel_profile_snapshots(
     store: &EnvironmentStore,
 ) -> SetupResultValue<Vec<TunnelProfileSnapshot>> {
-    let profiles = tunnel_profiles(store)?;
-    validate_catalog(&profiles)?;
+    snapshots_for_catalog(store, &tunnel_profiles(store)?)
+}
+
+fn snapshots_for_catalog(
+    store: &EnvironmentStore,
+    profiles: &[TunnelRecord],
+) -> SetupResultValue<Vec<TunnelProfileSnapshot>> {
+    validate_catalog(profiles)?;
     let mut identities = BTreeSet::new();
     let mut result = Vec::with_capacity(profiles.len());
-    for profile in &profiles {
+    for profile in profiles {
         if profile.provider != TunnelProvider::Openai {
             result.push(crate::cloudflare_tunnel::snapshot(store, profile)?);
             continue;
@@ -485,6 +491,139 @@ pub fn tunnel_profile_snapshots(
         result.push(snapshot(profile, &binding));
     }
     Ok(result)
+}
+
+/// Display evidence from one status read. Each catalog entry retains its own
+/// failure, even when other entries share its service owner.
+pub type ObservedTunnelProfiles = Vec<(
+    TunnelProfileSnapshot,
+    SetupResultValue<TunnelRuntimeObservation>,
+)>;
+
+/// Fresh standalone connection display outside a full Environment status read.
+pub fn tunnel_profile_observations(
+    store: &EnvironmentStore,
+) -> SetupResultValue<ObservedTunnelProfiles> {
+    observe_tunnel_profiles(store, None, Vec::new())
+}
+
+pub(crate) fn observe_tunnel_profiles(
+    store: &EnvironmentStore,
+    expected: Option<&EnvironmentRecord>,
+    mut owners: crate::local_status::ObservedOwners,
+) -> SetupResultValue<ObservedTunnelProfiles> {
+    if tunnel_profiles(store)?.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (environment, profiles, snapshots) = {
+        // Capture profile identity and bindings together. A blocking native
+        // query must never hold the Environment setup/control lock.
+        let _lock = store.lock()?;
+        let profiles = tunnel_profiles(store)?;
+        let snapshots = snapshots_for_catalog(store, &profiles)?;
+        if profiles.is_empty() {
+            return Ok(Vec::new());
+        }
+        let environment = store
+            .load_environment()?
+            .ok_or_else(|| diagnostic("not_configured", "Configure this environment first"))?;
+        if expected.is_some_and(|record| {
+            record.environment_id != environment.environment_id
+                || record.request != environment.request
+        }) {
+            return Err(diagnostic(
+                "environment_changed",
+                "The saved Environment changed during observation",
+            ));
+        }
+        (environment, profiles, snapshots)
+    };
+    let mut result = Vec::with_capacity(snapshots.len());
+    for (profile, snapshot) in profiles.into_iter().zip(snapshots) {
+        let owner = if !environment.request.local_server() {
+            Err(diagnostic(
+                "tunnel_local_server",
+                "A Tunnel can only be hosted by the Server machine",
+            ))
+        } else if profile.host_mode == TunnelHostMode::Embedded {
+            crate::service_spec(store, &environment, Component::Server)
+        } else {
+            tunnel_service_spec_for_provider(
+                store,
+                &environment,
+                &profile.profile_id,
+                &profile.provider,
+            )
+        };
+        let observation = owner.and_then(|spec| {
+            let sampled = if let Some((_, sample)) = owners.iter().find(|(owner, _)| owner == &spec)
+            {
+                sample.clone()
+            } else {
+                // Desktop shows the full validated catalog (up to 64 profiles).
+                // Only owners outside the local status batch need another read.
+                let sample = ServiceManager::inspect_with_pid(&spec).map_err(service_error);
+                owners.push((spec, sample.clone()));
+                sample
+            };
+            let (status, pid) = sampled?;
+            let health = read_tunnel_health(
+                &profile_directory(store, &profile.profile_id).join("readiness.json"),
+            )
+            .ok();
+            Ok(tunnel_observation(
+                &profile,
+                &snapshot.tunnel_id,
+                status,
+                pid,
+                health.as_ref(),
+            ))
+        });
+        result.push((snapshot, observation));
+    }
+    Ok(result)
+}
+
+fn tunnel_observation(
+    profile: &TunnelRecord,
+    tunnel_id: &str,
+    service_status: service::ServiceStatus,
+    owner_pid: Option<u32>,
+    health: Option<&TunnelHealthObservation>,
+) -> TunnelRuntimeObservation {
+    let owner_running =
+        service_status.ownership == Ownership::Owned && service_status.running == Some(true);
+    let configured_revision = profile.effective_runtime_revision();
+    let applied_revision = health.and_then(|value| value.profile_revision);
+    let server_restart_required = profile.host_mode == TunnelHostMode::Embedded
+        && owner_running
+        && applied_revision != Some(configured_revision);
+    let matched_health = matching_tunnel_health(
+        health,
+        owner_running,
+        owner_pid,
+        (profile.host_mode == TunnelHostMode::Embedded).then_some(configured_revision),
+    );
+    let (tunnel_ready, local_mcp_ready) = matched_health
+        .map(|value| (value.tunnel_ready, value.local_mcp_ready))
+        .unwrap_or((false, false));
+    let diagnostic = matched_health
+        .filter(|value| value.fresh || value.state == Some(TunnelState::Failed))
+        .and_then(|value| value.diagnostic.clone());
+    TunnelRuntimeObservation {
+        profile_id: profile.profile_id.clone(),
+        tunnel_id: tunnel_id.to_owned(),
+        service_status,
+        host_mode: profile.host_mode,
+        autostart: profile.autostart,
+        ready: tunnel_ready && local_mcp_ready,
+        tunnel_ready,
+        local_mcp_ready,
+        configured_revision,
+        applied_revision,
+        server_restart_required,
+        diagnostic,
+    }
 }
 
 fn ensure_unique_tunnel_identity(
@@ -1154,10 +1293,11 @@ impl NativeEnvironment {
         }
 
         let standalone_spec = tunnel_service_spec(store, &environment, profile_id)?;
-        let standalone_before = ServiceManager::inspect(&standalone_spec).map_err(service_error)?;
+        let standalone_before =
+            ServiceManager::inspect_for_control(&standalone_spec).map_err(service_error)?;
         let server_before = if host_mode == TunnelHostMode::Embedded {
             Some(
-                ServiceManager::inspect(&crate::service_spec(
+                ServiceManager::inspect_for_control(&crate::service_spec(
                     store,
                     &environment,
                     Component::Server,
@@ -1303,7 +1443,8 @@ impl NativeEnvironment {
         }
 
         if !start_standalone {
-            let owner_status = ServiceManager::inspect(&standalone_spec).map_err(service_error)?;
+            let owner_status =
+                ServiceManager::inspect_for_control(&standalone_spec).map_err(service_error)?;
             let next_action = if owner_status.running == Some(true) {
                 if credential_changed {
                     TunnelConfigurationNextAction::RestartStandalone
@@ -1334,7 +1475,8 @@ impl NativeEnvironment {
         }
         profiles[index].installed = true;
         store.write_json("tunnel.json", &profiles)?;
-        let standalone_ready = ServiceManager::inspect(&standalone_spec).map_err(service_error)?;
+        let standalone_ready =
+            ServiceManager::inspect_for_control(&standalone_spec).map_err(service_error)?;
         let operation = if credential_changed && standalone_ready.running == Some(true) {
             ServiceOperation::Restart
         } else {
@@ -1368,7 +1510,31 @@ impl NativeEnvironment {
         store: &EnvironmentStore,
         profile_id: &str,
     ) -> SetupResultValue<TunnelRuntimeObservation> {
-        let _lock = store.lock()?;
+        self.tunnel_status_with(store, profile_id, ServiceManager::inspect_with_pid)
+    }
+
+    pub fn tunnel_status_for_control(
+        &self,
+        store: &EnvironmentStore,
+        profile_id: &str,
+    ) -> SetupResultValue<TunnelRuntimeObservation> {
+        self.tunnel_status_with(
+            store,
+            profile_id,
+            ServiceManager::inspect_with_pid_for_control,
+        )
+    }
+
+    fn tunnel_status_with(
+        &self,
+        store: &EnvironmentStore,
+        profile_id: &str,
+        inspect: impl FnOnce(
+            &ServiceSpec,
+        )
+            -> Result<(service::ServiceStatus, Option<u32>), service::ServiceError>,
+    ) -> SetupResultValue<TunnelRuntimeObservation> {
+        let lock = store.lock()?;
         let environment = store
             .load_environment()?
             .ok_or_else(|| diagnostic("not_configured", "Configure this environment first"))?;
@@ -1386,42 +1552,18 @@ impl NativeEnvironment {
         } else {
             spec.clone()
         };
-        let (service_status, owner_pid) =
-            ServiceManager::inspect_with_pid(&owner_spec).map_err(service_error)?;
+        // The captured plan is read-only. A slow scheduler must not hold the
+        // setup lock while another process is trying to control this service.
+        drop(lock);
+        let (service_status, owner_pid) = inspect(&owner_spec).map_err(service_error)?;
         let health = read_tunnel_health(&spec.working_directory.join("readiness.json")).ok();
-        let owner_running =
-            service_status.ownership == Ownership::Owned && service_status.running == Some(true);
-        let configured_revision = profile.effective_runtime_revision();
-        let applied_revision = health.as_ref().and_then(|value| value.profile_revision);
-        let server_restart_required = profile.host_mode == TunnelHostMode::Embedded
-            && owner_running
-            && applied_revision != Some(configured_revision);
-        let matched_health = matching_tunnel_health(
-            health.as_ref(),
-            owner_running,
-            owner_pid,
-            (profile.host_mode == TunnelHostMode::Embedded).then_some(configured_revision),
-        );
-        let (tunnel_ready, local_mcp_ready) = matched_health
-            .map(|value| (value.tunnel_ready, value.local_mcp_ready))
-            .unwrap_or((false, false));
-        let diagnostic = matched_health
-            .filter(|value| value.fresh || value.state == Some(TunnelState::Failed))
-            .and_then(|value| value.diagnostic.clone());
-        Ok(TunnelRuntimeObservation {
-            profile_id: profile.profile_id,
-            tunnel_id: snapshot.tunnel_id,
+        Ok(tunnel_observation(
+            &profile,
+            &snapshot.tunnel_id,
             service_status,
-            host_mode: profile.host_mode,
-            autostart: profile.autostart,
-            ready: tunnel_ready && local_mcp_ready,
-            tunnel_ready,
-            local_mcp_ready,
-            configured_revision,
-            applied_revision,
-            server_restart_required,
-            diagnostic,
-        })
+            owner_pid,
+            health.as_ref(),
+        ))
     }
 
     pub async fn remove_tunnel(
@@ -1500,9 +1642,9 @@ impl NativeEnvironment {
         }
         let spec =
             tunnel_service_spec_for_provider(store, &environment, profile_id, &profile.provider)?;
-        let standalone = ServiceManager::inspect(&spec).map_err(service_error)?;
+        let standalone = ServiceManager::inspect_for_control(&spec).map_err(service_error)?;
         if profile.host_mode == TunnelHostMode::Embedded {
-            let server = ServiceManager::inspect(&crate::service_spec(
+            let server = ServiceManager::inspect_for_control(&crate::service_spec(
                 store,
                 &environment,
                 Component::Server,
@@ -1667,7 +1809,7 @@ impl NativeEnvironment {
         crate::cloudflare_tunnel::ensure_cloudflare_profile_available(store, profile_id)?;
         require_standalone(store, profile_id)?;
         let spec = tunnel_service_spec(store, &environment, profile_id)?;
-        let mut status = ServiceManager::inspect(&spec).map_err(service_error)?;
+        let mut status = ServiceManager::inspect_for_control(&spec).map_err(service_error)?;
         if cloudflare_profile
             .as_ref()
             .is_some_and(|profile| !profile.autostart)
@@ -1692,7 +1834,7 @@ impl NativeEnvironment {
                 None,
             )
             .await?;
-            status = ServiceManager::inspect(&spec).map_err(service_error)?;
+            status = ServiceManager::inspect_for_control(&spec).map_err(service_error)?;
             if status.ownership != Ownership::Owned || status.running != Some(false) {
                 return Err(diagnostic(
                     "tunnel_host_busy",
@@ -2087,7 +2229,7 @@ pub(crate) async fn wait_tunnel_readiness(spec: &ServiceSpec) -> SetupResultValu
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(65);
     let path = spec.working_directory.join("readiness.json");
     loop {
-        let status = ServiceManager::inspect(spec).map_err(service_error)?;
+        let status = ServiceManager::inspect_for_control(spec).map_err(service_error)?;
         if status.ownership != Ownership::Owned {
             return Err(diagnostic(
                 "tunnel_owner",
@@ -2102,7 +2244,8 @@ pub(crate) async fn wait_tunnel_readiness(spec: &ServiceSpec) -> SetupResultValu
             {
                 // Verify an expensive Windows user-task PID only once a ready
                 // marker is observed, still fencing it to the current owner.
-                let pid = ServiceManager::running_pid(spec).map_err(service_error)?;
+                let (_, pid) =
+                    ServiceManager::inspect_with_pid_for_control(spec).map_err(service_error)?;
                 if value.is_ok_and(|value| pid.is_some() && value.service_pid == pid) {
                     return Ok(());
                 }

@@ -220,6 +220,9 @@ impl ServiceErrorCode {
     }
 }
 
+/// One Server, one Runner and the sixteen profiles in a local status report.
+const MAX_BATCH_PROBES: usize = 18;
+
 pub struct ServiceManager;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -295,6 +298,28 @@ impl ServiceManager {
         platform::inspect(spec)
     }
 
+    /// Fresh service checks for lifecycle decisions. Windows user tasks use
+    /// the bounded control subprocess, independently of the observer.
+    pub(crate) fn inspect_for_control(spec: &ServiceSpec) -> Result<ServiceStatus, ServiceError> {
+        #[cfg(windows)]
+        if spec.scope == ServiceScope::User {
+            validate_spec(spec)?;
+            return windows_user::inspect_for_control(spec, false).map(|(status, _)| status);
+        }
+        Self::inspect(spec)
+    }
+
+    pub(crate) fn inspect_with_pid_for_control(
+        spec: &ServiceSpec,
+    ) -> Result<(ServiceStatus, Option<u32>), ServiceError> {
+        #[cfg(windows)]
+        if spec.scope == ServiceScope::User {
+            validate_spec(spec)?;
+            return windows_user::inspect_for_control(spec, true);
+        }
+        Self::inspect_with_pid(spec)
+    }
+
     /// Observe the owner and its live action PID in one user Task Scheduler
     /// request. Other managers keep their platform-specific PID verification.
     pub fn inspect_with_pid(
@@ -314,13 +339,69 @@ impl ServiceManager {
         Ok((status, pid))
     }
 
+    /// Read one bounded presentation snapshot. Windows user tasks share a
+    /// native scheduler connection; this never caches mutation authorization.
+    pub(crate) fn inspect_many(
+        probes: &[(&ServiceSpec, bool)],
+    ) -> Vec<Result<(ServiceStatus, Option<u32>), ServiceError>> {
+        if probes.len() > MAX_BATCH_PROBES {
+            return probes
+                .iter()
+                .map(|_| {
+                    Err(ServiceError::new(
+                        ServiceErrorCode::InvalidSpec,
+                        "Service observation exceeds its bounded batch size",
+                    ))
+                })
+                .collect();
+        }
+        #[cfg(windows)]
+        let (mut user_indices, mut user_probes) = (Vec::new(), Vec::new());
+        let results: Vec<_> = probes
+            .iter()
+            .enumerate()
+            .map(|(_index, (spec, with_pid))| {
+                validate_spec(spec)?;
+                #[cfg(windows)]
+                if spec.scope == ServiceScope::User {
+                    user_indices.push(_index);
+                    user_probes.push((*spec, *with_pid));
+                    // Replaced by the native batch below, including failures.
+                    return Err(ServiceError::new(
+                        ServiceErrorCode::OwnershipUnknown,
+                        "Native service status has not been observed",
+                    ));
+                }
+                if *with_pid {
+                    Self::inspect_with_pid(spec)
+                } else {
+                    Self::inspect(spec).map(|status| (status, None))
+                }
+            })
+            .collect();
+        #[cfg(windows)]
+        {
+            let mut results = results;
+            // Unfilled positions retain the unknown result assigned above.
+            for (index, observation) in user_indices
+                .into_iter()
+                .zip(windows_user::inspect_many(&user_probes))
+            {
+                results[index] = observation;
+            }
+            results
+        }
+        #[cfg(not(windows))]
+        results
+    }
+
     /// Current manager-owned process only. Unsupported managers fail closed.
     pub fn running_pid(spec: &ServiceSpec) -> Result<Option<u32>, ServiceError> {
         validate_spec(spec)?;
         #[cfg(windows)]
         if spec.scope == ServiceScope::User {
             // The adapter independently verifies the task and its exact live
-            // action PID; a separate inspect would spawn another PowerShell.
+            // action PID; a separate inspect would duplicate the observation.
             return windows_user::running_pid(spec);
         }
         let status = Self::inspect(spec)?;
@@ -775,6 +856,28 @@ mod tests {
             validate_spec(&spec).unwrap_err().code,
             ServiceErrorCode::InvalidSpec
         );
+    }
+
+    #[test]
+    fn observation_batch_rejects_invalid_plans_without_native_access() {
+        let mut invalid = sample_spec();
+        invalid.id.clear();
+        let observed = ServiceManager::inspect_many(&[(&invalid, false), (&invalid, true)]);
+        assert_eq!(observed.len(), 2);
+        assert!(observed
+            .iter()
+            .all(|result| result.as_ref().unwrap_err().code == ServiceErrorCode::InvalidSpec));
+    }
+
+    #[test]
+    fn observation_batch_has_the_same_eighteen_component_bound_as_local_status() {
+        let spec = sample_spec();
+        let observed = ServiceManager::inspect_many(&vec![(&spec, true); 19]);
+        assert_eq!(observed.len(), 19);
+        assert!(observed
+            .iter()
+            .all(|result| result.as_ref().unwrap_err().code == ServiceErrorCode::InvalidSpec));
+        assert!(ServiceManager::inspect_many(&[]).is_empty());
     }
 
     pub(super) fn sample_spec() -> ServiceSpec {

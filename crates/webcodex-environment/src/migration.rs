@@ -3,7 +3,7 @@
 use crate::native::{canonical_server_url, same_project_path};
 #[cfg(windows)]
 use crate::service::ServiceCredential;
-use crate::service::{Component, Ownership, ServiceManager};
+use crate::service::{self, Component, Ownership, ServiceManager};
 use crate::storage::{
     atomic_private_write, ensure_private_directory, is_link, read_legacy_source, read_private,
     EnvironmentLock,
@@ -276,6 +276,7 @@ pub fn preflight_legacy_import(
 fn check_resettable_migration(
     store: &EnvironmentStore,
     journal: &MigrationJournal,
+    inspect: impl Fn(&service::ServiceSpec) -> Result<service::ServiceStatus, service::ServiceError>,
 ) -> SetupResultValue<bool> {
     if !matches!(
         journal.phase,
@@ -308,11 +309,7 @@ fn check_resettable_migration(
             continue;
         }
         let spec = service_spec(store, &record, component)?;
-        if ServiceManager::inspect(&spec)
-            .map_err(service_diagnostic)?
-            .ownership
-            != Ownership::Absent
-        {
+        if inspect(&spec).map_err(service_diagnostic)?.ownership != Ownership::Absent {
             return Ok(false);
         }
     }
@@ -329,11 +326,7 @@ fn check_resettable_migration(
     }
     for profile_id in tunnel_ids {
         let spec = tunnel_service_spec(store, &record, &profile_id)?;
-        if ServiceManager::inspect(&spec)
-            .map_err(service_diagnostic)?
-            .ownership
-            != Ownership::Absent
-        {
+        if inspect(&spec).map_err(service_diagnostic)?.ownership != Ownership::Absent {
             return Ok(false);
         }
     }
@@ -347,7 +340,7 @@ pub fn can_reset_migration(store: &EnvironmentStore) -> SetupResultValue<bool> {
     let Some(journal) = journal(store)? else {
         return Ok(false);
     };
-    check_resettable_migration(store, &journal)
+    check_resettable_migration(store, &journal, ServiceManager::inspect)
 }
 
 fn remove_staged_path(path: &Path) -> SetupResultValue<()> {
@@ -399,7 +392,7 @@ pub fn reset_failed_migration(store: &EnvironmentStore) -> SetupResultValue<()> 
     let Some(existing) = journal(store)? else {
         return Ok(());
     };
-    if !check_resettable_migration(store, &existing)? {
+    if !check_resettable_migration(store, &existing, ServiceManager::inspect_for_control)? {
         return Err(diagnostic(
             "migration_recovery_required",
             "The unfinished migration cannot be cleared while a persistent environment or native service remains",
@@ -836,7 +829,7 @@ fn preflight_new_owner_readonly(
     for profile in &import.tunnel_profiles {
         let spec = tunnel_service_spec(store, &record, &profile.profile_id)?;
         if profile.effective_host_mode() == TunnelHostMode::Embedded {
-            let status = ServiceManager::inspect(&spec).map_err(service_diagnostic)?;
+            let status = ServiceManager::inspect_for_control(&spec).map_err(service_diagnostic)?;
             if status.ownership != Ownership::Absent {
                 return Err(diagnostic(
                     "tunnel_owner_conflict",
@@ -965,7 +958,7 @@ async fn stop_and_remove_new_service(
     spec: crate::service::ServiceSpec,
     component: Component,
 ) -> SetupResultValue<()> {
-    let status = ServiceManager::inspect(&spec).map_err(service_diagnostic)?;
+    let status = ServiceManager::inspect_for_control(&spec).map_err(service_diagnostic)?;
     match status.ownership {
         Ownership::Absent => return Ok(()),
         Ownership::Owned => {}
@@ -999,7 +992,7 @@ async fn stop_and_remove_new_service(
             .await?;
         }
     }
-    let stopped = ServiceManager::inspect(&spec).map_err(service_diagnostic)?;
+    let stopped = ServiceManager::inspect_for_control(&spec).map_err(service_diagnostic)?;
     if stopped.ownership != Ownership::Owned || stopped.running != Some(false) {
         migration.phase = MigrationPhase::RecoveryRequired;
         save(store, migration)?;
@@ -1027,7 +1020,7 @@ async fn stop_and_remove_new_service(
         )
         .await?;
     }
-    let removed = ServiceManager::inspect(&spec).map_err(service_diagnostic)?;
+    let removed = ServiceManager::inspect_for_control(&spec).map_err(service_diagnostic)?;
     if removed.ownership != Ownership::Absent {
         migration.phase = MigrationPhase::RecoveryRequired;
         save(store, migration)?;

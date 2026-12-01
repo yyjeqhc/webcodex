@@ -1257,7 +1257,7 @@ impl NativeEnvironment {
         // Inspect exact owners before changing runtime capability files.
         let standalone = tunnel_service_spec(store, &environment, request.profile_id)?;
         let standalone_status =
-            service::ServiceManager::inspect(&standalone).map_err(service_error)?;
+            service::ServiceManager::inspect_for_control(&standalone).map_err(service_error)?;
         if request.host_mode == TunnelHostMode::Standalone
             && !request.autostart
             && standalone_status.ownership != service::Ownership::Absent
@@ -1265,7 +1265,8 @@ impl NativeEnvironment {
             return Err(invalid("cloudflare_standalone_selection", "Stop and uninstall the Cloudflare service before saving it as an unselected alternative"));
         }
         let server = service_spec(store, &environment, service::Component::Server)?;
-        let server_status = service::ServiceManager::inspect(&server).map_err(service_error)?;
+        let server_status =
+            service::ServiceManager::inspect_for_control(&server).map_err(service_error)?;
         let server_running = server_status.ownership == service::Ownership::Owned
             && server_status.running == Some(true);
         let owner_status = if request.host_mode == TunnelHostMode::Embedded {

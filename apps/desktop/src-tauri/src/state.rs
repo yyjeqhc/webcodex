@@ -24,6 +24,8 @@ mod reconfiguration_tests;
 mod runner_capability_grant;
 mod runtime_shell;
 #[cfg(test)]
+mod runtime_status_tests;
+#[cfg(test)]
 mod shutdown_tests;
 mod ssh_resources;
 pub(crate) mod updates;

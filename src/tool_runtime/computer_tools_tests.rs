@@ -1982,6 +1982,26 @@ fn computer_window_list_validator_rejects_more_than_requested_limit() {
 }
 
 #[test]
+fn computer_window_list_validator_accepts_minimized_metadata_without_focus() {
+    let mut entry = surface("surface_minimized");
+    entry["minimized"] = json!(true);
+    entry["focused"] = json!(false);
+    entry["active"] = json!(false);
+    let receipt = |entry| {
+        validate_window_list(
+            json!({"windows": [entry], "count": 1, "truncated": false}),
+            1,
+        )
+    };
+    assert!(receipt(entry.clone()).success);
+    entry["focused"] = json!(true);
+    assert!(!receipt(entry.clone()).success);
+    entry["focused"] = json!(false);
+    entry["minimized"] = json!("true");
+    assert!(!receipt(entry).success);
+}
+
+#[test]
 fn computer_runner_image_too_large_preserves_structured_error_kind() {
     let error = "image_too_large: raw RGBA capture exceeds bound";
     let result = computer_error(classify_runner_error(error), error);

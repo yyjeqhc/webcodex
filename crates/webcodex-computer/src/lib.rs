@@ -687,6 +687,8 @@ struct SurfaceOutput<'a> {
     height: u32,
     focused: Option<bool>,
     active: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    minimized: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1137,6 +1139,7 @@ impl ComputerRuntime {
             height: record.height,
             focused: candidate.focused,
             active: candidate.active,
+            minimized: Some(candidate.minimized),
         }))
     }
 
@@ -1173,6 +1176,7 @@ impl ComputerRuntime {
                 height: record.height,
                 focused: candidate.focused,
                 active: candidate.active,
+                minimized: Some(candidate.minimized),
             }));
             surfaces.insert(surface_id, record);
         }
@@ -1855,6 +1859,7 @@ impl ComputerRuntime {
                 height: record.height,
                 focused: None,
                 active: None,
+                minimized: None,
             },
             "source_width": record.width,
             "source_height": record.height,
@@ -3420,6 +3425,7 @@ struct PlatformWindow {
     height: u32,
     focused: Option<bool>,
     active: Option<bool>,
+    minimized: bool,
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]

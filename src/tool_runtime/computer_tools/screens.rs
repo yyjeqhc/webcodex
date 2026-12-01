@@ -15,6 +15,7 @@ pub(super) fn validate_surface(value: &Value, expected_id: Option<&str>) -> Resu
         "height",
         "focused",
         "active",
+        "minimized",
     ];
     if object.keys().any(|key| !allowed.contains(&key.as_str())) {
         return Err("surface contains unsupported fields".to_string());
@@ -53,6 +54,14 @@ pub(super) fn validate_surface(value: &Value, expected_id: Option<&str>) -> Resu
             .is_some_and(|value| value.is_boolean() || value.is_null())
         {
             return Err(format!("{field} must be boolean or null"));
+        }
+    }
+    // Optional for interoperability with earlier Runners. A minimized
+    // surface must never be advertised as focused or active.
+    if let Some(minimized) = value.get("minimized") {
+        let minimized = minimized.as_bool().ok_or("minimized must be boolean")?;
+        if minimized && (value["focused"] != false || value["active"] != false) {
+            return Err("minimized surface cannot be focused or active".to_string());
         }
     }
     Ok(())

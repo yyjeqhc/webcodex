@@ -23,22 +23,37 @@ fn map_error(error: impl std::fmt::Display) -> String {
 
 #[cfg(any(target_os = "macos", windows))]
 fn resolve_surface_window(surface: &SurfaceRecord) -> Result<Window, String> {
+    resolve_surface_window_with_minimized(surface, false)
+}
+
+// Only explicit Windows activation may resolve an observed minimized surface.
+#[cfg(any(target_os = "macos", windows))]
+fn resolve_surface_window_with_minimized(
+    surface: &SurfaceRecord,
+    allow_minimized: bool,
+) -> Result<Window, String> {
     let window = Window::all()
         .map_err(map_error)?
         .into_iter()
         .find(|window| window.id().ok() == Some(surface.native_id))
         .ok_or_else(|| "stale_surface: window no longer exists".to_string())?;
+    let minimized = window.is_minimized().map_err(map_error)?;
     let width = window.width().map_err(map_error)?;
     let height = window.height().map_err(map_error)?;
     let application = window.app_name().map_err(map_error)?;
     let title = window.title().map_err(map_error)?;
     let pid = window.pid().map_err(map_error)?;
-    let current_identity = identity_hash(&window, &application, &title, width, height)?;
+    let current_identity = identity_hash(&window, &application, &title, width, height, minimized)?;
     if pid != surface.pid || current_identity != surface.identity_hash {
-        return Err("stale_surface: window identity changed since enumeration".to_string());
+        return Err(
+            "stale_surface: window identity or visibility changed since enumeration".to_string(),
+        );
     }
     if bounded_text(&application) != surface.application || bounded_text(&title) != surface.title {
         return Err("stale_surface: window metadata changed since enumeration".to_string());
+    }
+    if minimized && !allow_minimized {
+        return Err("control_failed: window is minimized; explicitly activate it and observe a fresh surface before screenshot or UIA input".to_string());
     }
     Ok(window)
 }
@@ -49,6 +64,7 @@ fn identity_hash(
     title: &str,
     width: u32,
     height: u32,
+    minimized: bool,
 ) -> Result<[u8; 32], String> {
     let pid = window.pid().map_err(map_error)?;
     let mut hash = Sha256::new();
@@ -59,6 +75,7 @@ fn identity_hash(
     hash.update(title.as_bytes());
     hash.update(width.to_le_bytes());
     hash.update(height.to_le_bytes());
+    hash.update([u8::from(minimized)]);
     Ok(hash.finalize().into())
 }
 
@@ -69,7 +86,9 @@ pub(super) fn list_windows(limit: usize) -> Result<Vec<PlatformWindow>, String> 
         if output.len() >= limit {
             break;
         }
-        if window.is_minimized().unwrap_or(false) {
+        let minimized = window.is_minimized().map_err(map_error)?;
+        // macOS retains its existing visible-window-only contract.
+        if minimized && !cfg!(windows) {
             continue;
         }
         let width = window.width().map_err(map_error)?;
@@ -81,8 +100,12 @@ pub(super) fn list_windows(limit: usize) -> Result<Vec<PlatformWindow>, String> 
         }
         let application = window.app_name().map_err(map_error)?;
         let title = window.title().map_err(map_error)?;
-        let identity_hash = identity_hash(&window, &application, &title, width, height)?;
-        let (focused, active) = focus_state(&window);
+        let identity_hash = identity_hash(&window, &application, &title, width, height, minimized)?;
+        let (focused, active) = if minimized {
+            (Some(false), Some(false))
+        } else {
+            focus_state(&window)
+        };
         output.push(PlatformWindow {
             native_id: window.id().map_err(map_error)?,
             pid: window.pid().map_err(map_error)?,
@@ -95,6 +118,7 @@ pub(super) fn list_windows(limit: usize) -> Result<Vec<PlatformWindow>, String> 
             height,
             focused,
             active,
+            minimized,
         });
     }
     Ok(output)
@@ -102,21 +126,11 @@ pub(super) fn list_windows(limit: usize) -> Result<Vec<PlatformWindow>, String> 
 
 pub(super) fn capture_window(surface: &SurfaceRecord) -> Result<image::RgbaImage, String> {
     ensure_capture_permission()?;
-    let window = Window::all()
-        .map_err(map_error)?
-        .into_iter()
-        .find(|window| window.id().ok() == Some(surface.native_id))
-        .ok_or_else(|| "stale_surface: window no longer exists".to_string())?;
+    let window = resolve_surface_window(surface)?;
     let width = window.width().map_err(map_error)?;
     let height = window.height().map_err(map_error)?;
-    let application = window.app_name().map_err(map_error)?;
-    let title = window.title().map_err(map_error)?;
-    let current_identity = identity_hash(&window, &application, &title, width, height)?;
-    if current_identity != surface.identity_hash {
-        return Err("stale_surface: window identity changed since enumeration".to_string());
-    }
-    if bounded_text(&application) != surface.application || bounded_text(&title) != surface.title {
-        return Err("stale_surface: window metadata changed since enumeration".to_string());
+    if width != surface.width || height != surface.height {
+        return Err("stale_surface: window dimensions changed since enumeration".to_string());
     }
     #[cfg(target_os = "macos")]
     {

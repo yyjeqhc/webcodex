@@ -96,6 +96,7 @@ fn surface_schema() -> Value {
             "title": {"type": "string"},
             "width": {"type": "integer", "minimum": 1},
             "height": {"type": "integer", "minimum": 1},
+            "minimized": {"type": "boolean", "description": "When true, the exact Windows window is discoverable but must be explicitly activated and re-observed before native input or capture."},
             "focused": {
                 "description": "Exact window focus when reliably known; null when the platform cannot distinguish exact focused-window state (currently macOS).",
                 "anyOf": [{"type": "boolean"}, {"type": "null"}]

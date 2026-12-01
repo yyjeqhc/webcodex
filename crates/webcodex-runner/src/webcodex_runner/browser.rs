@@ -355,6 +355,12 @@ pub(crate) fn handle_browser_operation(
                             .map_err(|m| {
                                 BrowserError::not_started("browser_surface_unavailable", m)
                             })?;
+                        if surface.get("minimized").and_then(serde_json::Value::as_bool) == Some(true) {
+                            return Err(BrowserError::not_started(
+                                "browser_surface_unavailable",
+                                "Activate the minimized Browser window and observe a fresh surface before user handoff",
+                            ));
+                        }
                         let surface_id = surface
                             .get("surface_id")
                             .and_then(serde_json::Value::as_str)

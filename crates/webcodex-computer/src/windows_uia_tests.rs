@@ -985,6 +985,66 @@ fn computer_windows_window_activation_live_smoke() {
 }
 
 #[test]
+#[ignore = "requires an interactive Windows desktop; minimizes and restores only an owned fixture"]
+fn computer_windows_minimized_surface_restore_fixture_live() {
+    use windows::Win32::UI::WindowsAndMessaging::{IsIconic, ShowWindowAsync, SW_MINIMIZE};
+
+    let mut fixture = WindowsControlFixture::start();
+    let candidate =
+        fixture.wait_for_window(WINDOWS_CONTROL_FIXTURE_TITLE, "minimized surface fixture");
+    assert_eq!(candidate.pid, fixture.child.id());
+    let hwnd = platform::win_hwnd(candidate.native_id).unwrap();
+    let runtime = ComputerRuntime::new(ComputerConfig {
+        max_encoded_image_bytes: 4 * 1024 * 1024,
+    });
+    let visible = runtime
+        .surface_for_process(candidate.pid)
+        .expect("map visible fixture");
+    assert_eq!(visible["minimized"], false);
+    let visible_id = visible["surface_id"].as_str().unwrap();
+
+    assert!(unsafe { ShowWindowAsync(hwnd, SW_MINIMIZE).as_bool() });
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !unsafe { IsIconic(hwnd).as_bool() } {
+        assert!(Instant::now() < deadline, "fixture did not minimize");
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let minimized = runtime
+        .surface_for_process(candidate.pid)
+        .expect("map minimized fixture");
+    assert_eq!(minimized["minimized"], true);
+    assert_eq!(minimized["focused"], false);
+    assert_eq!(minimized["active"], false);
+    let minimized_id = minimized["surface_id"].as_str().unwrap();
+    assert_ne!(visible_id, minimized_id);
+    assert!(runtime.snapshot(visible_id, None, None, None).is_err());
+    assert!(runtime.snapshot(minimized_id, None, None, None).is_err());
+
+    let result = runtime
+        .activate_window(minimized_id)
+        .expect("restore exact minimized fixture");
+    assert_eq!(result["success"], true);
+    assert!(!unsafe { IsIconic(hwnd).as_bool() });
+    assert_eq!(unsafe { GetForegroundWindow() }, hwnd);
+    let restored = runtime
+        .surface_for_process(candidate.pid)
+        .expect("map restored fixture");
+    assert_eq!(restored["minimized"], false);
+    assert_eq!(restored["focused"], true);
+    assert_ne!(restored["surface_id"], minimized_id);
+    assert!(runtime.snapshot(minimized_id, None, None, None).is_err());
+    assert!(runtime
+        .snapshot(
+            restored["surface_id"].as_str().unwrap(),
+            None,
+            Some(640),
+            Some(480)
+        )
+        .is_ok());
+}
+
+#[test]
 #[ignore = "interactive Windows desktop; owned WinForms fixture verifies the final native pause boundary"]
 fn computer_windows_paused_preflight_fixture_live_smoke() {
     let mut fixture = WindowsControlFixture::start();

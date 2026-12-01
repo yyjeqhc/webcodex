@@ -10,6 +10,62 @@ and exact Browser/Computer handoff are specified in
 [Browser session continuity](browser-session-continuity.md). The CDP/identity,
 request bounds and action-admission rules below apply to both transports.
 
+## Windows owned Browser selection and state recovery
+
+Browser discovery on Windows preserves the established installed-browser order
+unless an operator explicitly sets WEBCODEX_BROWSER_EXECUTABLE to an **absolute
+path to one Chromium-family executable** before starting the Runner. Invalid
+overrides fail closed. The unrelated PLAYWRIGHT_BROWSERS_PATH environment
+variable no longer changes WebCodex browser selection. Keep the chosen executable
+and version pinned when reopening a persistent managed profile; Chromium
+profile formats may be incompatible across browser versions. Never pass an
+existing personal Chrome user-data directory to an owned Browser.
+
+On an **elevated** Windows Runner only, owned Chromium launches use
+--disable-features=AutoDeElevate to avoid losing the tracked child during
+automatic de-elevation. This **keeps the browser elevated**; the renderer
+sandbox is a distinct protection and is not disabled. Prefer running the
+Runner without elevation when your workflow permits.
+
+### Recovering state left by an older elevated Runner
+
+The old private_dir implementation could create the Browser root (or profile
+directory/owner.lock) with BUILTIN\Administrators ownership and then fail its
+ownership check. Upgrading the program does **not** make that existing directory
+a newly created, trusted object. The error browser_state_owner_recovery_required
+identifies this condition and the exact rejected path. WebCodex must not silently re-own, recursively
+rewrite permissions, or delete existing profiles.
+
+Safe manual recovery preserving the old data:
+
+1. Stop owned Browser sessions and the Runner. Verify no browser process still
+   uses the affected managed profile. Do not delete owner.lock or Chromium
+   singleton files to bypass an active owner.
+2. Inspect the exact path under %LOCALAPPDATA%\webcodex\browser with Windows
+   PowerShell Get-Item -LiteralPath and Get-Acl -LiteralPath. Verify it is the
+   expected Browser state directory, not a junction or symbolic link, and its
+   owner is the unexpected BUILTIN\Administrators principal. Inspect any
+   affected profile subdirectories/lock separately; do not change unrelated
+   files or recursively grant privileges.
+3. If creating **fresh state for only the affected object** is acceptable,
+   rename the smallest inactive, inspected object to a distinct sibling name,
+   such as browser-preserved-YYYYMMDD for an affected root, or
+   profile-name-preserved-YYYYMMDD for an affected profile directory, with
+   Rename-Item -LiteralPath. If only owner.lock is affected, preserve that
+   exact inactive file under a distinct sibling name. Never rename an active
+   lock or an unrelated healthy profile. Original contents stay intact, but
+   any renamed profile's authenticated session will **not** automatically
+   appear in the newly created state. Restart WebCodex and confirm a new
+   private-owner object is created only where needed.
+4. If existing authenticated sessions must be restored in-place, do not use
+   the rename route as a migration. Obtain an explicitly authorized,
+   security-reviewed, per-object recovery after inspecting each owner's SID
+   and ACL. Never automatically take ownership of arbitrary pre-existing
+   state. If ownership or ACL checks still fail, stop rather than retrying an
+   unverified permission repair.
+
+This manual route does not overwrite or delete the preserved Browser state.
+
 ## Shape of the runtime
 
 The runtime exposes two primary model-facing tools while retaining precise native

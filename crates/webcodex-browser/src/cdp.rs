@@ -360,9 +360,20 @@ const LINUX_CHROMIUM_EXECUTABLES: &[&str] = &[
     "brave",
 ];
 
+#[cfg(target_os = "windows")]
+fn windows_explicit_browser_path(raw: &std::ffi::OsStr) -> Option<PathBuf> {
+    let path = PathBuf::from(raw);
+    (path.is_absolute() && path.is_file()).then_some(path)
+}
+
 pub fn discover_chromium_executable() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     {
+        // A pinned WebCodex override is deliberate; unrelated Playwright
+        // caches must not change an existing managed profile's browser.
+        if let Some(executable) = std::env::var_os("WEBCODEX_BROWSER_EXECUTABLE") {
+            return windows_explicit_browser_path(&executable);
+        }
         let bases = ["PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"]
             .into_iter()
             .filter_map(std::env::var_os)
@@ -502,6 +513,12 @@ impl CdpBackend {
         headless: bool,
     ) -> BrowserResult<Self> {
         let mut command = Command::new(executable);
+        #[cfg(target_os = "windows")]
+        if crate::profiles::runner_is_elevated()? {
+            // Only owned launches from elevated Runners need this workaround.
+            // This retains elevation; Chromium renderer sandboxing is separate.
+            command.arg("--disable-features=AutoDeElevate");
+        }
         if headless {
             command.arg("--headless=new");
         }
@@ -5045,6 +5062,23 @@ Connection: close
         );
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn explicit_browser_selection_requires_absolute_existing_file() {
+        use std::ffi::OsStr;
+        let fixture = tempfile::tempdir().unwrap();
+        let browser = fixture.path().join("chrome.exe");
+        std::fs::write(&browser, b"").unwrap();
+        assert_eq!(
+            windows_explicit_browser_path(browser.as_os_str()),
+            Some(browser)
+        );
+        assert!(windows_explicit_browser_path(OsStr::new("chrome.exe")).is_none());
+        assert!(
+            windows_explicit_browser_path(fixture.path().join("missing.exe").as_os_str()).is_none()
+        );
+    }
+
     #[test]
     fn brave_is_appended_to_existing_discovery_order() {
         let first = PathBuf::from("first");
@@ -5693,6 +5727,10 @@ Connection: close
         handle.join().unwrap();
     }
 }
+
+#[cfg(all(test, windows))]
+#[path = "cdp/tests/launch.rs"]
+mod launch_tests;
 
 #[cfg(test)]
 #[path = "cdp/tests/transport.rs"]

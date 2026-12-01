@@ -81,17 +81,22 @@ fn prepare_command(
     command: &mut Command,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if component == Component::Runner {
-        let root = match store.desktop_data_dir()? {
-            Some(path) => unified_update::desktop_data_dir::resolve_with_override(path, None)
-                .map(|dir| dir.effective),
-            // Already-installed tasks have no locator until Desktop next starts
-            // or restarts the Runner. Use the existing Desktop path resolver.
-            None => unified_update::default_desktop_data_dir(),
-        }
-        .map_err(|_| crate::mcp_providers::invalid())?;
-        if let StoredConfigFile::Valid { config, .. } =
-            read_stored_config(&root.join(DESKTOP_STATE_FILE))?
-        {
+        let read_desktop = |root: PathBuf| {
+            read_stored_config(&root.join(DESKTOP_STATE_FILE)).map(|state| (root, state))
+        };
+        let desktop = match store.desktop_data_dir()? {
+            Some(path) => {
+                let dir = unified_update::desktop_data_dir::resolve_with_override(path, None)
+                    .map_err(|_| crate::mcp_providers::invalid())?;
+                Some(read_desktop(dir.effective)?)
+            }
+            // An older task can predate the locator. Discovery is optional
+            // until the saved Desktop state identifies this Runner.
+            None => unified_update::default_desktop_data_dir()
+                .ok()
+                .and_then(|root| read_desktop(root).ok()),
+        };
+        if let Some((root, StoredConfigFile::Valid { config, .. })) = desktop {
             if selects_runner(&config, store, record) {
                 McpProviderStore::load(&root).apply_to_command(command)?;
                 return Ok(());

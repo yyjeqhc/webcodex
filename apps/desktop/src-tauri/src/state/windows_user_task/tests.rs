@@ -19,6 +19,18 @@ fn provider(enabled: bool) -> McpProviderRequest {
     }
 }
 
+fn runner_record(root: &Path) -> EnvironmentRecord {
+    serde_json::from_value(serde_json::json!({
+        "schema_version": 1, "environment_id": "fixture-env", "configured": true,
+        "request": { "mode": {"kind": "user_join"}, "service_scope": "user",
+            "server_url": "http://127.0.0.1:1", "runner": true,
+            "account":{"name":"fixture","identity":"fixture","home":root},
+            "binaries":{"cli":"cli.exe","server":"server.exe","runner":"runner.exe"} },
+        "runner_client_id":"fixture-client", "projects":[]
+    }))
+    .unwrap()
+}
+
 fn injected(
     component: Component,
     store: &EnvironmentStore,
@@ -63,15 +75,7 @@ async fn scheduled_runner_uses_the_desktop_that_selected_its_environment() {
     let store =
         EnvironmentStore::open(webcodex_environment::default_environment_dir().unwrap()).unwrap();
     let config_path = store.root().join("runner.toml");
-    let record: EnvironmentRecord = serde_json::from_value(serde_json::json!({
-        "schema_version": 1, "environment_id": "fixture-env", "configured": true,
-        "request": { "mode": {"kind": "user_join"}, "service_scope": "user",
-            "server_url": "http://127.0.0.1:1", "runner": true,
-            "account":{"name":"fixture","identity":"fixture","home":root},
-            "binaries":{"cli":"cli.exe","server":"server.exe","runner":"runner.exe"} },
-        "runner_client_id":"fixture-client", "projects":[]
-    }))
-    .unwrap();
+    let record = runner_record(&root);
     store.save_environment(&record).unwrap();
     std::fs::write(
         &config_path,
@@ -88,6 +92,23 @@ async fn scheduled_runner_uses_the_desktop_that_selected_its_environment() {
         injected(Component::Runner, &store, &record),
         [(env_source(old, 0), VALUE.into())]
     );
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let _exclusive = std::fs::File::options()
+            .read(true)
+            .share_mode(0)
+            .open(&legacy.config_path)
+            .unwrap();
+        assert!(injected(Component::Runner, &store, &record).is_empty());
+    }
+    std::fs::write(root.join("legacy/mcp-providers.json"), b"invalid").unwrap();
+    assert!(prepare_command(
+        Component::Runner,
+        &store,
+        &record,
+        &mut Command::new("unused")
+    )
+    .is_err());
 
     // An override set only on Desktop is absent in the Scheduler host.
     let custom = root.join("custom");
@@ -121,4 +142,44 @@ async fn scheduled_runner_uses_the_desktop_that_selected_its_environment() {
         &mut Command::new("unused")
     )
     .is_err());
+}
+
+#[test]
+fn unbound_runner_starts_when_legacy_desktop_directory_is_invalid() {
+    const CHILD: &str = "WEBCODEX_TEST_UNBOUND_RUNNER_ROOT";
+    let Some(root) = std::env::var_os(CHILD).map(PathBuf::from) else {
+        let temp = tempfile::tempdir().unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "state::windows_user_task::tests::unbound_runner_starts_when_legacy_desktop_directory_is_invalid"])
+            .env(CHILD, temp.path())
+            .env(unified_update::DESKTOP_DATA_DIR_ENV, "invalid-relative-directory")
+            .env(STALE, "obsolete")
+            .stdin(std::process::Stdio::null())
+            .status().unwrap();
+        assert!(status.success());
+        assert!(temp.path().join("environment").exists());
+        return;
+    };
+    let store = EnvironmentStore::open(root.join("environment")).unwrap();
+    let record = runner_record(&root);
+    let powershell = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let mut child = Command::new(powershell);
+    child
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &format!("if (Test-Path Env:{STALE}) {{ exit 1 }}"),
+        ])
+        .stdin(std::process::Stdio::null());
+    assert!(std::env::var_os(STALE).is_some());
+    assert!(store.desktop_data_dir().unwrap().is_none());
+    prepare_command(Component::Runner, &store, &record, &mut child).unwrap();
+    assert!(child.status().unwrap().success());
+
+    let invalid_binding = root.join("file");
+    std::fs::write(&invalid_binding, b"not a Desktop directory").unwrap();
+    store.save_desktop_data_dir(&invalid_binding).unwrap();
+    assert!(prepare_command(Component::Runner, &store, &record, &mut child).is_err());
 }

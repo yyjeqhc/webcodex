@@ -115,6 +115,17 @@ impl AuthContext {
         matches!(self.kind, AuthKind::OAuth2Token)
     }
 
+    /// Only personal keys identify an operator across that user's OAuth clients.
+    /// Unknown non-agent key kinds can also be classified as ApiToken.
+    pub(crate) fn personal_user_id(&self) -> Option<&str> {
+        if self.kind != AuthKind::ApiToken
+            || self.token_kind.as_deref() != Some(crate::models::TOKEN_KIND_USER)
+        {
+            return None;
+        }
+        self.user_id.as_deref().filter(|id| !id.trim().is_empty())
+    }
+
     /// Authenticated managed-user identity for Window continuity only.
     /// OAuth bridge/project-share subjects and incomplete identities stay apart.
     /// This does not change observation or Peer authorization principals.

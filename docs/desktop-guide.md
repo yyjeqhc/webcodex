@@ -110,7 +110,9 @@ Home and the sidebar show the **Local Runner** status and count locally ready Tu
 
 Open **Connections → Connect ChatGPT**, enter the OpenAI Tunnel ID and API key, and click **Save**. The app-specific form keeps the provider and local Server ownership selected; optional name and startup settings are under **Advanced**. The advanced **Add connection** editor remains available for custom configuration. If saving shows **Restart Server**, apply the saved settings using that explicit action and wait for the connection to become ready. Saving credentials alone does not prove that the Tunnel or ChatGPT is connected.
 
-In ChatGPT, add or connect WebCodex using the same Tunnel ID and choose no authentication. Keep the API key in Desktop. See the [installation guide](desktop-install.md) for the current ChatGPT creation steps. **Using ChatGPT** provides a read-only Runtime-status request for the exact local Runner even when no Project exists; with a known Project it offers a file-read request. A user confirmation remains separate from observed tool activity.
+In ChatGPT, add or connect WebCodex using the same Tunnel ID and choose no authentication. Keep the API key in Desktop. See the [installation guide](desktop-install.md) for the current ChatGPT creation steps. **Using ChatGPT** asks ChatGPT to call `get_runtime_status` with the local Runner’s exact `client_id`. Open the guide after the call to see when ChatGPT last completed that check under your WebCodex account. This works without a default Project. With a default Project, the guide also asks ChatGPT to read a file and shows Project activity separately.
+
+Automatic verification needs an account-attributed call (a personal credential or managed-user OAuth) and a ChatGPT Window. The regular Tunnel’s default Server bootstrap credential has no user account, so its calls can only be confirmed manually. Older audit records without an exact Runner target also leave the check unverified. See [managed-user OAuth](MCP.md#oauth2) for account-based connections.
 
 ## Connect Gemini on the web
 
@@ -143,7 +145,7 @@ Use **Add Connection** or a connection card’s **Edit** button to enter the Tun
 
 Saving and reconnecting are separate outcomes. A failed replacement reports **Configuration saved, but the tunnel needs recovery**: retry the connection rather than re-entering the saved key. Unconfirmed process cleanup retains ownership for retry instead of claiming the old process stopped. Quick Share keeps its temporary lifecycle; changed credentials apply on its next start.
 
-A real observed project call verifies prior client use, not current host presence. No observed call or unavailable observation is **unverified**, not proof that ChatGPT is disconnected.
+The guide timestamps the last matching Runner check and shows meaningful Project activity separately. Both describe past use. An empty or unavailable history leaves the connection **unverified**. Current Host presence is unknown.
 
 | Situation | Next action |
 | --- | --- |

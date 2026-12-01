@@ -13,6 +13,7 @@ impl ToolRuntime {
         auth: Option<&AuthContext>,
         protocol_capabilities: ToolProtocolCapabilities,
         discovery_tools: Option<&std::collections::BTreeSet<String>>,
+        correlation: &mut super::ToolCallCorrelation,
     ) -> ToolResult {
         match call {
             ToolCall::ListTools {
@@ -58,8 +59,19 @@ impl ToolRuntime {
                 summary_only,
                 client_id,
             } => {
-                self.runtime_status_with_options(auth, compact, summary_only, client_id)
-                    .await
+                let result = self
+                    .runtime_status_with_options(auth, compact, summary_only, client_id.clone())
+                    .await;
+                // Only successful, account-attributed selections can be connection evidence.
+                if result.success
+                    && auth.is_some_and(|auth| {
+                        auth.personal_user_id().is_some()
+                            || auth.managed_oauth_window_identity().is_some()
+                    })
+                {
+                    correlation.status_runner = client_id;
+                }
+                result
             }
             call @ ToolCall::ReadToolTrace { .. } => {
                 self.read_tool_trace_diagnostic(call, auth).await

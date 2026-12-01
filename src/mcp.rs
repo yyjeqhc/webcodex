@@ -537,6 +537,12 @@ fn mcp_tool_action_audit_ids(
         return None;
     }
     let mut ids = serde_json::Map::new();
+    if let Some(client_id) = &correlation.status_runner {
+        ids.insert(
+            "status_runner_sha256".into(),
+            Value::String(crate::action_audit_sessions::runner_digest(client_id)),
+        );
+    }
     if let Some(goal_id) = observed_goal_plan_id {
         ids.insert("goal_id".to_string(), Value::String(goal_id.to_string()));
     }

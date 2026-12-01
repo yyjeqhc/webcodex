@@ -626,6 +626,11 @@ impl Database {
                 ON action_events(client_window_key, window_ended_at_ms DESC, event_id DESC)
                 WHERE window_meaningful = 1 AND window_started_at_ms IS NOT NULL AND window_ended_at_ms IS NOT NULL;
 
+            CREATE INDEX IF NOT EXISTS idx_action_events_chatgpt_check
+                ON action_events(principal_user_id, json_extract(ids_json, '$.status_runner_sha256'), window_ended_at_ms DESC)
+                WHERE operation='get_runtime_status' AND client_window_source='openai-session'
+                  AND json_valid(ids_json) AND status='success';
+
             CREATE INDEX IF NOT EXISTS idx_action_events_recent_peer
                 ON action_events(principal_correlation_kind, principal_correlation_id,
                     project, window_ended_at_ms DESC, client_window_key, client_window_source)

@@ -17,6 +17,7 @@ pub enum WorkspaceRequest {
     Projects {},
     RunnerDetails {},
     BrowserStatus {},
+    ChatgptCheck {},
     Windows {},
     Sessions {
         project: String,
@@ -52,6 +53,7 @@ fn route_stage(route: &str) -> &'static str {
         "/api/runtime-console/projects" => "workspace_projects",
         "/api/runtime-console/runner" => "workspace_runner",
         "/api/runtime-console/browser-status" => "workspace_browser_status",
+        "/api/runtime-console/chatgpt-check" => "workspace_chatgpt_check",
         "/api/runtime-console/windows" => "workspace_windows",
         "/api/runtime-console/window" => "workspace_window",
         "/api/runtime-console/workflow-sessions" => "workspace_sessions",
@@ -121,6 +123,9 @@ fn request_body(
         WorkspaceRequest::BrowserStatus {} if runner.is_some() => {
             ("browser-status", json!({"client_id": runner}))
         }
+        WorkspaceRequest::ChatgptCheck {} if runner.is_some() => {
+            ("chatgpt-check", json!({"client_id": runner}))
+        }
         WorkspaceRequest::Windows {} => ("windows", json!({"limit": 64})),
         WorkspaceRequest::Sessions { project } if valid(&project) => (
             "workflow-sessions",
@@ -168,7 +173,15 @@ fn request_body(
 }
 
 pub async fn query(runtime: &StoredRuntime, request: WorkspaceRequest) -> DesktopResult<Value> {
-    let (route, body) = request_body(request, runtime.runner_client_id.as_deref())?;
+    query_for_runner(runtime, request, runtime.runner_client_id.as_deref()).await
+}
+
+pub(super) async fn query_for_runner(
+    runtime: &StoredRuntime,
+    request: WorkspaceRequest,
+    runner: Option<&str>,
+) -> DesktopResult<Value> {
+    let (route, body) = request_body(request, runner)?;
     post(
         runtime,
         &format!("/api/runtime-console/{route}"),
@@ -288,6 +301,11 @@ mod tests {
             Some("runner")
         )
         .is_err());
+        assert!(request_body(WorkspaceRequest::ChatgptCheck {}, None).is_err());
+        assert_eq!(
+            request_body(WorkspaceRequest::ChatgptCheck {}, Some("mini")).unwrap(),
+            ("chatgpt-check", json!({"client_id":"mini"}))
+        );
         assert_eq!(
             request_body(WorkspaceRequest::Overview {}, Some("mini"))
                 .unwrap()

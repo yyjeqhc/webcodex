@@ -13,7 +13,11 @@ impl AppState {
             &request,
             crate::workspace::WorkspaceRequest::RunnerDetails {}
         );
-        let runtime = {
+        let chatgpt_check = matches!(
+            &request,
+            crate::workspace::WorkspaceRequest::ChatgptCheck {}
+        );
+        let (runtime, runner) = {
             let slot = self.core.lock().await;
             let core = slot.as_ref().ok_or_else(crate::workspace::unavailable)?;
             let runtime = core
@@ -21,16 +25,29 @@ impl AppState {
                 .runtime
                 .clone()
                 .ok_or_else(crate::workspace::unavailable)?;
-            runtime
+            let runner = if chatgpt_check {
+                Some(
+                    runner_identity_from_config(&core.config)
+                        .ok_or_else(crate::workspace::unavailable)?,
+                )
+            } else {
+                None
+            };
+            (runtime, runner)
         };
         // Never keep the state mutex across an HTTP request.
-        let value = crate::workspace::query(&runtime, request).await?;
+        let client_id = runner
+            .as_ref()
+            .map(|id| id.client_id.as_str())
+            .or(runtime.runner_client_id.as_deref());
+        let value = crate::workspace::query_for_runner(&runtime, request, client_id).await?;
         let mut slot = self.core.lock().await;
         let core = slot.as_mut().ok_or_else(crate::workspace::unavailable)?;
         if self.shutdown_signal.is_cancelled()
             || self.operations.current().is_some()
             || self.operations.generation() != generation
             || core.config.runtime.as_ref() != Some(&runtime)
+            || (chatgpt_check && runner_identity_from_config(&core.config) != runner)
         {
             return Err(crate::workspace::unavailable());
         }

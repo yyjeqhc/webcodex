@@ -89,6 +89,7 @@ pub(crate) enum RouteId {
     RuntimeConsoleOverview,
     RuntimeConsoleRunner,
     RuntimeConsoleBrowserStatus,
+    RuntimeConsoleChatgptCheck,
     RuntimeConsoleWindows,
     RuntimeConsoleWindow,
     RuntimeConsoleTrace,

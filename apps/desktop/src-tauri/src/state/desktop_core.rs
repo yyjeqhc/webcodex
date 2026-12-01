@@ -24,7 +24,7 @@ pub struct DesktopCore {
 impl DesktopCore {
     fn new(data_dir: PathBuf, resource_dir: PathBuf) -> DesktopResult<Self> {
         let activity = ActivityLog::with_lifecycle(&data_dir);
-        let config_path = data_dir.join("desktop-state.json");
+        let config_path = data_dir.join(DESKTOP_STATE_FILE);
         // Keep Diagnostics usable if migration fails; admission below prevents
         // replacing the operator's files with a default configuration.
         let (mut config, configuration_issue) = match load_config(&config_path, &activity) {

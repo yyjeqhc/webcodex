@@ -225,16 +225,17 @@ impl AppState {
                     ))
                 }
             };
+            let store = store()?;
             if matches!(action, ServiceOperation::Start | ServiceOperation::Restart) {
                 core.preflight_providers()?;
                 if component == Component::Runner {
-                    core.reconcile_saved_providers().await?;
+                    core.reconcile_saved_providers(&store).await?;
                 }
             }
             NativeEnvironment::new()
                 .map_err(desktop_error)?
                 .control_service_for_environment(
-                    &store()?,
+                    &store,
                     Some(&request.environment_id),
                     component,
                     action,
@@ -993,7 +994,7 @@ impl DesktopCore {
                     "Use the explicit local service controls in Settings.",
                 ));
             }
-            self.reconcile_saved_providers().await?;
+            self.reconcile_saved_providers(&store).await?;
             let result = if request.local_runner() && saved.runner_client_id.is_none() {
                 setup
                     .enable_runner(
@@ -1056,8 +1057,8 @@ impl DesktopCore {
     ) -> DesktopResult<DesktopStateSnapshot> {
         cancellation.check()?;
         self.preflight_providers()?;
-        self.reconcile_saved_providers().await?;
         let store = store()?;
+        self.reconcile_saved_providers(&store).await?;
         let mut setup = EnvironmentSetup::new(NativeEnvironment::new().map_err(desktop_error)?);
         let result = setup
             .resume_if_current(
@@ -1367,11 +1368,16 @@ impl DesktopCore {
     ) -> DesktopResult<DesktopStateSnapshot> {
         cancellation.check()?;
         self.preflight_providers()?;
-        self.reconcile_saved_providers().await?;
         let store = store()?;
+        self.reconcile_saved_providers(&store).await?;
         let native = NativeEnvironment::new().map_err(desktop_error)?;
         native
-            .control_service(&store, Component::Runner, ServiceOperation::Restart)
+            .control_service_for_environment(
+                &store,
+                self.config.persistent_environment.as_deref(),
+                Component::Runner,
+                ServiceOperation::Restart,
+            )
             .await
             .map_err(desktop_error)?;
         self.mcp_applied_revision = Some(self.mcp_providers.revision());

@@ -74,10 +74,17 @@ fn read_stored_config(path: &Path) -> DesktopResult<StoredConfigFile> {
     if !metadata.is_file() || metadata.len() > DESKTOP_STATE_MAX_BYTES {
         return Ok(StoredConfigFile::Corrupt);
     }
-    let bytes = std::fs::read(path).map_err(|error| {
-        desktop_state_unavailable("Desktop could not read its saved state")
-            .with_details(serde_json::json!({ "io_kind": format!("{:?}", error.kind()) }))
-    })?;
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(DESKTOP_STATE_MAX_BYTES + 1).read_to_end(&mut bytes))
+        .map_err(|error| {
+            desktop_state_unavailable("Desktop could not read its saved state")
+                .with_details(serde_json::json!({ "io_kind": format!("{:?}", error.kind()) }))
+        })?;
+    if bytes.len() as u64 > DESKTOP_STATE_MAX_BYTES {
+        return Ok(StoredConfigFile::Corrupt);
+    }
     match serde_json::from_slice::<StoredDesktopConfig>(&bytes) {
         Ok(config) if config.schema_version == 1 => Ok(StoredConfigFile::Valid { config, bytes }),
         Ok(_) => Ok(StoredConfigFile::Unsupported),

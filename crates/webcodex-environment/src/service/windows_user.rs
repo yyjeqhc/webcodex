@@ -90,7 +90,15 @@ fn desktop_task_host(program: &Path) -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
-pub fn run_desktop_user_task(args: &[String]) -> Result<i32, Box<dyn std::error::Error>> {
+pub fn run_desktop_user_task(
+    args: &[String],
+    prepare_command: impl FnOnce(
+        Component,
+        &crate::EnvironmentStore,
+        &crate::EnvironmentRecord,
+        &mut std::process::Command,
+    ) -> Result<(), Box<dyn std::error::Error>>,
+) -> Result<i32, Box<dyn std::error::Error>> {
     use crate::{service_spec, tunnel_service_spec, EnvironmentStore};
     use std::process::{Command, Stdio};
     let [component, identity, directory, program, worker_args @ ..] = args else {
@@ -110,15 +118,9 @@ pub fn run_desktop_user_task(args: &[String]) -> Result<i32, Box<dyn std::error:
     };
     let store = EnvironmentStore::open_existing(root.ok_or("Missing task root")?.into())?
         .ok_or("Missing task environment")?;
-    let record = match store.load_environment()? {
-        Some(record) => record,
-        None => {
-            store
-                .load_journal()?
-                .ok_or("Missing setup journal")?
-                .environment
-        }
-    };
+    let record = store
+        .desktop_user_task_environment()?
+        .ok_or("Missing task environment record")?;
     if record.request.service_scope != ServiceScope::User {
         return Err("Task service scope changed".into());
     }
@@ -148,6 +150,7 @@ pub fn run_desktop_user_task(args: &[String]) -> Result<i32, Box<dyn std::error:
         .current_dir(&directory)
         .stdin(Stdio::null())
         .env("WEBCODEX_SERVICE_LOG_DIR", &directory);
+    prepare_command(component, &store, &record, &mut command)?;
     // Preserve inherited diagnostic handles. The child writes bounded private
     // service events when Scheduler supplies no console or redirected streams.
     Ok(run_console_free_worker(&mut command)?)

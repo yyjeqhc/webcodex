@@ -21,18 +21,14 @@ class DesktopFrontendBuildTests(unittest.TestCase):
 mod webcodex_desktop_lib {
     pub fn desktop_build_info() {}
     pub fn run() {}
-}
-mod webcodex_environment {
-    pub mod service {
-        pub fn run_desktop_user_task(args: &[String]) -> Result<i32, Box<dyn std::error::Error>> {
-            match args {
-                [worker, argument, flag]
-                    if worker == "fixture-worker"
-                        && argument == "argument with spaces"
-                        && flag == "--fixture-flag" => Ok(37),
-                _ => Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput, "private fixture diagnostic").into()),
-            }
+    pub fn run_desktop_user_task(args: &[String]) -> Result<i32, Box<dyn std::error::Error>> {
+        match args {
+            [worker, argument, flag]
+                if worker == "fixture-worker"
+                    && argument == "argument with spaces"
+                    && flag == "--fixture-flag" => Ok(37),
+            _ => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput, "private fixture diagnostic").into()),
         }
     }
 }

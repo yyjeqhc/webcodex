@@ -403,6 +403,7 @@ pub fn generated_runner_config_toml(opts: &RunnerInitOptions) -> Result<String, 
             // Exact window activation is independently advertised only by the
             // running binary after the native handler is installed.
             computer_window_activate: false,
+            computer_minimized_windows: false,
             // Text input is another runtime/platform capability and must never
             // be inferred from computer_control in generated static config.
             computer_text_input: false,

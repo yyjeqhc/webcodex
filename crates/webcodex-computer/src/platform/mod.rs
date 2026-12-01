@@ -80,6 +80,13 @@ fn identity_hash(
 }
 
 pub(super) fn list_windows(limit: usize) -> Result<Vec<PlatformWindow>, String> {
+    list_windows_with_minimized(limit, false)
+}
+
+pub(super) fn list_windows_with_minimized(
+    limit: usize,
+    include_minimized: bool,
+) -> Result<Vec<PlatformWindow>, String> {
     ensure_capture_permission()?;
     let mut output = Vec::new();
     for window in Window::all().map_err(map_error)? {
@@ -88,7 +95,7 @@ pub(super) fn list_windows(limit: usize) -> Result<Vec<PlatformWindow>, String> 
         }
         let minimized = window.is_minimized().map_err(map_error)?;
         // macOS retains its existing visible-window-only contract.
-        if minimized && !cfg!(windows) {
+        if minimized && !(cfg!(windows) && include_minimized) {
             continue;
         }
         let width = window.width().map_err(map_error)?;

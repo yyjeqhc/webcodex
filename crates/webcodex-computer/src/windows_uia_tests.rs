@@ -997,8 +997,12 @@ fn computer_windows_minimized_surface_restore_fixture_live() {
     let runtime = ComputerRuntime::new(ComputerConfig {
         max_encoded_image_bytes: 4 * 1024 * 1024,
     });
-    let visible = runtime
+    let legacy = runtime
         .surface_for_process(candidate.pid)
+        .expect("legacy visible fixture");
+    assert!(legacy.get("minimized").is_none());
+    let visible = runtime
+        .surface_for_process_window_with_minimized(candidate.pid, None, true)
         .expect("map visible fixture");
     assert_eq!(visible["minimized"], false);
     let visible_id = visible["surface_id"].as_str().unwrap();
@@ -1010,8 +1014,15 @@ fn computer_windows_minimized_surface_restore_fixture_live() {
         thread::sleep(Duration::from_millis(20));
     }
 
+    assert!(runtime.surface_for_process(candidate.pid).is_err());
+    let legacy_list = runtime.list_windows(MAX_WINDOWS).unwrap();
+    assert!(legacy_list["windows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|window| window.get("minimized").is_none()));
     let minimized = runtime
-        .surface_for_process(candidate.pid)
+        .surface_for_process_window_with_minimized(candidate.pid, None, true)
         .expect("map minimized fixture");
     assert_eq!(minimized["minimized"], true);
     assert_eq!(minimized["focused"], false);
@@ -1028,7 +1039,7 @@ fn computer_windows_minimized_surface_restore_fixture_live() {
     assert!(!unsafe { IsIconic(hwnd).as_bool() });
     assert_eq!(unsafe { GetForegroundWindow() }, hwnd);
     let restored = runtime
-        .surface_for_process(candidate.pid)
+        .surface_for_process_window_with_minimized(candidate.pid, None, true)
         .expect("map restored fixture");
     assert_eq!(restored["minimized"], false);
     assert_eq!(restored["focused"], true);

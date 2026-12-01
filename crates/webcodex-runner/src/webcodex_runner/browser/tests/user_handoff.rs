@@ -1,6 +1,36 @@
 use super::*;
 
 #[test]
+fn browser_surface_extension_is_explicit_and_closed() {
+    assert!(
+        !parse::<SurfaceRequest>(r#"{"browser_id":"browser_test"}"#)
+            .unwrap()
+            .include_minimized
+    );
+    assert!(
+        parse::<SurfaceRequest>(r#"{"browser_id":"browser_test","include_minimized":true}"#)
+            .unwrap()
+            .include_minimized
+    );
+    assert!(
+        !parse::<SurfaceRequest>(r#"{"browser_id":"browser_test","include_minimized":false}"#)
+            .unwrap()
+            .include_minimized
+    );
+    for invalid in [
+        r#"{"browser_id":"browser_test","include_minimized":null}"#,
+        r#"{"browser_id":"browser_test","include_minimized":"true"}"#,
+        r#"{"browser_id":"browser_test","pid":42}"#,
+    ] {
+        assert!(parse::<SurfaceRequest>(invalid).is_err());
+    }
+    assert!(
+        parse::<BrowserRequest>(r#"{"browser_id":"browser_test","include_minimized":true}"#)
+            .is_err()
+    );
+}
+
+#[test]
 fn browser_user_handoff_payloads_are_exact_and_closed() {
     assert!(parse::<BeginUserHandoffRequest>(r#"{"browser_id":"browser_exact","session_id":"session_owner","message_id":"message_attention"}"#).is_ok());
     assert!(parse::<FinishUserHandoffRequest>(r#"{"browser_id":"browser_exact","session_id":"session_owner","handoff_fence":"handoff_original"}"#).is_ok());
@@ -90,7 +120,7 @@ fn managed_browser_minimized_surface_round_trip_live() {
     let resolve = || {
         browser(
             RunnerBrowserOperationKind::ResolveSurface,
-            json!({"browser_id": owned.id}),
+            json!({"browser_id": owned.id, "include_minimized": true}),
         )
     };
     // CDP readiness can precede creation of the native top-level window.
@@ -112,6 +142,12 @@ fn managed_browser_minimized_surface_round_trip_live() {
     assert_eq!(visible["ok"], true, "{visible}");
     assert_eq!(visible["result"]["minimized"], false);
     let visible_id = visible["result"]["surface_id"].as_str().unwrap();
+    let legacy = browser(
+        RunnerBrowserOperationKind::ResolveSurface,
+        json!({"browser_id": owned.id}),
+    );
+    assert_eq!(legacy["ok"], true, "{legacy}");
+    assert!(legacy["result"].get("minimized").is_none());
 
     // The test-only native minimize targets exactly the newly owned Browser.
     // No PID/HWND is supplied through a model-facing tool.
@@ -151,6 +187,11 @@ fn managed_browser_minimized_surface_round_trip_live() {
         std::thread::sleep(Duration::from_millis(20));
     }
 
+    let legacy_minimized = browser(
+        RunnerBrowserOperationKind::ResolveSurface,
+        json!({"browser_id": owned.id}),
+    );
+    assert_eq!(legacy_minimized["ok"], false);
     let minimized = resolve();
     assert_eq!(minimized["ok"], true, "{minimized}");
     assert_eq!(minimized["result"]["minimized"], true);

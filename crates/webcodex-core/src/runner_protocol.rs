@@ -1160,6 +1160,12 @@ runner_capabilities! {
         #[serde(default, skip_serializing_if = "is_false")]
         pub computer_window_activate: bool = false;
     }
+    /// Opt-in Windows minimized-window inventory and surface metadata.
+    ComputerMinimizedWindows => RUNNER_CAPABILITY_COMPUTER_MINIMIZED_WINDOWS("computer_minimized_windows"),
+    v2_baseline = false {
+        #[serde(default, skip_serializing_if = "is_false")]
+        pub computer_minimized_windows: bool = false;
+    }
     /// Native bounded Accessibility text input. Missing on older Runners is false
     /// and is never inferred from accessibility observation or computer control.
     ComputerTextInput => RUNNER_CAPABILITY_COMPUTER_TEXT_INPUT("computer_text_input"),
@@ -3095,6 +3101,7 @@ mod envelope_tests {
                 computer_letter_shortcuts: false,
                 computer_key_chords: false,
                 computer_window_activate: false,
+                computer_minimized_windows: false,
                 computer_text_input: false,
                 job_state_reconciliation: false,
                 coding_agent_runs: false,

@@ -80,9 +80,9 @@ ChatGPT 在不同工作目录之间切换时，不需要先停止 Runtime 或 Op
 
 打开**连接 → 连接 ChatGPT**，填写 OpenAI Tunnel ID 和 API key 后点击**保存**。专用表单已选定连接提供方与本机 Server 归属；可选名称及自动启动放在**高级**中。高级**添加连接**编辑器仍保留自定义设置。若保存后提示**重启 Server**，明确点击该操作应用配置，再等待连接就绪。保存凭据不代表 Tunnel 或 ChatGPT 已连通。
 
-在 ChatGPT 中使用同一个 Tunnel ID 添加或连接 WebCodex，认证方式选择无。API key 保留在桌面版中。具体网页创建步骤见[安装指南](desktop-install.zh-CN.md)。**使用 ChatGPT** 会请 ChatGPT 使用本机 Runner 的确切 `client_id` 调用 `get_runtime_status`。调用后返回指南，即可看到 ChatGPT 最近一次通过你的 WebCodex 账户完成该检查的时间，无需选择默认项目。如果有默认项目，指南还会请 ChatGPT 读取文件，并单独显示项目活动。
+在 ChatGPT 中使用同一个 Tunnel ID 添加或连接 WebCodex，认证方式选择无。API key 保留在桌面版中。具体网页创建步骤见[安装指南](desktop-install.zh-CN.md)。**使用 ChatGPT** 会请 ChatGPT 使用本机 Runner 的确切 `client_id` 调用 `get_runtime_status`。调用后返回指南，即可看到 Server 上次成功处理匹配检查的时间，无需选择默认项目。如果有默认项目，指南还会请 ChatGPT 读取文件，并单独显示项目活动。
 
-自动验证需要能归属到该账户的调用（个人凭据或受管用户 OAuth）和 ChatGPT 窗口。常规 Tunnel 默认使用的 Server bootstrap 凭据没有用户账户，因此这类调用只能手动确认。缺少确切 Runner 目标的旧审计记录也会保持未验证。按账户授权的连接方式见[受管用户 OAuth](MCP.zh-CN.md#oauth2)。
+默认的 Full 本机部署会显示“本机 Server 上次成功处理的 ChatGPT Runtime 检查”。常规 OpenAI Tunnel 使用受保护的 Server bootstrap 凭据转发请求。Desktop 核对已保存的本机环回 Server 绑定，以及你当前对目标 Runner 的访问权限。这个时间适用于该 Server 上的各个 Tunnel，不标记具体用户或 Tunnel 配置。通过个人凭据或受管用户 OAuth 发起的检查单独标记为“通过此账户”。指南显示两个授权范围内较新的一次。升级旧版 Tunnel 或 Server 后，请重新执行一次只读检查，以记录所需的来源和目标。[按账户授权的连接方式](MCP.zh-CN.md#oauth2)
 
 ## 连接 Gemini 网页版
 

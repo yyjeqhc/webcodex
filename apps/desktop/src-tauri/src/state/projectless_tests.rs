@@ -406,3 +406,134 @@ async fn unregister_lifecycle_preserves_runtime_and_converges_after_local_write_
             .is_none());
     }
 }
+
+#[tokio::test]
+async fn projectless_chatgpt_guide_binds_local_history_and_requires_current_personal_access() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    for (local, same_binding, authorized, account_at, expected) in [
+        (true, true, true, None, Some("local_server")),
+        (true, true, true, Some(3000), Some("account")),
+        (true, true, false, None, None),
+        (true, false, true, None, None),
+        (false, true, true, None, Some("account")),
+    ] {
+        let fixture = Fixture::new();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let url = format!("http://{address}");
+        let app = AppState::new(fixture.0.clone(), fixture.0.join("resources")).unwrap();
+        let (env, user, runner) = (
+            fixture.0.join("server.env"),
+            fixture.0.join("user"),
+            fixture.0.join("runner.toml"),
+        );
+        let bound_addr = if same_binding {
+            address.to_string()
+        } else {
+            "127.0.0.1:1".into()
+        };
+        std::fs::write(
+            &env,
+            format!("WEBCODEX_ADDR={bound_addr}\nWEBCODEX_TOKEN=test-local\n"),
+        )
+        .unwrap();
+        std::fs::write(&user, "test-personal").unwrap();
+        std::fs::write(&runner, "").unwrap();
+        {
+            let mut slot = app.core.lock().await;
+            let core = slot.as_mut().unwrap();
+            core.snapshot.readiness.runtime_ready = true;
+            let config = &mut core.config;
+            config.topology = Some(RuntimeTopology {
+                experience: Experience::Full,
+                server: if local {
+                    ServerTopology::Local
+                } else {
+                    ServerTopology::Remote { url: url.clone() }
+                },
+                runner: RunnerTopology::Local,
+                exposure: Exposure::None,
+                enrollment: Enrollment::UserCredential,
+            });
+            config.runtime = Some(StoredRuntime {
+                server_url: url,
+                server_env_file: Some(env),
+                user_token_file: Some(user),
+                runner_config: Some(runner),
+                runner_client_id: Some("mini".into()),
+                project_id: None,
+                runtime_project_id: None,
+            });
+        }
+        let server = async {
+            let mut calls = Vec::new();
+            if local && same_binding {
+                calls.push(("local_server", "test-local", Some(2000), 200));
+            }
+            calls.push((
+                "account",
+                "test-personal",
+                account_at,
+                if authorized { 200 } else { 401 },
+            ));
+            for (scope, credential, at, status) in calls {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut input = BufReader::new(stream).take(8192);
+                let mut line = String::new();
+                input.read_line(&mut line).await.unwrap();
+                assert!(line.starts_with("POST /api/runtime-console/chatgpt-check "));
+                let mut authenticated = false;
+                let mut length = None;
+                loop {
+                    line.clear();
+                    assert!(input.read_line(&mut line).await.unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("authorization") {
+                            authenticated = value.trim() == format!("Bearer {credential}");
+                        }
+                        if name.eq_ignore_ascii_case("content-length") {
+                            length = value.trim().parse::<usize>().ok();
+                        }
+                    }
+                }
+                assert!(authenticated);
+                let mut body = vec![0; length.filter(|&n| n < 256).unwrap()];
+                input.read_exact(&mut body).await.unwrap();
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&body).unwrap(),
+                    json!({"client_id":"mini"})
+                );
+                let response =
+                    json!({"scope":scope,"client_id":"mini","last_check_at_ms":at}).to_string();
+                input.into_inner().into_inner().write_all(format!("HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",response.len()).as_bytes()).await.unwrap();
+            }
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                app.workspace_query(crate::workspace::WorkspaceRequest::ChatgptCheck {}),
+                server
+            )
+        })
+        .await
+        .unwrap();
+        match expected {
+            Some(scope) => {
+                let result = result.unwrap();
+                assert_eq!(result["scope"], scope);
+                assert_eq!(
+                    result["last_check_at_ms"],
+                    json!(if scope == "local_server" {
+                        Some(2000)
+                    } else {
+                        account_at
+                    })
+                );
+            }
+            None => assert!(result.is_err()),
+        }
+    }
+}

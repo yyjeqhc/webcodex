@@ -65,17 +65,18 @@ fn principal_predicate<'a>(
 }
 
 impl Database {
-    /// Historical evidence for Desktop's exact, account-authorized ChatGPT check.
+    /// None selects only unattributed bootstrap history. It never denotes all users.
     pub fn latest_chatgpt_runner_check(
         &self,
-        user_id: &str,
+        user_id: Option<&str>,
         target_digest: &str,
     ) -> anyhow::Result<Option<i64>> {
         let conn = self.lock_history_connection(crate::StoreDomain::WindowActivity)?;
         Ok(conn.query_row(
             "SELECT MAX(window_ended_at_ms) FROM action_events
-             WHERE principal_user_id=?1 AND principal_user_id!=''
-               AND (principal_kind='user' OR (principal_kind='oauth2' AND oauth_client_id!=''))
+             WHERE principal_user_id IS ?1
+               AND ((principal_user_id IS NULL AND principal_kind='bootstrap' AND oauth_client_id IS NULL)
+                 OR (principal_user_id!='' AND (principal_kind='user' OR (principal_kind='oauth2' AND oauth_client_id!=''))))
                AND endpoint='/mcp' AND action_name='toolsCall' AND operation='get_runtime_status'
                AND status='success' AND http_status=200 AND client_window_source='openai-session'
                AND client_window_key IS NOT NULL AND project IS NULL

@@ -17,7 +17,7 @@ impl AppState {
             &request,
             crate::workspace::WorkspaceRequest::ChatgptCheck {}
         );
-        let (runtime, runner) = {
+        let (runtime, runner, topology) = {
             let slot = self.core.lock().await;
             let core = slot.as_ref().ok_or_else(crate::workspace::unavailable)?;
             let runtime = core
@@ -26,6 +26,9 @@ impl AppState {
                 .clone()
                 .ok_or_else(crate::workspace::unavailable)?;
             let runner = if chatgpt_check {
+                if !core.snapshot.readiness.runtime_ready {
+                    return Err(crate::workspace::unavailable());
+                }
                 Some(
                     runner_identity_from_config(&core.config)
                         .ok_or_else(crate::workspace::unavailable)?,
@@ -33,21 +36,30 @@ impl AppState {
             } else {
                 None
             };
-            (runtime, runner)
+            (runtime, runner, core.config.topology.clone())
         };
         // Never keep the state mutex across an HTTP request.
-        let client_id = runner
-            .as_ref()
-            .map(|id| id.client_id.as_str())
-            .or(runtime.runner_client_id.as_deref());
-        let value = crate::workspace::query_for_runner(&runtime, request, client_id).await?;
+        let value = if let Some(identity) = &runner {
+            // A remote setup never reads the operator file, even for a loopback URL.
+            let owned_local = topology.as_ref().is_some_and(|t| {
+                t.experience == Experience::Full
+                    && t.server == ServerTopology::Local
+                    && t.runner == RunnerTopology::Local
+            });
+            crate::workspace::chatgpt_check(&runtime, &identity.client_id, owned_local).await?
+        } else {
+            crate::workspace::query(&runtime, request).await?
+        };
         let mut slot = self.core.lock().await;
         let core = slot.as_mut().ok_or_else(crate::workspace::unavailable)?;
         if self.shutdown_signal.is_cancelled()
             || self.operations.current().is_some()
             || self.operations.generation() != generation
             || core.config.runtime.as_ref() != Some(&runtime)
-            || (chatgpt_check && runner_identity_from_config(&core.config) != runner)
+            || (chatgpt_check
+                && (!core.snapshot.readiness.runtime_ready
+                    || runner_identity_from_config(&core.config) != runner
+                    || core.config.topology != topology))
         {
             return Err(crate::workspace::unavailable());
         }

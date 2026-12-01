@@ -62,13 +62,8 @@ impl ToolRuntime {
                 let result = self
                     .runtime_status_with_options(auth, compact, summary_only, client_id.clone())
                     .await;
-                // Only successful, account-attributed selections can be connection evidence.
-                if result.success
-                    && auth.is_some_and(|auth| {
-                        auth.personal_user_id().is_some()
-                            || auth.managed_oauth_window_identity().is_some()
-                    })
-                {
+                // The adapter decides which authenticated observations can be recorded.
+                if result.success {
                     correlation.status_runner = client_id;
                 }
                 result

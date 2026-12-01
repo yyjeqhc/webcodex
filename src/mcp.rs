@@ -1058,6 +1058,31 @@ pub async fn mcp_post(req: &mut Request, depot: &mut Depot, res: &mut Response) 
         }
     };
 
+    if tool_correlation.status_runner.is_some() {
+        // The local Tunnel sets its marker after filtering ingress headers. Only the
+        // authenticated Server operator on a loopback listener may assert this source.
+        let mut marker = req
+            .headers()
+            .get_all(webcodex_openai_tunnel::LOCAL_FORWARD_HEADER)
+            .iter();
+        let local_forward = authority_config.is_loopback_bound()
+            && marker.next().is_some_and(|v| v.as_bytes() == b"1")
+            && marker.next().is_none();
+        let eligible = auth.as_ref().is_some_and(|a| {
+            a.personal_user_id().is_some()
+                || a.managed_oauth_window_identity().is_some()
+                || (a.kind == crate::auth::AuthKind::Bootstrap && local_forward)
+        });
+        if !eligible
+            || !window
+                .identity
+                .as_ref()
+                .is_some_and(|w| w.source() == "openai-session")
+        {
+            tool_correlation.status_runner = None;
+        }
+    }
+
     let job_correlation = match &outcome {
         McpOutcome::Ok(body) => mcp_tool_job_audit_correlation(tool_name.as_deref(), body),
         _ => McpToolJobAuditCorrelation::default(),

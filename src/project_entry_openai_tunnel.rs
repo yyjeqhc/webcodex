@@ -8,10 +8,8 @@ use tokio::{sync::oneshot, task::JoinHandle};
 use webcodex_openai_tunnel::{
     policy::{DeadlinePolicy, Limits},
     ControlPlaneIdentity, ControlPlaneProxy, Credential, Error, FixedMcpTarget, Health,
-    TunnelClient,
+    TunnelClient, OPENAI_CONTROL_PLANE,
 };
-
-const CONTROL_PLANE: &str = "https://api.openai.com";
 
 #[derive(Clone, Copy)]
 pub(crate) enum OpenAiTunnelRecovery {
@@ -97,7 +95,7 @@ impl OpenAiTunnel {
         let mcp_url = local_mcp_url(mcp_url)?;
         let client = TunnelClient::new_with_proxy(
             ControlPlaneIdentity::new(
-                CONTROL_PLANE,
+                OPENAI_CONTROL_PLANE,
                 &prerequisites.tunnel_id,
                 Credential::bearer(&prerequisites.credential).map_err(tunnel_error)?,
             )
@@ -344,7 +342,7 @@ fn acquire_guard(
     root: &Path,
     tunnel: &str,
 ) -> Result<webcodex_openai_tunnel::run_fence::RunFence, ProductError> {
-    webcodex_openai_tunnel::run_fence::RunFence::acquire(root, CONTROL_PLANE, tunnel)
+    webcodex_openai_tunnel::run_fence::RunFence::acquire(root, OPENAI_CONTROL_PLANE, tunnel)
         .map_err(|_| tunnel_error(Error::Uncertain))
 }
 

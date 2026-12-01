@@ -311,6 +311,27 @@ fn read_desktop_server_env(env_file: &Path) -> DesktopResult<String> {
     })
 }
 
+/// Resolve the operator credential and exact loopback listener from the same saved file.
+pub(crate) async fn read_local_operator_token(runtime: &StoredRuntime) -> DesktopResult<String> {
+    if !crate::runner_capability_grant::can_authorize(runtime) {
+        return Err(crate::runner_capability_grant::unavailable());
+    }
+    let env_file = runtime
+        .server_env_file
+        .clone()
+        .ok_or_else(crate::runner_capability_grant::unavailable)?;
+    let expected_url = runtime.server_url.clone();
+    tokio::task::spawn_blocking(move || {
+        let content = read_desktop_server_env(&env_file)?;
+        if format!("http://{}", desktop_server_listen_from_content(&content)?) != expected_url {
+            return Err(crate::runner_capability_grant::unavailable());
+        }
+        crate::runner_capability_grant::operator_token(&content)
+    })
+    .await
+    .map_err(|_| crate::runner_capability_grant::unavailable())?
+}
+
 fn desktop_server_listen_from_env(env_file: &Path) -> DesktopResult<String> {
     let content = read_desktop_server_env(env_file)?;
     desktop_server_listen_from_content(&content)

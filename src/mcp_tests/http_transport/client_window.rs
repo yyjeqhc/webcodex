@@ -885,7 +885,7 @@ async fn window_privacy_fixture() {
 }
 
 #[tokio::test]
-async fn chatgpt_runner_check_uses_one_successful_account_scoped_mcp_event() {
+async fn chatgpt_runner_check_separates_personal_and_local_server_history() {
     let (_temp, db) = test_db();
     let alice = seed_user(&db, "check-alice");
     let bob = seed_user(&db, "check-bob");
@@ -929,7 +929,7 @@ async fn chatgpt_runner_check_uses_one_successful_account_scoped_mcp_event() {
     };
     let empty = (
         StatusCode::OK,
-        json!({"client_id":"guide","last_check_at_ms":null}),
+        json!({"client_id":"guide","last_check_at_ms":null,"scope":"account"}),
     );
     assert_eq!(read(&alice_pat).await, empty);
     let desktop = TestClient::post("http://localhost/api/runtime/status")
@@ -962,6 +962,65 @@ async fn chatgpt_runner_check_uses_one_successful_account_scoped_mcp_event() {
         assert_eq!(body["result"]["isError"], !success);
         assert_eq!(read(&alice_pat).await, empty);
     }
+    let local_empty = (
+        StatusCode::OK,
+        json!({"client_id":"guide","last_check_at_ms":null,"scope":"local_server"}),
+    );
+    assert_eq!(read("check-bootstrap").await, local_empty);
+    let marker = [(webcodex_openai_tunnel::LOCAL_FORWARD_HEADER, "1")];
+    for (args, meta, headers) in [
+        (
+            json!({"client_id":"other"}),
+            chat.clone(),
+            marker.as_slice(),
+        ),
+        (
+            target.clone(),
+            json!({"threadId":"codex"}),
+            marker.as_slice(),
+        ),
+        (json!({}), chat.clone(), marker.as_slice()),
+        (
+            target.clone(),
+            chat.clone(),
+            [(webcodex_openai_tunnel::LOCAL_FORWARD_HEADER, "0")].as_slice(),
+        ),
+    ] {
+        let params = runtime_tool_params("get_runtime_status", args, meta);
+        let (status, body, _) = window_request(
+            &server,
+            Some("check-bootstrap"),
+            true,
+            "tools/call",
+            params,
+            headers,
+        )
+        .await;
+        assert_success(status, &body);
+        assert_eq!(read("check-bootstrap").await, local_empty);
+    }
+    let forwarded = runtime_tool_params("get_runtime_status", target.clone(), chat.clone());
+    let (status, body, _) = window_request(
+        &server,
+        Some("check-bootstrap"),
+        true,
+        "tools/call",
+        forwarded,
+        &marker,
+    )
+    .await;
+    assert_success(status, &body);
+    db.conn_for_tests()
+        .execute(
+            "UPDATE action_events SET window_ended_at_ms=1000 WHERE principal_kind='bootstrap'",
+            [],
+        )
+        .unwrap();
+    let (status, local) = read("check-bootstrap").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(local["scope"], "local_server");
+    assert_eq!(local["last_check_at_ms"], 1000);
+    assert_eq!(read(&alice_pat).await, empty);
     let params = runtime_tool_params("get_runtime_status", target, chat);
     let (status, body, _) = window_request(
         &server,
@@ -977,6 +1036,7 @@ async fn chatgpt_runner_check_uses_one_successful_account_scoped_mcp_event() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(checked["client_id"], "guide");
     assert!(checked["last_check_at_ms"].as_i64().unwrap() > 0);
+    assert_eq!(read("check-bootstrap").await.1, local);
     assert_eq!(read(&bob_pat).await.0, StatusCode::NOT_FOUND);
     assert_eq!(read(&oauth).await.0, StatusCode::FORBIDDEN);
     let admin = crate::test_support::seed_user_token_with_scopes(&db, &bob, "admin");
@@ -1018,4 +1078,54 @@ async fn chatgpt_runner_check_uses_one_successful_account_scoped_mcp_event() {
         )
         .unwrap();
     assert_eq!(read(&alice_pat).await.0, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn chatgpt_runner_check_rejects_server_scope_on_network_listeners() {
+    let (_temp, db) = test_db();
+    let mut config = test_config_oauth2(Some("fixture-operator"));
+    Arc::make_mut(&mut config).addr = "0.0.0.0:12345".into();
+    let runtime = Arc::new(test_runtime().with_window_activity_database(db.clone()));
+    runtime
+        .runner_registry
+        .register(crate::test_support::runner_registration(
+            "guide",
+            "guide",
+            Default::default(),
+        ))
+        .await
+        .unwrap();
+    let server = Service::new(
+        build_test_router(config, db.clone(), runtime).push(
+            Router::with_path("api")
+                .hoop(crate::AuthMiddleware)
+                .push(crate::runtime_console_http::routes()),
+        ),
+    );
+    let params = runtime_tool_params(
+        "get_runtime_status",
+        json!({"client_id":"guide"}),
+        json!({"openai/session":"network-window"}),
+    );
+    let (status, body, _) = window_request(
+        &server,
+        Some("fixture-operator"),
+        true,
+        "tools/call",
+        params,
+        &[(webcodex_openai_tunnel::LOCAL_FORWARD_HEADER, "1")],
+    )
+    .await;
+    assert_success(status, &body);
+    assert_eq!(
+        db.latest_chatgpt_runner_check(None, &crate::action_audit_sessions::runner_digest("guide"))
+            .unwrap(),
+        None
+    );
+    let response = TestClient::post("http://localhost/api/runtime-console/chatgpt-check")
+        .bearer_auth("fixture-operator")
+        .json(&json!({"client_id":"guide"}))
+        .send(&server)
+        .await;
+    assert_eq!(effective_status(&response), StatusCode::FORBIDDEN);
 }

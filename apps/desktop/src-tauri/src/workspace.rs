@@ -3,11 +3,12 @@
 //! The WebView never receives a credential or chooses a URL, header, or tool.
 use crate::error::{DesktopError, DesktopResult};
 use crate::models::StoredRuntime;
-use serde::Deserialize;
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 
+const CHATGPT_CHECK_ROUTE: &str = "/api/runtime-console/chatgpt-check";
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
@@ -53,7 +54,7 @@ fn route_stage(route: &str) -> &'static str {
         "/api/runtime-console/projects" => "workspace_projects",
         "/api/runtime-console/runner" => "workspace_runner",
         "/api/runtime-console/browser-status" => "workspace_browser_status",
-        "/api/runtime-console/chatgpt-check" => "workspace_chatgpt_check",
+        CHATGPT_CHECK_ROUTE => "workspace_chatgpt_check",
         "/api/runtime-console/windows" => "workspace_windows",
         "/api/runtime-console/window" => "workspace_window",
         "/api/runtime-console/workflow-sessions" => "workspace_sessions",
@@ -123,9 +124,6 @@ fn request_body(
         WorkspaceRequest::BrowserStatus {} if runner.is_some() => {
             ("browser-status", json!({"client_id": runner}))
         }
-        WorkspaceRequest::ChatgptCheck {} if runner.is_some() => {
-            ("chatgpt-check", json!({"client_id": runner}))
-        }
         WorkspaceRequest::Windows {} => ("windows", json!({"limit": 64})),
         WorkspaceRequest::Sessions { project } if valid(&project) => (
             "workflow-sessions",
@@ -173,15 +171,7 @@ fn request_body(
 }
 
 pub async fn query(runtime: &StoredRuntime, request: WorkspaceRequest) -> DesktopResult<Value> {
-    query_for_runner(runtime, request, runtime.runner_client_id.as_deref()).await
-}
-
-pub(super) async fn query_for_runner(
-    runtime: &StoredRuntime,
-    request: WorkspaceRequest,
-    runner: Option<&str>,
-) -> DesktopResult<Value> {
-    let (route, body) = request_body(request, runner)?;
+    let (route, body) = request_body(request, runtime.runner_client_id.as_deref())?;
     post(
         runtime,
         &format!("/api/runtime-console/{route}"),
@@ -191,6 +181,61 @@ pub(super) async fn query_for_runner(
     .await
 }
 
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum CheckScope {
+    Account,
+    LocalServer,
+}
+
+#[derive(Deserialize, Serialize)]
+struct RunnerCheck {
+    client_id: String,
+    scope: CheckScope,
+    last_check_at_ms: Option<i64>,
+}
+
+pub(super) async fn chatgpt_check(
+    runtime: &StoredRuntime,
+    runner: &str,
+    owned_local: bool,
+) -> DesktopResult<Value> {
+    let read = |token, scope| async move {
+        let check: RunnerCheck = post_authorized(
+            runtime,
+            CHATGPT_CHECK_ROUTE,
+            json!({"client_id":runner}),
+            Duration::from_secs(12),
+            token,
+        )
+        .await?;
+        if check.client_id != runner || check.scope != scope {
+            return Err(unavailable());
+        }
+        Ok(check)
+    };
+    // Only the native local binding can supply the second credential. Complete
+    // the personal read last, so an expired account or inaccessible Runner wins.
+    let local = if owned_local {
+        Some(
+            match crate::state::read_local_operator_token(runtime).await {
+                Ok(operator) => read(operator, CheckScope::LocalServer).await,
+                Err(error) => Err(error),
+            },
+        )
+    } else {
+        None
+    };
+    let personal = read_user_token(runtime, route_stage(CHATGPT_CHECK_ROUTE)).await?;
+    let account = read(personal, CheckScope::Account).await?;
+    let latest = match local {
+        Some(Ok(check)) if check.last_check_at_ms > account.last_check_at_ms => check,
+        Some(Err(error)) if account.last_check_at_ms.is_none() => return Err(error),
+        _ => account,
+    };
+    serde_json::to_value(latest).map_err(|_| unavailable())
+}
+
 // Native callers choose fixed routes and schemas; never expose a generic WebView dispatch.
 pub(crate) async fn post(
     runtime: &StoredRuntime,
@@ -198,6 +243,36 @@ pub(crate) async fn post(
     body: Value,
     timeout: Duration,
 ) -> DesktopResult<Value> {
+    let token = read_user_token(runtime, route_stage(route)).await?;
+    post_authorized(runtime, route, body, timeout, token).await
+}
+
+async fn read_user_token(runtime: &StoredRuntime, stage: &'static str) -> DesktopResult<String> {
+    let token_path = runtime
+        .user_token_file
+        .as_ref()
+        .ok_or_else(|| authentication_required().with_stage(stage))?;
+    let mut token = String::new();
+    tokio::fs::File::open(token_path)
+        .await
+        .map_err(|_| authentication_required().with_stage(stage))?
+        .take(16_385)
+        .read_to_string(&mut token)
+        .await
+        .map_err(|_| authentication_required().with_stage(stage))?;
+    if token.len() > 16_384 || token.trim().is_empty() {
+        return Err(authentication_required().with_stage(stage));
+    }
+    Ok(token)
+}
+
+async fn post_authorized<T: DeserializeOwned>(
+    runtime: &StoredRuntime,
+    route: &str,
+    body: Value,
+    timeout: Duration,
+    token: String,
+) -> DesktopResult<T> {
     let stage = route_stage(route);
     let mut url =
         url::Url::parse(&runtime.server_url).map_err(|_| unavailable().with_stage(stage))?;
@@ -219,21 +294,6 @@ pub(crate) async fn post(
         Some("localhost" | "127.0.0.1" | "[::1]" | "::1")
     ) {
         builder = builder.no_proxy();
-    }
-    let token_path = runtime
-        .user_token_file
-        .as_ref()
-        .ok_or_else(|| authentication_required().with_stage(stage))?;
-    let mut token = String::new();
-    tokio::fs::File::open(token_path)
-        .await
-        .map_err(|_| authentication_required().with_stage(stage))?
-        .take(16_385)
-        .read_to_string(&mut token)
-        .await
-        .map_err(|_| authentication_required().with_stage(stage))?;
-    if token.len() > 16_384 || token.trim().is_empty() {
-        return Err(authentication_required().with_stage(stage));
     }
     let client = builder
         .build()
@@ -302,10 +362,7 @@ mod tests {
         )
         .is_err());
         assert!(request_body(WorkspaceRequest::ChatgptCheck {}, None).is_err());
-        assert_eq!(
-            request_body(WorkspaceRequest::ChatgptCheck {}, Some("mini")).unwrap(),
-            ("chatgpt-check", json!({"client_id":"mini"}))
-        );
+        assert!(request_body(WorkspaceRequest::ChatgptCheck {}, Some("mini")).is_err());
         assert_eq!(
             request_body(WorkspaceRequest::Overview {}, Some("mini"))
                 .unwrap()

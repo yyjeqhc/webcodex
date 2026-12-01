@@ -22,7 +22,7 @@ function mount() {
   const onComplete = vi.fn(), onProjects = vi.fn(), onConnection = vi.fn();
   return { ...render(wrap(<FirstRunCompletion {...{onComplete,onProjects,onConnection}} />)), onComplete,onProjects,onConnection };
 }
-beforeEach(() => { vi.resetAllMocks(); query.mockResolvedValue({ client_id: "real-runner", last_check_at_ms: null }); localStorage.setItem("webcodex.desktop.locale", "en-US"); clipboard.writeText.mockResolvedValue(undefined); });
+beforeEach(() => { vi.resetAllMocks(); query.mockResolvedValue({ client_id: "real-runner", scope: "account", last_check_at_ms: null }); localStorage.setItem("webcodex.desktop.locale", "en-US"); clipboard.writeText.mockResolvedValue(undefined); });
 describe("first-run completion", () => {
   it("offers connections, projects and overview independently after setup", () => {
     const {onConnection, onProjects, onComplete} = mount();
@@ -66,7 +66,7 @@ describe("first-run completion", () => {
 
   it.each([null, state.project])("shows a historical Runner check independently of Project activity (%j)", async project => {
     const then = Date.now() - 86_400_000;
-    query.mockResolvedValue({ client_id: "real-runner", last_check_at_ms: then });
+    query.mockResolvedValue({ client_id: "real-runner", scope: "account", last_check_at_ms: then });
     render(wrap(<FirstReadGuide state={{ ...state, project }} />));
     expect(await screen.findByText(/Last successful ChatGPT Runtime check/)).toHaveTextContent("yesterday");
     expect(screen.getByRole("checkbox")).not.toBeChecked();
@@ -74,15 +74,23 @@ describe("first-run completion", () => {
     expect(query).toHaveBeenCalledWith({kind: "chatgpt_check"});
   });
 
+  it("shows default Tunnel history at local Server scope without a Project", async () => {
+    query.mockResolvedValue({client_id: "real-runner", scope: "local_server", last_check_at_ms: Date.now() - 86_400_000});
+    render(wrap(<FirstReadGuide state={{...state, project: null}} />));
+    expect(await screen.findByText(/Last successful ChatGPT Runtime check on this local Server/)).toHaveTextContent("yesterday");
+    expect(screen.queryByText(/for this account/)).toBeNull();
+    expect(screen.getByRole("checkbox")).not.toBeChecked();
+  });
+
   it("drops late results after a Server switch and rejects a mismatched Runner", async () => {
     let resolve!: (value: unknown) => void;
     query.mockReturnValueOnce(new Promise(done => { resolve = done; }))
-      .mockResolvedValue({client_id: "wrong-runner", last_check_at_ms: Date.now()});
+      .mockResolvedValue({client_id: "wrong-runner", scope: "account", last_check_at_ms: Date.now()});
     const projectless = {...state, project: null};
     const { rerender } = render(wrap(<FirstReadGuide state={projectless} />));
     rerender(wrap(<FirstReadGuide state={{...projectless, workspace_runner: {...state.workspace_runner!, server_url: "http://localhost:8788"}}} />));
     await waitFor(() => expect(query).toHaveBeenCalledTimes(2));
-    await act(async () => resolve({client_id: "real-runner", last_check_at_ms: Date.now()}));
+    await act(async () => resolve({client_id: "real-runner", scope: "account", last_check_at_ms: Date.now()}));
     expect(screen.getByText("ChatGPT Runtime check unverified")).toBeVisible();
     expect(screen.queryByText(/Last successful ChatGPT Runtime check/)).toBeNull();
   });
@@ -90,8 +98,8 @@ describe("first-run completion", () => {
   it("observes a check on return from ChatGPT and clears evidence on credential failure", async () => {
     vi.useFakeTimers();
     try {
-      query.mockResolvedValueOnce({client_id: "real-runner", last_check_at_ms: null})
-        .mockResolvedValueOnce({client_id: "real-runner", last_check_at_ms: Date.now()})
+      query.mockResolvedValueOnce({client_id: "real-runner", scope: "account", last_check_at_ms: null})
+        .mockResolvedValueOnce({client_id: "real-runner", scope: "account", last_check_at_ms: Date.now()})
         .mockRejectedValueOnce({code: "workspace_authentication_required"});
       render(wrap(<FirstReadGuide state={{...state, project: null}} />));
       await act(async () => {});

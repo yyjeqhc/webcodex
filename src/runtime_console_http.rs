@@ -2351,15 +2351,20 @@ async fn runner(req: &mut Request, depot: &mut Depot) -> ConsoleResult<impl Seri
 async fn chatgpt_check(req: &mut Request, depot: &mut Depot) -> ConsoleResult {
     let (runtime, auth) = prepared(req, depot).await?;
     require_runtime_read(&auth)?;
-    // Desktop reads with the saved personal credential. Even admin scope cannot
-    // substitute a different account or turn a project grant into an observer.
-    let user_id = auth
-        .personal_user_id()
-        .ok_or(RuntimeConsoleError::Request {
+    // A personal admin still sees only personal history. Only the loopback
+    // Server's own credential can select its separate, unattributed history.
+    let (scope, user_id) = if let Some(id) = auth.personal_user_id() {
+        ("account", Some(id.to_owned()))
+    } else if auth.kind == crate::auth::AuthKind::Bootstrap
+        && crate::auth::get_config(depot).is_some_and(|c| c.is_loopback_bound())
+    {
+        ("local_server", None)
+    } else {
+        return Err(RuntimeConsoleError::Request {
             status: 403,
-            message: "Personal user credential required",
-        })?
-        .to_owned();
+            message: "ChatGPT check history unavailable for this credential",
+        });
+    };
     let input: ExactRunnerInput = parse_console_json(req).await?;
     let client_id = bounded_client_id(&input.client_id).ok_or(RuntimeConsoleError::Invalid)?;
     let db = runtime
@@ -2368,7 +2373,7 @@ async fn chatgpt_check(req: &mut Request, depot: &mut Depot) -> ConsoleResult {
         .ok_or(RuntimeConsoleError::Internal)?;
     let target = crate::action_audit_sessions::runner_digest(&client_id);
     let last_check_at_ms = store_read::run(db, move |db| {
-        db.latest_chatgpt_runner_check(&user_id, &target)
+        db.latest_chatgpt_runner_check(user_id.as_deref(), &target)
     })
     .await?;
     // Reauthorize the exact target after the offloaded history read.
@@ -2382,7 +2387,7 @@ async fn chatgpt_check(req: &mut Request, depot: &mut Depot) -> ConsoleResult {
         return Err(RuntimeConsoleError::NotFound);
     }
     Ok(Json(
-        serde_json::json!({ "client_id": client_id, "last_check_at_ms": last_check_at_ms }),
+        serde_json::json!({ "client_id": client_id, "last_check_at_ms": last_check_at_ms, "scope": scope }),
     ))
 }
 

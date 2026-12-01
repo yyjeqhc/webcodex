@@ -124,6 +124,27 @@ impl EnvironmentStore {
         })?;
         Ok(EnvironmentLock { _file: file })
     }
+    /// A user task may first start before setup commits environment.json.
+    #[cfg(windows)]
+    pub fn desktop_user_task_environment(&self) -> SetupResultValue<Option<EnvironmentRecord>> {
+        match self.load_environment()? {
+            Some(record) => Ok(Some(record)),
+            None => Ok(self.load_journal()?.map(|journal| journal.environment)),
+        }
+    }
+    /// Non-secret locator for a packaged Windows user task. The Desktop host
+    /// must verify that the located Desktop state selects this exact Runner.
+    #[cfg(windows)]
+    pub fn desktop_data_dir(&self) -> SetupResultValue<Option<PathBuf>> {
+        self.read_json("desktop-data-dir.json")
+    }
+    #[cfg(windows)]
+    pub fn save_desktop_data_dir(&self, path: &Path) -> SetupResultValue<()> {
+        if self.desktop_data_dir()?.as_deref() != Some(path) {
+            self.write_json("desktop-data-dir.json", &path)?;
+        }
+        Ok(())
+    }
     pub fn load_journal(&self) -> SetupResultValue<Option<SetupJournal>> {
         self.read_json("setup.json")
     }

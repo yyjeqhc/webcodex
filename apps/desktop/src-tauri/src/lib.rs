@@ -35,6 +35,9 @@ use tauri_plugin_autostart::MacosLauncher;
 /// The no-window CLI probe and Tauri command share one build-info source.
 pub use commands::get_desktop_build_info as desktop_build_info;
 
+#[cfg(windows)]
+pub use state::windows_user_task::run_desktop_user_task;
+
 pub fn run() {
     desktop_builder()
         .build(tauri::generate_context!())

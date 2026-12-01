@@ -12,7 +12,7 @@ fn main() {
             .collect::<Result<Vec<_>, _>>();
         let code = match args {
             Err(_) => 64,
-            Ok(args) => match webcodex_environment::service::run_desktop_user_task(&args) {
+            Ok(args) => match webcodex_desktop_lib::run_desktop_user_task(&args) {
                 Ok(worker_exit) => worker_exit,
                 Err(_) => {
                     // Never print argv or a private configuration error. Scheduler

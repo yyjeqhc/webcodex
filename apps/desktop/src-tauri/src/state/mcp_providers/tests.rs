@@ -10,7 +10,16 @@ impl Fixture {
         Self(root)
     }
     fn app(&self) -> AppState {
-        AppState::new(self.0.clone(), self.0.join("resources")).unwrap()
+        let app = AppState::new(self.0.clone(), self.0.join("resources")).unwrap();
+        {
+            // Exercise the fixture's Desktop-owned processes even on a workstation
+            // where Desktop discovers a persistent Environment during startup.
+            let mut slot = app.core.try_lock().unwrap();
+            let core = slot.as_mut().unwrap();
+            core.config = load_config(&core.config_path, &core.activity).unwrap();
+            core.publish_snapshot();
+        }
+        app
     }
 }
 impl Drop for Fixture {
@@ -125,7 +134,11 @@ async fn explicit_disable_keeps_profile_and_removes_only_its_saved_runner_entry(
             runtime_project_id: None,
         });
         core.preflight_providers().unwrap();
-        core.reconcile_saved_providers().await.unwrap();
+        let environment = webcodex_environment::EnvironmentStore::open(
+            fixture.0.canonicalize().unwrap().join("environment"),
+        )
+        .unwrap();
+        core.reconcile_saved_providers(&environment).await.unwrap();
     }
     assert!(!std::fs::read_to_string(&runner)
         .unwrap()

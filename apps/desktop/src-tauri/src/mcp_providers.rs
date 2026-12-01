@@ -5,7 +5,9 @@ use crate::error::{DesktopError, DesktopResult};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::Read;
+#[cfg(unix)]
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use webcodex_core::mcp_gateway::{
@@ -246,17 +248,7 @@ impl McpProviderStore {
         if self.invalid {
             return Err(invalid());
         }
-        // Prevent inherited Desktop-MCP values from another runtime from becoming
-        // this Runner's credential source. Injection is scoped to the selected profiles.
-        for (name, _) in std::env::vars_os() {
-            if name
-                .to_string_lossy()
-                .to_ascii_uppercase()
-                .starts_with(PRIVATE_ENV_PREFIX)
-            {
-                command.env_remove(name);
-            }
-        }
+        clear_inherited_mcp_env(command);
         command.env("PATH", provider_path()?);
         for provider in self.manifest.profiles.iter().filter(|p| p.profile.enabled) {
             let values = self.credentials(provider)?;
@@ -384,6 +376,20 @@ impl McpProviderStore {
             }
         }
         Ok(())
+    }
+}
+
+pub(crate) fn clear_inherited_mcp_env(command: &mut Command) {
+    // Prevent inherited Desktop-MCP values from another runtime from becoming
+    // this Runner's credential source. Injection is scoped to the selected profiles.
+    for (name, _) in std::env::vars_os() {
+        if name
+            .to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with(PRIVATE_ENV_PREFIX)
+        {
+            command.env_remove(name);
+        }
     }
 }
 

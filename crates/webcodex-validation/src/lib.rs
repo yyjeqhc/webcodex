@@ -34,9 +34,10 @@ pub use adapters::{
 pub use evidence::{
     complete_failure_identity_for_session_event, current_validation_evidence_for_session,
     event_is_job_acceptance_only, event_observes_validation_activity, extract_validation_events,
+    required_project_validation_evidence, required_project_validation_evidence_from_retained,
     skipped_validation_summary, validation_kind_for_tool, validation_summary_for_session_events,
-    validation_summary_from_events, CurrentValidationEvidenceProjection, ValidationEvent,
-    ValidationFacts, ValidationReport, ValidationStatus,
+    validation_summary_from_events, CurrentValidationEvidenceProjection, RequiredValidationStatus,
+    ValidationEvent, ValidationFacts, ValidationReport, ValidationStatus,
 };
 pub use recipe::{
     detect_validation_recipe, resolve_node_native_project_check, resolve_node_native_project_lint,

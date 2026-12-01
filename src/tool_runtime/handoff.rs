@@ -253,6 +253,11 @@ impl ToolRuntime {
         // never selects its Project or changes its evidence. Local/dev authority
         // deliberately returns no resolved target, so independently resolve the
         // already-authorized stored Project instead of treating it as unscoped.
+        let policy_root = observed
+            .as_ref()
+            .or(requested_project.as_ref())
+            .filter(|target| target.runner_connected)
+            .and_then(|target| target.root_fingerprint.clone());
         let project = if let Some(requested) = requested_project {
             Some(requested.resolved_id)
         } else {
@@ -263,6 +268,23 @@ impl ToolRuntime {
             // target here.
             session_project
         };
+        let configured_quality = project
+            .as_deref()
+            .is_some_and(|id| self.project_quality_policies.get(id).is_some());
+        let policy_root = if configured_quality && policy_root.is_none() {
+            if let Some(id) = project.as_deref() {
+                self.resolve_project_metadata_for_auth(id, auth)
+                    .await
+                    .ok()
+                    .filter(|target| target.runner_connected && target.resolved_id == id)
+                    .and_then(|target| target.root_fingerprint)
+            } else {
+                None
+            }
+        } else {
+            policy_root
+        };
+        let include_validation = include_validation || configured_quality;
         let observed_revision = self.sessions.handoff_revision(&session_id);
 
         // --- session basic info + display-bounded events ---
@@ -543,6 +565,16 @@ impl ToolRuntime {
             }
         }
 
+        if let Some(project) = project.as_deref().filter(|_| configured_quality) {
+            self.apply_project_quality_requirements(
+                &mut facts,
+                project,
+                policy_root.as_deref(),
+                &evidence.summary,
+                session_changed_during_snapshot || external_observations_changed_during_snapshot,
+                evidence.revision,
+            );
+        }
         // --- bounded suggested next actions ---
         output["suggested_next_actions"] =
             json!(handoff_suggested_next_actions(&output, &facts, &discussion));
@@ -1065,6 +1097,11 @@ fn handoff_suggested_next_actions(
             &mut actions,
             "cargo_test ran zero tests; verify the test filter or command",
         );
+    }
+    if facts.quality_policy_error.is_some() || !facts.required_validation.is_empty() {
+        for action in super::closeout_facts::evaluate_closeout(facts, &[]).actions {
+            push(&mut actions, &action);
+        }
     }
     if actions.is_empty() {
         push(

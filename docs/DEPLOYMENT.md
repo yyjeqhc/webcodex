@@ -178,6 +178,61 @@ one-time migration boundary: the installer fails closed rather than competing
 for the live address. Stop the legacy Server first, then rerun the install with
 `--overwrite`. This boundary does not provide a gap-free first migration.
 
+### Optional project validation requirements
+
+Set `WEBCODEX_PROJECT_QUALITY_POLICY_FILE` to an absolute path to an
+operator-controlled JSON file on the Server, outside agent-writable worktrees.
+The Server loads it at startup; changing it requires a restart. Without this
+setting, closeout behavior is unchanged. Invalid configuration fails startup
+(the file is bounded to 64 KiB and 128 project entries).
+
+Using an authorized operator runtime connection, call
+`list_runners(client_id="<runner-id>", include_projects=true, summary_only=false)`.
+Select the exact enabled Project in the connected Runner's complete inventory
+(`runners[].projects[]`); follow `projects_next_offset` with the same client ID
+if needed. Construct the canonical Project ID as `agent:<client_id>:<project.id>`
+and copy that row's `root_fingerprint` verbatim to `expected_root_fingerprint`.
+If the inventory is incomplete or the fingerprint is absent, wait for a current
+Runner inventory before configuring the requirement; do not infer it from a path.
+
+Example (replace the canonical Project ID and root fingerprint with those of
+the registered Project):
+
+```json
+{
+  "projects": [
+    {
+      "project": "agent:runner:demo",
+      "expected_root_fingerprint": "wc_projroot_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "adapter": "rust",
+      "required": {"check": true, "test": {"min_tests": 10}}
+    }
+  ]
+}
+```
+
+Select an explicit adapter (`rust`, `go`, `python`, or `node`) supported by the
+project recipe. Require `check`, `test` with a positive minimum count, or both.
+Managed closeout requires successful typed `project_validate` execution in the
+current attempt with the configured adapter, root cwd, default package scope,
+and no test filter. Missing, failed, stale, unavailable, unknown-fence, or
+insufficient-count evidence blocks completion, even if the caller omits its
+validation summary. An uncrossed observed mutation fence satisfies the
+execution requirement but does **not** prove source freshness; freshness remains
+unproven. A mismatched or unavailable registered root identity blocks closeout.
+
+Required execution evidence is read from the bounded retained Session history at
+the same closeout revision, independently of the 200-event public summary.
+An older attempt instruction can be identified through the existing durable
+ledger even after it leaves the recent-event cache. The exact call and terminal
+result must be retained in the recent window; rerunning the required validation
+can provide new evidence in the same attempt. Genuinely lost attempt identity or
+incomplete execution evidence still blocks completion.
+
+This is not automatic test execution, an OS sandbox, a commit/deploy gate, or a
+policy for local CLI execution or explicit session abandonment. It uses existing
+Runner validation contracts; no Runner-side configuration is required.
+
 ### MCP Host timing profile
 
 MCP call waiting is a Server-side Host adaptation and is configured independently of Runner execution timeouts. Ordinary MCP Hosts use the default `direct` profile, so no setting is normally required:

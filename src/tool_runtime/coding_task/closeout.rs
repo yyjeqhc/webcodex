@@ -50,6 +50,13 @@ impl ToolRuntime {
             Ok(resolved) => resolved,
             Err(err) => return err.into_tool_result(),
         };
+        // A caller may omit the display summary, but cannot suppress required
+        // validation evidence for an operator-configured Project.
+        let include_validation_summary = include_validation_summary
+            || self
+                .project_quality_policies
+                .get(&resolved.resolved_id)
+                .is_some();
         let session_summary = match self
             .sessions
             .summary(&session_id, Some(CLOSEOUT_SESSION_EVENT_LIMIT))
@@ -363,13 +370,24 @@ impl ToolRuntime {
             );
 
         // Capture policy inputs before constructing any full/compact result.
-        let facts = evidence.facts(
+        let mut facts = evidence.facts(
             observed_workspace,
             Some(observed_hygiene),
             job_snapshot.facts(),
         );
         let session_changed_during_snapshot = evidence.revision.is_none()
             || evidence.revision != self.sessions.handoff_revision(&session_id);
+        self.apply_project_quality_requirements(
+            &mut facts,
+            &resolved.resolved_id,
+            resolved
+                .runner_connected
+                .then_some(resolved.root_fingerprint.as_deref())
+                .flatten(),
+            &evidence.summary,
+            session_changed_during_snapshot || external_observations_changed_during_snapshot,
+            evidence.revision,
+        );
         let acceptance_context = || AcceptanceContext {
             outputs: task_outputs.as_ref(),
             snapshot_changed: session_changed_during_snapshot

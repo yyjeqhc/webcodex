@@ -856,6 +856,56 @@ impl SessionStore {
         })
     }
 
+    /// Internal evidence at the exact closeout revision, independent of the
+    /// public summary limit. A complete call and terminal result must be in the
+    /// bounded recent ledger; the retained instruction identity may prove that
+    /// its entire suffix belongs to the current attempt even when older history
+    /// remains in SQLite. This does not claim complete attempt history.
+    pub fn retained_attempt_evidence_at(
+        &self,
+        session_id: &str,
+        revision: (u64, u64),
+    ) -> Option<RetainedAttemptEvidence> {
+        self.with_record_for_query(session_id, |record, cold| {
+            if (record.events_observed, record.message_observation_revision) != revision {
+                return None;
+            }
+            let summary = summarize_record_with_limit(
+                record,
+                record.events.len().min(DEFAULT_RECENT_EVENT_LIMIT),
+                cold,
+            );
+            let view = super::events::current_attempt_event_view(&summary);
+            let instruction = summary
+                .current_instruction
+                .as_ref()
+                .map(|event| event.event_id.as_str());
+            let attempt_start = if let Some(index) = view.boundary_event_index {
+                (Some(summary.events[index].event_id.as_str()) == instruction).then_some(index + 1)
+            } else if view.complete {
+                Some(view.attempt_start)
+            } else if let Some(instruction) = instruction {
+                // A sticky instruction alone does not prove retention. Resolve
+                // the exact instruction before the returned suffix from the
+                // same retained ledger, including the existing SQLite fallback.
+                (retained_instruction_at_record(record, summary.first_retained_sequence).as_deref()
+                    == Some(instruction))
+                .then_some(0)
+            } else if record.history_is_durable && !summary.retention_truncated {
+                // No instruction and no durable loss: the suffix belongs to the
+                // original Session attempt. Do not infer this for evicted history.
+                Some(0)
+            } else {
+                None
+            };
+            Some(RetainedAttemptEvidence {
+                summary,
+                attempt_start,
+            })
+        })
+        .flatten()
+    }
+
     /// Exact retained changed-path evidence for recovery attribution. Unlike
     /// `summary`, this scans the full bounded durable event ledger instead of the
     /// model-facing 200-event tail, so ordinary presentation truncation does not
@@ -899,34 +949,7 @@ impl SessionStore {
         through_events_total: usize,
     ) -> Option<String> {
         self.with_record_for_query(session_id, |record, _| {
-            let total = usize::try_from(record.events_observed).ok()?;
-            if through_events_total > total {
-                return None;
-            }
-            if through_events_total == total {
-                return record
-                    .current_instruction
-                    .as_ref()
-                    .map(|event| event.event_id.clone());
-            }
-            let first = total.saturating_sub(record.events.len());
-            let tail = record
-                .events
-                .iter()
-                .take(through_events_total.saturating_sub(first))
-                .rev()
-                .find(|event| event.kind == "task_instruction")
-                .map(|event| event.event_id.clone());
-            tail.or_else(|| {
-                record
-                    .durable
-                    .as_ref()?
-                    .database
-                    .as_ref()?
-                    .instruction_at(session_id, through_events_total)
-                    .ok()
-                    .flatten()
-            })
+            retained_instruction_at_record(record, through_events_total)
         })
         .flatten()
     }
@@ -2638,14 +2661,82 @@ fn event_observes_repository_edit(event: &SessionEvent) -> bool {
         && runtime_tool_activity_semantics(&event.tool_name).kind == ToolActivityKind::Edit
 }
 
+/// Internal retained suffix plus an authoritative current-attempt index.
+/// A proven index does not mean the whole attempt is in memory. Consumers
+/// must prove their exact operation within the returned contiguous suffix.
+pub struct RetainedAttemptEvidence {
+    summary: SessionSummary,
+    attempt_start: Option<usize>,
+}
+
+impl RetainedAttemptEvidence {
+    pub fn summary(&self) -> &SessionSummary {
+        &self.summary
+    }
+
+    pub fn attempt_start(&self) -> Option<usize> {
+        self.attempt_start
+    }
+
+    /// Existing read-time source-state refresh only; not a ledger mutation.
+    pub fn events_mut(&mut self) -> &mut [SessionEvent] {
+        &mut self.summary.events
+    }
+}
+
+fn retained_instruction_at_record(
+    record: &SessionRecord,
+    through_events_total: usize,
+) -> Option<String> {
+    let total = usize::try_from(record.events_observed).ok()?;
+    if through_events_total > total {
+        return None;
+    }
+    if through_events_total == total {
+        return record
+            .current_instruction
+            .as_ref()
+            .map(|event| event.event_id.clone());
+    }
+    let first = total.saturating_sub(record.events.len());
+    let tail = record
+        .events
+        .iter()
+        .take(through_events_total.saturating_sub(first))
+        .rev()
+        .find(|event| event.kind == "task_instruction")
+        .map(|event| event.event_id.clone());
+    tail.or_else(|| {
+        record
+            .durable
+            .as_ref()?
+            .database
+            .as_ref()?
+            .instruction_at(&record.session_id, through_events_total)
+            .ok()
+            .flatten()
+    })
+}
+
 fn summarize_record(
     record: &SessionRecord,
     limit: Option<usize>,
     cold: Option<&ColdSessionRecord>,
 ) -> SessionSummary {
-    let limit = limit
-        .unwrap_or(DEFAULT_SUMMARY_LIMIT)
-        .clamp(0, MAX_SUMMARY_LIMIT);
+    summarize_record_with_limit(
+        record,
+        limit
+            .unwrap_or(DEFAULT_SUMMARY_LIMIT)
+            .clamp(0, MAX_SUMMARY_LIMIT),
+        cold,
+    )
+}
+
+fn summarize_record_with_limit(
+    record: &SessionRecord,
+    limit: usize,
+    cold: Option<&ColdSessionRecord>,
+) -> SessionSummary {
     let finished_events = super::events::canonical_tool_call_finished_event_refs(
         record.events.iter().map(Arc::as_ref),
     );

@@ -194,10 +194,28 @@ impl RunnerRegistry {
                         && (registered.deferred_root_path.is_none() || registered.root_fingerprint.is_some())
                 })
         });
-        // Requests have mixed target representations. Unknown target on this
-        // Runner is not evidence of an idle Project. Include hidden Jobs and
-        // recovering Jobs; do not turn a missed recovery deadline into safety.
-        let busy = inner.pending_by_id.values().any(|pending| pending.request.client_id == client)
+        // Only a pending start backed by the exact admitted Job record and
+        // its matching canonical Project context can be attributed elsewhere.
+        // Unbound requests, missing records and inconsistent attribution remain
+        // conservative blockers. Keep hidden/recovering Jobs in the check.
+        let busy = inner.pending_by_id.values().any(|pending| {
+            if pending.request.client_id != client {
+                return false;
+            }
+            let other_project = pending.job_id.as_deref()
+                .and_then(|id| inner.jobs_by_id.get(id))
+                .filter(|job| job.client_id == client
+                    && job.request_id.as_deref() == Some(pending.request.request_id.as_str()))
+                .and_then(|job| job.project_id.as_deref())
+                .filter(|id| *id != runtime_project);
+            match (&pending.operation, other_project) {
+                (webcodex_core::runner_operation::RunnerOperation::Job(operation), Some(other)) => {
+                    operation.job_id() != pending.job_id.as_deref().unwrap_or_default()
+                        || operation.context().and_then(|c| c.runtime_project_id.as_deref()) != Some(other)
+                }
+                _ => true,
+            }
+        })
             || inner.jobs_by_id.active_ids().into_iter().any(|id| {
                 inner.jobs_by_id.get(&id).is_some_and(|job| {
                     job.lifecycle.is_active() && job.client_id == client

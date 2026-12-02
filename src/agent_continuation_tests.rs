@@ -1905,6 +1905,7 @@ fn mcp_app_expired_endpoint_replacement_recovers_same_window_card_and_pending_wa
         wake_id.clone(),
         attempt_id,
         "dispatch_accepted".to_string(),
+        None,
     );
     assert!(acknowledged.success, "{:?}", acknowledged.output);
     let consumed = runtime.consume_agent_wake(
@@ -2925,6 +2926,21 @@ fn mcp_app_dispatch_grace_then_consume_promotes_and_polling_never_slides() {
     assert!(replay.success, "{:?}", replay.output);
     assert_eq!(replay.output["replayed"], true);
     assert_eq!(replay.output["execution"]["wake_id"], next_wake);
+    // Voluntary handoff now has a bounded pre-dispatch grace. Exercise the
+    // authoritative state transition without sleeping or weakening production.
+    let deferred = acquire_mcp_app(
+        &fixture.runtime,
+        &fixture.receiver,
+        &fixture.receiver_endpoint,
+        fixture.receiver_generation,
+        &binding,
+    );
+    assert!(deferred["wake"].is_null(), "predecessor grace must defer dispatch");
+    assert_eq!(fixture.db.conn_for_tests().execute(
+        "UPDATE wc_agent_task_attempts SET terminal_at_unix_ms = terminal_at_unix_ms - 31000
+         WHERE attempt_id = ?1 AND terminal_reason = 'voluntary_handoff'",
+        rusqlite::params![task_attempt_id],
+    ).unwrap(), 1);
     let acquired = acquire_mcp_app(
         &fixture.runtime,
         &fixture.receiver,

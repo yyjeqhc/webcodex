@@ -203,6 +203,7 @@ impl ToolCallAuditProjection for ToolCall {
                     wake_id,
                     attempt_id,
                     outcome,
+                    host_issue,
                 },
                 SkillReadFile {
                     project,

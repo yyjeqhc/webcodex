@@ -115,6 +115,7 @@ impl ToolRuntime {
                 wake_id,
                 attempt_id,
                 outcome,
+                host_issue,
             } => self.agent_continuation_wake_finish_for_window(
                 auth,
                 window,
@@ -125,6 +126,7 @@ impl ToolRuntime {
                 wake_id,
                 attempt_id,
                 outcome,
+                host_issue,
             ),
 
             ToolCall::AgentContinuationUnbind {

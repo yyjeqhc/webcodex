@@ -1186,6 +1186,7 @@ impl ToolRuntime {
             wake_id,
             attempt_id,
             outcome,
+            None,
         )
     }
 
@@ -1201,6 +1202,7 @@ impl ToolRuntime {
         wake_id: String,
         attempt_id: String,
         outcome: String,
+        host_issue: Option<webcodex_tool_contracts::tool_call::AgentHostDispatchIssue>,
     ) -> ToolResult {
         let dispatch_accepted = match outcome.as_str() {
             "dispatch_accepted" => true,
@@ -1216,6 +1218,13 @@ impl ToolRuntime {
                 .with_recovery(RecoveryKind::FixInput)
             }
         };
+        if dispatch_accepted && host_issue.is_some() {
+            return ToolResult::err_with_output(
+                "host_issue is only valid with delivery_unknown",
+                json!({"error_kind":"invalid_dispatch_observation","state_changed":false}),
+            )
+            .with_recovery(RecoveryKind::FixInput);
+        }
         let principal = match communication_principal(auth) {
             Ok(principal) => principal,
             Err(result) => return result,
@@ -1234,18 +1243,24 @@ impl ToolRuntime {
             &attempt_id,
             dispatch_accepted,
         ) {
-            Ok(finished) => ToolResult::ok(json!({
-                "agent_id": agent_id,
-                "endpoint_id": endpoint_id,
-                "controller_generation": expected_controller_generation,
-                "wake_id": finished.wake.wake_id,
-                "attempt_id": attempt_id,
-                "wake_state": finished.wake.state,
-                "wake_revision": finished.wake.revision,
-                "dispatch_observation": finished.dispatch_phase.as_str(),
-                "continuation_consumed": finished.wake.state == AgentWakeState::Consumed,
-                "state_changed": finished.state_changed,
-            })),
+            Ok(finished) => {
+                if !dispatch_accepted && finished.state_changed {
+                    tracing::warn!(wake_id = %wake_id, attempt_id = %attempt_id,
+                        host_issue = ?host_issue, "Host Wake dispatch unconfirmed");
+                }
+                ToolResult::ok(json!({
+                    "agent_id": agent_id,
+                    "endpoint_id": endpoint_id,
+                    "controller_generation": expected_controller_generation,
+                    "wake_id": finished.wake.wake_id,
+                    "attempt_id": attempt_id,
+                    "wake_state": finished.wake.state,
+                    "wake_revision": finished.wake.revision,
+                    "dispatch_observation": finished.dispatch_phase.as_str(),
+                    "continuation_consumed": finished.wake.state == AgentWakeState::Consumed,
+                    "state_changed": finished.state_changed,
+                }))
+            }
             Err(error) => communication_error(error, RecoveryKind::Reconcile),
         }
     }

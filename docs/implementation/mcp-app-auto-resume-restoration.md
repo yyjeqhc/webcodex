@@ -74,7 +74,7 @@ live recovery complete. The Agent card waits at most 60 seconds for the single
 `ui/message` response (ordinary tool calls retain their 10-second timeout).
 If an old finish acknowledgement keeps failing, only acquisition of an exact
 distinct successor releases the local pending finish; a read projection or
-empty acquisition is insufficient. Trigger test
+empty acquisition is insufficient. An optional closed `host_issue` observation accompanies `delivery_unknown` finish requests (not accepted dispatches); it survives finish retries and is available to the existing typed audit projection and authorized Server warning logs. No raw Host error, message, or token is sent for diagnosis. It does not authorize redispatch or prove new-turn creation; legacy carriers may omit the field. Trigger test
 work from a genuinely delayed, independent event, never a self-sent in-turn
 message. Do not click or send another user message to manufacture the next
 turn. Leave the conversation visible for foreground cases; switch away for

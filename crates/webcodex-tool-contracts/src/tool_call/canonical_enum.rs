@@ -1,3 +1,18 @@
+/// Closed, non-authoritative Host observation; never raw response content.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentHostDispatchIssue {
+    HostRejected,
+    Timeout,
+    Cancelled,
+    InvalidResponse,
+    Unsupported,
+    InvalidParams,
+    Transport,
+    PrepareUnconfirmed,
+    PreparedWithoutView,
+}
+
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(
     tag = "tool",
@@ -2633,6 +2648,8 @@ pub enum ToolCall {
         #[schemars(regex(pattern = "^wc_wake_attempt_[A-Za-z0-9_-]{16}$"))]
         attempt_id: String,
         outcome: String,
+        #[serde(default)]
+        host_issue: Option<AgentHostDispatchIssue>,
     },
 
     /// App-only best-effort withdrawal of one exact process-local Host View binding.

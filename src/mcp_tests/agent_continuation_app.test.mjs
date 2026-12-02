@@ -1062,6 +1062,9 @@ for (const { label, reply, error, expectedIssue } of [
     else await view.reply(hostCall, reply);
     const finish = view.calls("finish_agent_continuation_wake").at(-1);
     assert.equal(finish.params.arguments.outcome, "delivery_unknown");
+    assert.equal(finish.params.arguments.host_issue,
+      error?.code === -32601 ? "unsupported" : error ? "transport" : "host_rejected");
+    assert.ok(!JSON.stringify(finish.params.arguments).includes("PRIVATE_"));
     await view.reply(finish, toolResult({}));
     await view.fireTimers(3000);
     await view.reply(view.calls("get_agent_continuation_state").at(-1),
@@ -1117,6 +1120,7 @@ test("Host dispatch timeout is finished as unknown and the same Attempt is never
   await view.fireTimers(60000);
   const finish = view.calls("finish_agent_continuation_wake").at(-1);
   assert.equal(finish.params.arguments.outcome, "delivery_unknown");
+  assert.equal(finish.params.arguments.host_issue, "timeout");
   await view.reply(finish, toolResult({}));
   await view.fireTimers(3000);
   await view.reply(view.calls("get_agent_continuation_state").at(-1), toolResult({ agent_continuation: {
@@ -1126,6 +1130,24 @@ test("Host dispatch timeout is finished as unknown and the same Attempt is never
     ...wake, dispatch_observation: "dispatch_unknown",
   } }));
   assert.equal(hostMessages(view).length, 1);
+});
+
+test("unknown Host issue survives finish retry without another Host message", async () => {
+  const view = await boundView();
+  await view.reply(view.calls("get_agent_continuation_state").at(-1), toolResult({ agent_continuation: projection }));
+  await view.reply(view.calls("acquire_agent_continuation_wake").at(-1), toolResult({ wake }));
+  await view.reply(view.calls("prepare_agent_continuation_wake").at(-1), prepared());
+  await view.reject(hostMessages(view)[0], {code:-32602, message:"PRIVATE_HOST_ERROR"});
+  const first = view.calls("finish_agent_continuation_wake").at(-1);
+  assert.equal(first.params.arguments.host_issue, "invalid_params");
+  await view.reject(first);
+  await view.fireTimers(3000);
+  const retry = view.calls("finish_agent_continuation_wake").at(-1);
+  assert.notEqual(retry, first);
+  assert.deepEqual(businessArgs(retry), businessArgs(first));
+  assert.equal(hostMessages(view).length, 1);
+  assert.ok(!JSON.stringify(retry.params.arguments).includes("PRIVATE_HOST_ERROR"));
+  await view.reply(retry, toolResult({}));
 });
 
 test("finish failure reconciles exact Server claim and resumes watchdog successor without replay", async () => {

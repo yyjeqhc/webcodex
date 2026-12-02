@@ -37,6 +37,7 @@ pub(crate) mod poll_dispatch;
 mod project_inventory;
 pub(crate) mod registration;
 mod result_submission;
+pub(crate) mod edit_result_outbox;
 mod websocket_connect;
 
 use super::dispatch::dispatch_request_with_outcome;

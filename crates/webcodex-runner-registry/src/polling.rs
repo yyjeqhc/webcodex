@@ -441,7 +441,23 @@ impl RunnerRegistry {
             else {
                 return Err(format!("unknown shell client: {}", body.client_id));
             };
-            if inner.pending_by_id.get(&request_id).is_some_and(|p|p.request.kind=="file_apply_text_edits") {
+            if inner.pending_by_id.get(&request_id).is_some_and(|p|
+                p.request.kind=="file_apply_text_edits" &&
+                p.request.requested_by==webcodex_core::runner_protocol::SCOPED_EDIT_RECEIPT_REQUESTED_BY) {
+                if !inner.runners[&body.client_id].runner_features.supports(RunnerFeature::DurableEditReceiptOutbox) {
+                    if let Some(mut pending)=take_pending_request_locked(&mut inner,&request_id){
+                        if let Some(waiter)=pending.waiter.take(){
+                            let _=waiter.send(ShellRunResponse{
+                                success:false,request_id:request_id.clone(),client_id:body.client_id.clone(),
+                                cwd:None,command_preview:String::new(),exit_code:None,stdout:None,stderr:None,
+                                stdout_truncated:false,stderr_truncated:false,duration_ms:None,
+                                error:Some("Scoped Edit capability changed before dispatch".into()),
+                                request_dispatched:Some(false),command_execution_state:Some(ShellCommandExecutionState::NotStarted),
+                            });
+                        }
+                    }
+                    continue;
+                }
                 let partition = super::receipts::edit_receipt_partition(&inner.runners[&body.client_id]);
                 // Never expose an unrecorded scoped request. A storage error
                 // leaves the pin unresolved; do not retry its execution.
@@ -552,6 +568,10 @@ impl RunnerRegistry {
                 body.request_id
             ));
         };
+        if pending.request.requested_by==webcodex_core::runner_protocol::SCOPED_EDIT_RECEIPT_REQUESTED_BY
+            && (!pending.dispatched || !recorded_edit) {
+            return Err("Scoped Edit requires a committed durable receipt before acknowledgment".into());
+        }
         if pending.request.client_id != body.client_id {
             return Err("request_id does not belong to client_id".to_string());
         }

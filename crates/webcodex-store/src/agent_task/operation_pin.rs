@@ -371,6 +371,7 @@ impl Database {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .optional()?;
+        anyhow::ensure!(row.is_some(),"Scoped Edit dispatch binding missing");
         if let Some((pin, c, i, p, intent)) = row {
             anyhow::ensure!(
                 pin.is_some() && c == client_id && i == instance && p == partition && intent == 0,

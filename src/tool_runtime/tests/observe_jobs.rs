@@ -2745,7 +2745,7 @@ async fn attempt_scoped_execution_and_edit_receipts(unknown_edit: bool, restart:
         shell: true, async_jobs: true, async_shell_jobs: true,
         structured_validation_argv: true, structured_process_argv: true,
         structured_script_payload: true, structured_script_python: true,
-        structured_execution_jobs: true, file_write: true, apply_file_write: true, ..Default::default()
+        structured_execution_jobs: true, file_write: true, apply_file_write: true, durable_edit_receipt_outbox: true, ..Default::default()
     }).await;
     let auth = bootstrap_auth_context();
     let owner = super::super::communication::communication_principal(Some(&auth)).unwrap();

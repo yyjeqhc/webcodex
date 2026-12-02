@@ -662,13 +662,27 @@ pub(crate) fn dispatch_request_with_outcome(
             }
         }
         RunnerOperation::File(operation) => {
-            let result = handle_file_operation_with_artifact_store(
-                policy,
-                &operation,
-                Some(project_registry_dir),
-            );
-            sink.submit_result_with_metadata(request_id, result, config, runtime)
-                .map(|_| true)
+            if invocation_metadata.requested_by==webcodex_core::runner_protocol::SCOPED_EDIT_RECEIPT_REQUESTED_BY
+                && operation.wire_kind()=="file_apply_text_edits" {
+                use super::transport::edit_result_outbox::EditResultOutbox;
+                let outbox=EditResultOutbox::for_runner(runtime.client_id(),runtime.server_url())
+                    .map_err(SubmitResultError::FatalConfig)?;
+                if outbox.prepare(&request_id,&client_id,sink.runner_instance_id())
+                    .map_err(SubmitResultError::FatalConfig)? {
+                    let result=handle_file_operation_with_artifact_store(policy,&operation,Some(project_registry_dir));
+                    let payload=webcodex_core::runner_protocol::RunnerResultRequest {
+                        client_id:client_id.clone(),runner_instance_id:sink.runner_instance_id().to_owned(),
+                        request_id:request_id.clone(),exit_code:result.exit_code,stdout:result.stdout,stderr:result.stderr,
+                        stdout_truncated:false,stderr_truncated:false,duration_ms:result.duration_ms,error:result.error,
+                    }.into();
+                    outbox.record_result(payload).map_err(SubmitResultError::FatalConfig)?;
+                }
+                Ok(true)
+            } else {
+                let result = handle_file_operation_with_artifact_store(
+                    policy,&operation,Some(project_registry_dir));
+                sink.submit_result_with_metadata(request_id,result,config,runtime).map(|_|true)
+            }
         }
         RunnerOperation::Project(operation) => {
             let kind = operation.kind;

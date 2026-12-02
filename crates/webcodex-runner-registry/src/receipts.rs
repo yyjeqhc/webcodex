@@ -18,7 +18,7 @@ pub trait JobReceiptStore: std::fmt::Debug + Send + Sync {
     fn upsert(&self, receipt: &RetainedJobReceipt) -> Result<(), String>;
     fn load(&self, now: i64) -> Result<Vec<RetainedJobReceipt>, String>;
     fn prune(&self, now: i64) -> Result<(), String>;
-    fn mark_edit_dispatch(&self, _request: &str, _client: &str, _instance: &str, _partition: &str) -> Result<(),String> { Ok(()) }
+    fn mark_edit_dispatch(&self, _request: &str, _client: &str, _instance: &str, _partition: &str) -> Result<(),String> { Err("Scoped Edit receipt storage unavailable".into()) }
     fn record_edit_result(&self, _payload: &webcodex_core::runner_protocol::RunnerResultPayload, _partition: &str) -> Result<bool,String> { Ok(false) }
 
 }
@@ -109,7 +109,7 @@ impl ReceiptRegistryState {
     }
 
     pub(crate) fn mark_edit_dispatch(&self, request: &str, client: &str, instance: &str, partition: &str) -> Result<(),String> {
-        self.store.as_ref().map_or(Ok(()),|store|store.mark_edit_dispatch(request,client,instance,partition))
+        self.store.as_ref().map_or(Err("Scoped Edit receipt storage unavailable".into()),|store|store.mark_edit_dispatch(request,client,instance,partition))
     }
     pub(crate) fn record_edit_result(&self,payload: &webcodex_core::runner_protocol::RunnerResultPayload,partition:&str) -> Result<bool,String> {
         self.store.as_ref().map_or(Ok(false),|store|store.record_edit_result(payload,partition))

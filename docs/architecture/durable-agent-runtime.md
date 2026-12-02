@@ -1055,19 +1055,45 @@ wrong instance and unrecorded dispatch cannot settle an operation. Terminal
 receipt metadata is retained for bounded-time replay recognition and pruned
 on subsequent scoped admissions; unresolved evidence is retained.
 
-This is Server-side receipt reconciliation, not guaranteed Runner delivery.
-A Runner process replacement, lost result after transport retries exhaust,
-or crash before a conclusive result is recorded remains unresolved. A
-dispatch intent is not proof of execution, and no request is automatically
-re-executed. The Runner-side durable result outbox and recovery/acknowledgment
-protocol are still required before autonomous recovery can be enabled.
+#### Runner durable result delivery
+
+Scoped Edit requires the independently advertised
+`durable_edit_receipt_outbox` capability at admission and dequeue. The Server
+sets a reserved internal request attribution only on that admitted operation.
+Older Runners fail closed. The Runner records a local write-ahead intent before
+executing the existing file transaction, then atomically saves its result in a
+bounded per-Server/client outbox. Duplicate requests with retained intents,
+results or acknowledgment tombstones never re-execute the transaction.
+The outbox holds at most 256 records, each bounded to 2 MiB. Acknowledged
+records retain only identity metadata for 24 hours; unresolved records are
+not expired automatically. Capacity exhaustion or storage failure blocks
+scoped execution rather than discarding unknown effects.
+
+A process-owned, shutdown-aware delivery worker rotates bounded batches
+through the existing authenticated HTTP result endpoint independently of the
+polling/WebSocket/QUIC request connection. Only an explicit successful HTTP
+response retires the result body; queue admission or network failure is not
+an acknowledgment. Known scoped requests cannot get a success response
+without a committed receipt. Repeated transmission sends the identical
+result, not an edit request. An acknowledgment means the Server stored the
+receipt, not necessarily that its result proved a conclusive effect.
+
+This closes same-Runner-instance delivery recovery when the Server restarts
+or the network temporarily fails. It does not transfer authority between
+Runner processes. Results and unknown intents survive local reopening, but
+a replacement Runner must not impersonate the original instance or submit
+its old receipt under a new identity. A crash between file mutation and
+result persistence remains unresolved. Cross-process receipt authority,
+file transaction crash recovery, unavailable HTTP result endpoints and
+one-shot Runner shutdown are not covered by an automatic recovery guarantee.
+No request is automatically re-executed.
 
 This is not a universal writer exclusion boundary. Independently invoked
 Runner/HTTP operations, external writers, existing untracked effects, and
 specialized gateways without canonical Project resolution are not proven
 quiescent by these checks. Enrollment must not be used as a proof that
 previous effects stopped. Authenticated model-turn attribution and the
-remaining write/Job admission coverage and Runner-side Edit receipt delivery,
+remaining write/Job admission coverage and cross-process Edit recovery,
 are still required before automated takeover. Old reference rejection is
 not proof that an old model cannot read a newer reference. The watchdog
 remains diagnostic-only.

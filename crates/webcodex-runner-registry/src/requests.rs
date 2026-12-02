@@ -994,6 +994,9 @@ impl RunnerRegistry {
         let requirements = apply_text_edits_capability_requirements(&body);
         let request_id = next_request_id();
         let (tx, rx) = oneshot::channel();
+        let requested_by = if admission.is_some() {
+            webcodex_core::runner_protocol::SCOPED_EDIT_RECEIPT_REQUESTED_BY.to_owned()
+        } else { requested_by };
         let request = encode_file_operation(&request_id, &body, requested_by)?;
         let mut inner = self.inner.lock().await;
         self.prune_expired_shared_key_runners_locked(&mut inner, now_ts());
@@ -1088,6 +1091,9 @@ impl RunnerRegistry {
             ));
         }
         if let Some(admit) = admission {
+            if !current.runner_features.supports(RunnerFeature::DurableEditReceiptOutbox) {
+                return Err("capability_unavailable: scoped Edit requires durable_edit_receipt_outbox".into());
+            }
             if body.op != "apply_text_edits" || !self.inner.has_receipt_store() {
                 return Err("Scoped Edit requires durable receipt storage".into());
             }

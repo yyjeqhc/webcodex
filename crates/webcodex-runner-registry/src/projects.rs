@@ -194,10 +194,22 @@ impl RunnerRegistry {
                         && (registered.deferred_root_path.is_none() || registered.root_fingerprint.is_some())
                 })
         });
-        // Requests have mixed target representations. Unknown target on this
-        // Runner is not evidence of an idle Project. Include hidden Jobs and
-        // recovering Jobs; do not turn a missed recovery deadline into safety.
-        let busy = inner.pending_by_id.values().any(|pending| pending.request.client_id == client)
+        // Exclude another Project's pending start only when the canonical
+        // operation, pending correlation and retained Job receipt all agree.
+        // Unknown targets and non-start operations stay conservative.
+        let busy = inner.pending_by_id.values().any(|pending| {
+            if pending.request.client_id != client { return false; }
+            let Some(op) = pending.operation.job() else { return true; };
+            let Some(target) = op.context().and_then(|c| c.runtime_project_id.as_deref()) else { return true; };
+            if target == runtime_project { return true; }
+            let Some((other_client, other_project)) = target.strip_prefix("agent:").and_then(|id| id.split_once(':')) else { return true; };
+            if other_client != client || other_project.is_empty() { return true; }
+            if pending.job_id.as_deref() != Some(op.job_id()) { return true; }
+            !inner.jobs_by_id.get(op.job_id()).is_some_and(|job| {
+                job.client_id == client && job.project_id.as_deref() == Some(target)
+                    && job.request_id.as_deref() == Some(pending.request.request_id.as_str())
+            })
+        })
             || inner.jobs_by_id.active_ids().into_iter().any(|id| {
                 inner.jobs_by_id.get(&id).is_some_and(|job| {
                     job.lifecycle.is_active() && job.client_id == client

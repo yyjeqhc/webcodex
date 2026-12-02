@@ -959,8 +959,8 @@ Goal, Session and Project authorization. No raw attempt identities or proofs
 are exposed to the card.
 
 The Server logs changes of observed diagnostic state with bounded in-memory
-deduplication. For an exact active Goal with an expired, never-consumed,
-unpinned Endpoint Attempt, the watchdog can atomically create one successor
+deduplication. For an exact active Goal with an expired unbound Attempt (no Wake or coding
+run), or an expired, never-consumed, unpinned Endpoint Attempt, the watchdog can atomically create one successor
 Attempt and its pending Wake using the existing Task lifecycle. It requires a
 current wake-capable Endpoint, a Project reference, no observed active Project
 Jobs (including hidden Jobs), and no unresolved post-dispatch Wake on the

@@ -104,7 +104,7 @@ impl ExecutionProgressObservation {
 }
 
 impl Database {
-    /// Bounded keyset page over current Endpoint Attempts of active
+    /// Bounded keyset page over Endpoint Attempts and expired unbound Attempts of active
     /// Goals. Only durable owner/controller/Task joins are used. The scanner
     /// neither creates a Wake nor changes any execution lease.
     pub fn execution_progress_page(
@@ -154,8 +154,8 @@ impl Database {
                     w.consumed_at_unix_ms, a.lease_expires_at_unix_ms,
                     json_extract(g.plan_json, '$.checkpoint_at_unix_ms'),
                     t.referenced_project_id,
-                    w.created_at_unix_ms,
-                    w.state,
+                    COALESCE(w.created_at_unix_ms, a.created_at_unix_ms),
+                    COALESCE(w.state, 'unbound'),
                     a.state,
                     (SELECT CASE WHEN COUNT(*) = 1 THEN MIN(s.reference_id) ELSE NULL END
                      FROM wc_goal_correlations s
@@ -168,12 +168,15 @@ impl Database {
                  AND t.assignee_agent_id = g.controller_agent_id
              JOIN wc_agent_task_attempts a ON a.attempt_id = t.latest_attempt_id
                  AND a.task_id = t.task_id AND a.assignee_agent_id = t.assignee_agent_id
-             JOIN wc_agent_task_endpoint_executions x ON x.task_id = t.task_id AND x.attempt_id = a.attempt_id
-             JOIN wc_agent_wakes w ON w.wake_id = x.wake_id
+             LEFT JOIN wc_agent_task_endpoint_executions x ON x.task_id = t.task_id AND x.attempt_id = a.attempt_id
+             LEFT JOIN wc_agent_wakes w ON w.wake_id = x.wake_id
                  AND w.source_task_id = t.task_id AND w.source_task_attempt_id = a.attempt_id
                  AND w.target_agent_id = a.assignee_agent_id
              WHERE g.lifecycle = 'active' AND t.state IN ('active','ready') AND a.state IN ('active','expired')
-               AND w.created_at_unix_ms <= ?1
+               AND ((w.wake_id IS NOT NULL AND w.created_at_unix_ms <= ?1)
+                    OR (x.attempt_id IS NULL AND a.lease_expires_at_unix_ms <= ?1
+                        AND NOT EXISTS (SELECT 1 FROM wc_agent_task_coding_runs r WHERE r.attempt_id=a.attempt_id)
+                        AND NOT EXISTS (SELECT 1 FROM wc_agent_wakes other WHERE other.source_task_attempt_id=a.attempt_id)))
                AND (w.consumed_at_unix_ms IS NULL OR w.consumed_at_unix_ms <= ?1)
                AND (g.goal_id > ?2 OR (g.goal_id = ?2 AND t.task_id > ?3))
                AND (?5 IS NULL OR (g.goal_id = ?5 AND g.owner_principal_kind = ?6

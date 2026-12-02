@@ -817,7 +817,7 @@ explicitly allow remote shared-key auth."
         }
     });
     // Observe durable Goal execution independently of any MCP App View.
-    // Only expired never-consumed Wakes with no uncertain dispatch can be
+    // Only expired unbound Attempts or never-consumed Wakes with no uncertain dispatch can be
     // requeued automatically. Consumed-turn silence remains diagnostic.
     let progress_db = db.clone();
     let progress_registry = runner_registry.clone();
@@ -858,7 +858,7 @@ explicitly allow remote shared-key auth."
                                 &candidate,chrono::Utc::now().timestamp_millis())).await {
                                 Ok(Ok(Some(agent))) => {
                                     tracing::info!(goal_id=%row.goal_id,task_id=%row.task_id,
-                                        "Execution watchdog requeued expired unconsumed Goal Wake");
+                                        "Execution watchdog requeued expired Goal Attempt");
                                     if let Some(controller)=progress_continuations.as_ref(){
                                         controller.schedule_agent(&agent);
                                     }

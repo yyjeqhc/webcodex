@@ -5859,6 +5859,15 @@ fn execution_progress_real_consumed_wake_and_diagnostics() {
 
 #[test]
 fn watchdog_requeues_expired_unconsumed_goal_wake_once() {
+    assert_watchdog_requeue(true);
+}
+
+#[test]
+fn watchdog_recovers_expired_unbound_goal_attempt_once() {
+    assert_watchdog_requeue(false);
+}
+
+fn assert_watchdog_requeue(bind_wake: bool) {
     use crate::ExecutionProgressState::*;
     let temp=tempfile::tempdir().unwrap();
     let path=temp.path().join("watchdog-requeue.db");
@@ -5868,9 +5877,9 @@ fn watchdog_requeues_expired_unconsumed_goal_wake_once() {
     let task=create_assigned_task(&db,&owner,&agent,"watchdog-requeue-task");
     let started_at=wall_now_ms();
     let started=start(&db,&owner,&task,&agent,"watchdog-requeue-first",started_at);
-    let execution=db.start_agent_task_endpoint_continuation_at(
+    let execution=bind_wake.then(||db.start_agent_task_endpoint_continuation_at(
         &owner,&task,&started.attempt.attempt_id,&agent,&started.attempt_fence,
-        started.attempt.attempt_controller_generation,started_at).unwrap().execution;
+        started.attempt.attempt_controller_generation,started_at).unwrap().execution);
     let goal=db.create_goal(&owner,NewGoal{
         title:"Recover Goal".into(),objective:"Resume the same Goal".into(),
         controller_agent_id:Some(agent.clone()),completion_conditions:vec![],steps:vec![],
@@ -5878,6 +5887,9 @@ fn watchdog_requeues_expired_unconsumed_goal_wake_once() {
     }).unwrap().goal.summary.goal_id;
     db.associate_goal_agent_task(&owner,&goal,&task,"watchdog-requeue-link").unwrap();
     let expiry=started.attempt.lease_expires_at_unix_ms;
+    if !bind_wake {
+        assert!(db.execution_progress_page(expiry-1,None).unwrap().observations.is_empty());
+    }
     let observation=db.execution_progress_page(expiry,None).unwrap().observations.pop().unwrap();
     assert_eq!(observation.state,AttemptExpired);
     assert!(db.recover_unconsumed_goal_attempt(&observation,expiry).unwrap().is_none(),"Host offline");
@@ -5887,7 +5899,9 @@ fn watchdog_requeues_expired_unconsumed_goal_wake_once() {
     let mut stale=observation.clone();stale.attempt_controller_generation+=1;
     assert!(db.recover_unconsumed_goal_attempt(&stale,expiry).unwrap().is_none());
     assert_eq!(db.recover_unconsumed_goal_attempt(&observation,expiry).unwrap(),Some(agent.clone()));
-    assert_eq!(db.agent_wake(&execution.wake_id).unwrap().unwrap().state,AgentWakeState::Retired);
+    if let Some(execution)=execution {
+        assert_eq!(db.agent_wake(&execution.wake_id).unwrap().unwrap().state,AgentWakeState::Retired);
+    }
     drop(db);
     let db=Database::open(&path).unwrap();
     assert!(db.recover_unconsumed_goal_attempt(&observation,expiry+1).unwrap().is_none());

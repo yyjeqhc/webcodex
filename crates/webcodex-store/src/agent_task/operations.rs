@@ -1051,7 +1051,7 @@ impl Database {
         self.handoff_agent_task_endpoint_continuation_with_now(principal, authority, now_unix_ms())
     }
 
-    /// Watchdog recovery of an expired, never-consumed, unpinned Goal Wake.
+    /// Watchdog recovery of an expired unbound Attempt or never-consumed, unpinned Goal Wake.
     /// Reuse the canonical Attempt/Wake transaction. This is not authority to
     /// replace a consumed model turn or to retire an uncertain Host dispatch.
     /// The Host polling path owns post-dispatch retirement and its grace period.
@@ -1073,21 +1073,25 @@ impl Database {
                 AND t.assignee_agent_id=g.controller_agent_id
              JOIN wc_agent_task_attempts a ON a.attempt_id=t.latest_attempt_id
                 AND a.task_id=t.task_id AND a.assignee_agent_id=t.assignee_agent_id
-             JOIN wc_agent_task_endpoint_executions x ON x.task_id=t.task_id AND x.attempt_id=a.attempt_id
-             JOIN wc_agent_wakes w ON w.wake_id=x.wake_id AND w.source_task_id=t.task_id
+             LEFT JOIN wc_agent_task_endpoint_executions x ON x.task_id=t.task_id AND x.attempt_id=a.attempt_id
+             LEFT JOIN wc_agent_wakes w ON w.wake_id=x.wake_id AND w.source_task_id=t.task_id
                 AND w.source_task_attempt_id=a.attempt_id AND w.target_agent_id=t.assignee_agent_id
              JOIN wc_agent_identities i ON i.agent_id=t.assignee_agent_id
              WHERE g.goal_id=?1 AND t.task_id=?2 AND a.attempt_id=?3
                AND a.attempt_controller_generation=?4 AND g.lifecycle='active'
                AND t.state IN ('active','ready') AND a.state IN ('active','expired')
                AND a.lease_expires_at_unix_ms<=?5
-               AND t.referenced_project_id=?6 AND x.pinned_endpoint_id IS NULL
-               AND w.trigger_kind='agent_task_attempt'
-               AND w.state IN ('pending','claimed','retired') AND w.consumed_at_unix_ms IS NULL
-               AND NOT EXISTS (SELECT 1 FROM wc_agent_wake_attempts wa
-                   WHERE wa.wake_id=w.wake_id AND wa.consumed_at_unix_ms IS NOT NULL)
+               AND t.referenced_project_id=?6
+               AND NOT EXISTS (SELECT 1 FROM wc_agent_task_coding_runs r WHERE r.attempt_id=a.attempt_id)
+               AND ((x.attempt_id IS NULL AND NOT EXISTS (
+                       SELECT 1 FROM wc_agent_wakes prior WHERE prior.source_task_attempt_id=a.attempt_id))
+                    OR (x.pinned_endpoint_id IS NULL AND w.trigger_kind='agent_task_attempt'
+                        AND w.state IN ('pending','claimed','retired') AND w.consumed_at_unix_ms IS NULL
+                        AND NOT EXISTS (SELECT 1 FROM wc_agent_wake_attempts wa
+                            WHERE wa.wake_id=w.wake_id AND wa.consumed_at_unix_ms IS NOT NULL)))
                AND NOT EXISTS (SELECT 1 FROM wc_agent_wakes other
-                   WHERE other.target_agent_id=t.assignee_agent_id AND other.wake_id!=w.wake_id
+                   WHERE other.target_agent_id=t.assignee_agent_id
+                     AND (w.wake_id IS NULL OR other.wake_id!=w.wake_id)
                      AND other.state IN ('prepared','delivered','delivery_unknown'))
                AND EXISTS (SELECT 1 FROM wc_agent_endpoints e
                    WHERE e.agent_id=i.agent_id AND e.controller_generation=i.current_controller_generation

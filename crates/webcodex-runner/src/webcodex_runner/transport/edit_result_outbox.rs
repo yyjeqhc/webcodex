@@ -216,6 +216,7 @@ impl EditResultOutbox {
         &self,
         client: &str,
         instance: &str,
+        recover_old: bool,
         cursor: &mut Option<PathBuf>,
     ) -> Result<Vec<RunnerResultPayload>, String> {
         let _lock = self.lock()?;
@@ -232,7 +233,7 @@ impl EditResultOutbox {
                 return Err("edit outbox identity mismatch".into());
             }
             *cursor = Some(path.clone());
-            if r.client_id == client && r.instance == instance {
+            if r.client_id == client && (r.instance == instance || recover_old) {
                 if let State::Result { payload } = r.state {
                     batch.push(payload);
                 }
@@ -245,7 +246,7 @@ impl EditResultOutbox {
     }
     #[cfg(test)]
     fn pending(&self, client: &str, instance: &str) -> Result<Vec<RunnerResultPayload>, String> {
-        self.pending_after(client, instance, &mut None)
+        self.pending_after(client, instance, false, &mut None)
     }
     fn acknowledge(&self, payload: &RunnerResultPayload) -> Result<(), String> {
         let _lock = self.lock()?;
@@ -268,10 +269,11 @@ impl EditResultOutbox {
         &self,
         client: &str,
         instance: &str,
+        recover_old: bool,
         cursor: &mut Option<PathBuf>,
         mut send: impl FnMut(&RunnerResultPayload) -> bool,
     ) -> Result<(), String> {
-        for payload in self.pending_after(client, instance, cursor)? {
+        for payload in self.pending_after(client, instance, recover_old, cursor)? {
             if send(&payload) {
                 self.acknowledge(&payload)?;
             }
@@ -309,11 +311,19 @@ pub(super) fn run_worker(
     let mut cursor = None;
     let mut last_error = false;
     while !shutdown.load(std::sync::atomic::Ordering::SeqCst) {
-        let delivery = outbox.deliver(&cfg.client_id, &instance, &mut cursor, |payload| {
+        let delivery = outbox.deliver(&cfg.client_id, &instance, true, &mut cursor, |payload| {
             if shutdown.load(std::sync::atomic::Ordering::SeqCst) {
                 return false;
             }
-            send_receipt(&http, &cfg.server_url, &cfg.token, payload)
+            if payload.result.runner_instance_id==instance {
+                send_receipt(&http,&cfg.server_url,&cfg.token,payload)
+            }else{
+                let recovery=webcodex_core::runner_protocol::RunnerRecoveredEditReceipt{
+                    recovering_runner_instance_id:instance.clone(),receipt:payload.clone()
+                };
+                matches!(post_json_with_auth::<_,RunnerResultResponse>(&http,&cfg.server_url,&cfg.token,
+                    super::result_submission::RUNNER_RESULT_PATH,&recovery),Ok(r) if r.success)
+            }
         });
         if let Err(error) = &delivery {
             if !last_error {
@@ -359,11 +369,11 @@ mod tests {
         assert!(!outbox.prepare("req-one", "client", "new-instance").unwrap());
         assert!(outbox.pending("client", "new-instance").unwrap().is_empty());
         outbox
-            .deliver("client", "instance", &mut None, |_| false)
+            .deliver("client", "instance", false, &mut None, |_| false)
             .unwrap();
         assert_eq!(outbox.pending("client", "instance").unwrap().len(), 1);
         outbox
-            .deliver("client", "instance", &mut None, |p| {
+            .deliver("client", "instance", false, &mut None, |p| {
                 p.result.stdout.as_deref() == Some("receipt")
             })
             .unwrap();
@@ -388,7 +398,7 @@ mod tests {
         let mut seen = std::collections::HashSet::new();
         for _ in 0..3 {
             outbox
-                .deliver("client", "instance", &mut cursor, |p| {
+                .deliver("client", "instance", false, &mut cursor, |p| {
                     seen.insert(p.result.request_id.clone());
                     false
                 })
@@ -467,7 +477,7 @@ mod tests {
         let mut cursor = None;
         for expected in [1, 1, 0] {
             outbox
-                .deliver("client", "instance", &mut cursor, |p| {
+                .deliver("client", "instance", false, &mut cursor, |p| {
                     send_receipt(&http, &url, "test-token", p)
                 })
                 .unwrap();
@@ -478,6 +488,55 @@ mod tests {
         }
         server.join().unwrap();
         assert!(!outbox.prepare("req-one", "client", "instance").unwrap());
+    }
+
+    #[test]
+    fn replacement_worker_recovers_old_receipt_without_relabeling_or_reexecution() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("outbox");
+        let outbox = EditResultOutbox { root: root.clone() };
+        let original = receipt();
+        assert!(outbox.prepare("req-one", "client", "instance").unwrap());
+        outbox.record_result(original.clone()).unwrap();
+        assert!(outbox
+            .prepare("req-unresolved", "client", "instance")
+            .unwrap());
+        drop(outbox);
+        let outbox = EditResultOutbox { root };
+        assert!(!outbox.prepare("req-one", "client", "new-instance").unwrap());
+        assert!(!outbox
+            .prepare("req-unresolved", "client", "new-instance")
+            .unwrap());
+        let mut cursor = None;
+        outbox
+            .deliver("client", "new-instance", true, &mut cursor, |p| {
+                assert_eq!(
+                    serde_json::to_value(p).unwrap(),
+                    serde_json::to_value(&original).unwrap()
+                );
+                false
+            })
+            .unwrap();
+        assert_eq!(
+            outbox
+                .pending_after("client", "new-instance", true, &mut None)
+                .unwrap()
+                .len(),
+            1
+        );
+        outbox
+            .deliver("client", "new-instance", true, &mut cursor, |p| {
+                assert_eq!(p.result.runner_instance_id, "instance");
+                true
+            })
+            .unwrap();
+        assert!(outbox
+            .pending_after("client", "new-instance", true, &mut None)
+            .unwrap()
+            .is_empty());
+        assert!(!outbox
+            .prepare("req-unresolved", "client", "new-instance")
+            .unwrap());
     }
 
     #[test]

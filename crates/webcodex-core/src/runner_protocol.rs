@@ -396,6 +396,13 @@ runner_capabilities! {
         #[serde(default, skip_serializing_if = "is_false")]
         pub durable_edit_receipt_outbox: bool = false;
     }
+    /// Explicit recovery of a retained scoped Edit receipt by a replacement
+    /// Runner, using stable authenticated client identity.
+    DurableEditReceiptRecovery => RUNNER_CAPABILITY_DURABLE_EDIT_RECEIPT_RECOVERY("durable_edit_receipt_recovery"),
+    v2_baseline = false {
+        #[serde(default, skip_serializing_if = "is_false")]
+        pub durable_edit_receipt_recovery: bool = false;
+    }
     /// Runner enforces explicit bounded all-match cardinality against one original
     /// source snapshot. Missing on older Runners is false; never inferred.
     ApplyTextEditExpectedMatchCount => RUNNER_CAPABILITY_APPLY_TEXT_EDIT_EXPECTED_MATCH_COUNT("apply_text_edit_expected_match_count"),
@@ -2525,6 +2532,14 @@ impl From<RunnerResultRequest> for RunnerResultPayload {
     }
 }
 
+/// Only the HTTP result endpoint accepts this closed recovery envelope.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunnerRecoveredEditReceipt {
+    pub recovering_runner_instance_id: String,
+    pub receipt: RunnerResultPayload,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RunnerResultResponse {
     pub success: bool,
@@ -2971,6 +2986,7 @@ mod envelope_tests {
                 apply_text_edit_line_scope: false,
                 apply_text_edit_range: false,
                 durable_edit_receipt_outbox: false,
+                durable_edit_receipt_recovery: false,
                 apply_file_write: false,
                 apply_text_edit_expected_match_count: false,
                 apply_patch: false,

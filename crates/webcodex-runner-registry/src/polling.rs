@@ -524,6 +524,42 @@ impl RunnerRegistry {
         self.complete_checked(payload, Some(connection_id)).await
     }
 
+    /// Root HTTP auth must first prove the caller is a client-bound Agent
+    /// Token. Unlike ordinary completion, this path never updates old
+    /// instance liveness or resolves any in-memory pending request.
+    pub async fn recover_scoped_edit_receipt(
+        &self, recovery: webcodex_core::runner_protocol::RunnerRecoveredEditReceipt,
+        access: &crate::RunnerAccess,
+    ) -> Result<(),String> {
+        let body=&recovery.receipt.result;
+        validate_id(&body.client_id,"client_id")?;
+        validate_id(&body.request_id,"request_id")?;
+        validate_runner_instance_id(&body.runner_instance_id)?;
+        validate_runner_instance_id(&recovery.recovering_runner_instance_id)?;
+        if body.runner_instance_id==recovery.recovering_runner_instance_id {
+            return Err("Scoped Edit recovery requires a distinct current Runner instance".into());
+        }
+        let mut inner=self.inner.lock().await;
+        self.prune_expired_shared_key_runners_locked(&mut inner,now_ts());
+        assert_active_instance_locked(&inner,&body.client_id,&recovery.recovering_runner_instance_id)?;
+        let runner=&inner.runners[&body.client_id];
+        crate::access_control::assert_runner_access(Some(access),runner)?;
+        if access.owner_bypass || access.group != runner.auth_group
+            || access.username.as_deref() != runner.owner.as_deref()
+            || matches!(runner.auth_group,Some(crate::RunnerAccessGroup::SharedKey(_)|crate::RunnerAccessGroup::OpenAnonymous))
+            || !runner.runner_features.supports(RunnerFeature::DurableEditReceiptRecovery)
+            || inner.pending_by_id.contains_key(&body.request_id) {
+            return Err("Scoped Edit recovery authority unavailable".into());
+        }
+        // The original exact instance/request/partition and dispatch intent
+        // remain immutable in the Store. Unknown IDs do not get an ACK.
+        let partition=super::receipts::edit_receipt_partition(runner);
+        if !self.inner.record_edit_result(&recovery.receipt,&partition)? {
+            return Err("Unknown scoped Edit recovery receipt".into());
+        }
+        Ok(())
+    }
+
     async fn complete_checked(
         &self,
         payload: RunnerResultPayload,

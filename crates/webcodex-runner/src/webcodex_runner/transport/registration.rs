@@ -193,6 +193,7 @@ pub(crate) fn runner_register_capabilities(cfg: &RunnerConfig) -> RunnerCapabili
     // capability and must never be inferred from generic line_scope support.
     capabilities.set(RunnerCapabilityId::ApplyTextEditRange, true);
     capabilities.set(RunnerCapabilityId::DurableEditReceiptOutbox, true);
+    capabilities.set(RunnerCapabilityId::DurableEditReceiptRecovery, true);
     capabilities.set(RunnerCapabilityId::ApplyFileWrite, true);
     // This binary proves explicit all-match cardinality before any file write.
     capabilities.set(RunnerCapabilityId::ApplyTextEditExpectedMatchCount, true);

@@ -1079,21 +1079,40 @@ result, not an edit request. An acknowledgment means the Server stored the
 receipt, not necessarily that its result proved a conclusive effect.
 
 This closes same-Runner-instance delivery recovery when the Server restarts
-or the network temporarily fails. It does not transfer authority between
-Runner processes. Results and unknown intents survive local reopening, but
-a replacement Runner must not impersonate the original instance or submit
-its old receipt under a new identity. A crash between file mutation and
-result persistence remains unresolved. Cross-process receipt authority,
-file transaction crash recovery, unavailable HTTP result endpoints and
-one-shot Runner shutdown are not covered by an automatic recovery guarantee.
-No request is automatically re-executed.
+or the network temporarily fails.
+
+#### Explicit recovery of persisted results by a replacement Runner
+
+A newly registered Runner advertising `durable_edit_receipt_recovery`
+can submit a retained old result via a closed, nested HTTP recovery envelope.
+It identifies the current replacement instance separately from the original
+immutable payload. The normal result path continues rejecting stale instances.
+Root transport authentication requires a client-bound Agent Token with
+`agent:result` scope; bootstrap, shared-key, anonymous and user credentials
+are not sufficient. The Registry validates the current instance and exact
+owner/group, rejects pending requests and invokes only the existing durable
+scoped Edit receipt reconciler. The Store checks the original request,
+client, original instance, admission partition and dispatch intent, and
+preserves the first receipt digest. No old lease/liveness or waiter is
+updated, and no ordinary result or Job is recovered by this path.
+
+The recovery trust boundary is the stable client-bound Runner credential
+and admission partition, not cryptographic attestation of the old process
+or disk contents. Credential compromise or a malicious authorized Runner
+is not covered. The local worker rotates persisted results from previous
+instances without relabeling them; only a positive HTTP ACK retires the
+body. Unknown intents have no result to recover and remain blocking.
+A crash between file mutation and result persistence remains unresolved.
+File transaction crash recovery, other credential classes, unavailable HTTP
+result endpoints and one-shot Runner shutdown are not covered by an automatic
+recovery guarantee. No request is automatically re-executed.
 
 This is not a universal writer exclusion boundary. Independently invoked
 Runner/HTTP operations, external writers, existing untracked effects, and
 specialized gateways without canonical Project resolution are not proven
 quiescent by these checks. Enrollment must not be used as a proof that
 previous effects stopped. Authenticated model-turn attribution and the
-remaining write/Job admission coverage and cross-process Edit recovery,
+remaining write/Job admission coverage and file transaction crash recovery,
 are still required before automated takeover. Old reference rejection is
 not proof that an old model cannot read a newer reference. The watchdog
 remains diagnostic-only.

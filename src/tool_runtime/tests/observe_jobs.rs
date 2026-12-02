@@ -2718,20 +2718,25 @@ async fn observe_jobs_metrics_sum_utf8_bytes_of_returned_producer_output() {
 
 #[tokio::test]
 async fn attempt_scoped_shell_admits_and_settles_exact_public_job() {
-    attempt_scoped_execution_and_edit_receipts(false,false).await;
+    attempt_scoped_execution_and_edit_receipts(false,false,false).await;
 }
 
 #[tokio::test]
 async fn attempt_scoped_edit_malformed_receipt_keeps_pin_across_reopen() {
-    attempt_scoped_execution_and_edit_receipts(true,false).await;
+    attempt_scoped_execution_and_edit_receipts(true,false,false).await;
 }
 
 #[tokio::test]
 async fn attempt_scoped_edit_receipt_reconciles_after_registry_restart() {
-    attempt_scoped_execution_and_edit_receipts(false,true).await;
+    attempt_scoped_execution_and_edit_receipts(false,true,false).await;
 }
 
-async fn attempt_scoped_execution_and_edit_receipts(unknown_edit: bool, restart: bool) {
+#[tokio::test]
+async fn attempt_scoped_edit_receipt_recovers_under_new_runner_instance() {
+    attempt_scoped_execution_and_edit_receipts(false,true,true).await;
+}
+
+async fn attempt_scoped_execution_and_edit_receipts(unknown_edit: bool, restart: bool, replacement: bool) {
     use crate::db::{NewAgentIdentity, NewAgentTask, NewAgentEndpoint};
     use crate::runner_protocol::ShellCommandExecutionState;
     use crate::tool_runtime::kernel::{ToolInvocationMetadata, ToolProtocolCapabilities};
@@ -2936,6 +2941,67 @@ async fn attempt_scoped_execution_and_edit_receipts(unknown_edit: bool, restart:
         let mut wrong_instance=receipt.clone();wrong_instance.runner_instance_id="different".into();
         assert!(fresh.runner_registry.complete(wrong_instance).await.is_err());
         assert_eq!(handoff().unwrap_err().code(),"agent_task_operation_unresolved");
+        if replacement {
+            // Recreate the registry yet again with only the replacement
+            // instance registered. No original pending requests exist.
+            let recovered_db=Arc::new(crate::Database::open(&temp.path().join("attempt-shell.db")).unwrap());
+            let recovered=ToolRuntime::new(Arc::new(crate::job_receipts::production_registry(recovered_db.clone()).await),
+                Arc::new(RuntimeInfo::default())).with_communication_database(recovered_db);
+            register_agent_with_instance(&recovered,client,"new-instance",Some("tester"),
+                RunnerCapabilities{durable_edit_receipt_recovery:true,..Default::default()}).await;
+            let access=webcodex_runner_registry::RunnerAccess{
+                global_visibility:false,owner_bypass:false,username:Some("tester".into()),group:None
+            };
+            let envelope=crate::runner_protocol::RunnerRecoveredEditReceipt{
+                recovering_runner_instance_id:"new-instance".into(),receipt:receipt.clone().into()
+            };
+            assert!(recovered.runner_registry.complete(receipt.clone()).await.is_err());
+            let mut stale=envelope.clone();stale.recovering_runner_instance_id="not-current".into();
+            assert!(recovered.runner_registry.recover_scoped_edit_receipt(stale,&access).await.is_err());
+            let mut forged=envelope.clone();forged.receipt.result.request_id="other-request".into();
+            assert!(recovered.runner_registry.recover_scoped_edit_receipt(forged,&access).await.is_err());
+            let mut forged=envelope.clone();forged.receipt.result.runner_instance_id="other-original".into();
+            assert!(recovered.runner_registry.recover_scoped_edit_receipt(forged,&access).await.is_err());
+            let mut denied=access.clone();denied.username=Some("other-owner".into());
+            assert!(recovered.runner_registry.recover_scoped_edit_receipt(envelope.clone(),&denied).await.is_err());
+            assert_eq!(handoff().unwrap_err().code(),"agent_task_operation_unresolved");
+            // Exercise the actual HTTP parser/route and transport-auth
+            // boundary, not only the Registry entry point.
+            use salvo::{Router, Service, affix_state};
+            use salvo::test::{TestClient,ResponseExt};
+            let mut bound=auth.clone();
+            bound.kind=crate::auth::AuthKind::AgentToken;
+            bound.is_bootstrap=false;
+            bound.role=Some("user".into());
+            bound.username=Some("tester".into());
+            bound.token_kind=Some("agent".into());
+            bound.allowed_client_id=Some(client.into());
+            bound.scopes=vec![crate::auth::SCOPE_AGENT_RESULT.into()];
+            let denied_service=Service::new(Router::new()
+                .hoop(affix_state::inject(recovered.runner_registry.clone()))
+                .hoop(affix_state::inject(auth.clone()))
+                .push(Router::with_path("api").push(crate::runner_http::routes())));
+            let mut denied=TestClient::post("http://localhost/api/shell/agent/result")
+                .json(&envelope).send(&denied_service).await;
+            assert_eq!(denied.status_code,Some(salvo::http::StatusCode::FORBIDDEN));
+            assert_eq!(denied.take_json::<Value>().await.unwrap()["success"],false);
+            assert_eq!(handoff().unwrap_err().code(),"agent_task_operation_unresolved");
+            let service=Service::new(Router::new()
+                .hoop(affix_state::inject(recovered.runner_registry.clone()))
+                .hoop(affix_state::inject(bound))
+                .push(Router::with_path("api").push(crate::runner_http::routes())));
+            for _ in 0..2 {
+                let mut response=TestClient::post("http://localhost/api/shell/agent/result")
+                    .json(&envelope).send(&service).await;
+                let body=response.take_json::<Value>().await.unwrap();
+                assert_eq!(body["success"],true,"{body:?}");
+            }
+            let mut conflicting=envelope;
+            conflicting.receipt.result.stdout=Some("different result".into());
+            assert!(recovered.runner_registry.recover_scoped_edit_receipt(conflicting,&access).await.is_err());
+            assert!(handoff().unwrap().state_changed);
+            return;
+        }
         fresh.runner_registry.complete(receipt.clone()).await.unwrap();
         fresh.runner_registry.complete(receipt.clone()).await.unwrap();
         let mut conflicting=receipt;conflicting.stdout=Some("different result".into());

@@ -224,3 +224,16 @@ pub(crate) fn require_runner_transport_scope(
         Err(format!("missing required scope: {}", scope))
     }
 }
+
+/// Cross-process result recovery is narrower than ordinary Runner transport.
+/// A shared key or bootstrap credential is not evidence of stable client ownership.
+pub(crate) fn require_edit_receipt_recovery_auth(
+    auth:Option<&crate::auth::AuthContext>,client_id:&str,
+)->Result<(),String>{
+    if auth.is_some_and(|a|a.is_agent_token()
+        && !a.is_bootstrap()
+        && a.allowed_client_id.as_deref()==Some(client_id)
+        && a.scopes.iter().any(|s|s==crate::auth::SCOPE_AGENT_RESULT)) {
+        Ok(())
+    }else{Err("Scoped Edit recovery requires an agent:result token bound to this client".into())}
+}

@@ -2728,7 +2728,10 @@ async fn attempt_scoped_shell_admits_and_settles_exact_public_job() {
         .with_communication_database(db.clone());
     let client = "attempt-shell-receipt";
     register_agent(&runtime, client, Some("tester"), RunnerCapabilities {
-        shell: true, async_jobs: true, async_shell_jobs: true, ..Default::default()
+        shell: true, async_jobs: true, async_shell_jobs: true,
+        structured_validation_argv: true, structured_process_argv: true,
+        structured_script_payload: true, structured_script_python: true,
+        structured_execution_jobs: true, ..Default::default()
     }).await;
     let auth = bootstrap_auth_context();
     let owner = super::super::communication::communication_principal(Some(&auth)).unwrap();
@@ -2767,15 +2770,14 @@ async fn attempt_scoped_shell_admits_and_settles_exact_public_job() {
         &owner, &task, &pin.attempt_id, &agent, &pin.attempt_fence,
         pin.attempt_controller_generation, chrono::Utc::now().timestamp_millis(),
     ).unwrap().ref_index;
-    let call = || runtime.call_tool_with_invocation_metadata(
-        ToolCallRequest {tool_name: "run_shell".into(), arguments: json!({
-            "project": project, "command":"printf scoped", "timeout_secs":1
-        })},
+    let scoped_call = |tool: &str, arguments: Value| runtime.call_tool_with_invocation_metadata(
+        ToolCallRequest {tool_name: tool.to_owned(), arguments},
         ToolCallContext {transport: ToolTransport::Mcp, session_id:None, auth:Some(&auth),
             window:None, record_oauth_scope_denials:false, host_file_import_trust:HostFileImportTrust::Untrusted},
         ToolInvocationMetadata {agent_task_attempt_ref:Some(format!("~ta{selector}")), ..Default::default()},
         ToolProtocolCapabilities::default(),
     );
+    let call = || scoped_call("run_shell", json!({"project":project,"command":"printf scoped","timeout_secs":1}));
     let unscoped = |tool: &str, arguments: Value| {
         runtime.call_tool_with_invocation_metadata(
             ToolCallRequest {tool_name:tool.to_owned(), arguments},
@@ -2839,6 +2841,35 @@ async fn attempt_scoped_shell_admits_and_settles_exact_public_job() {
     assert_eq!(receipts.len(), 2);
     assert!(receipts.iter().any(|receipt| receipt.snapshot.job_id == job));
     assert!(receipts.iter().any(|receipt| receipt.snapshot.job_id == legacy_job));
+    // Typed process and script use the same durable pin even below the
+    // normal synchronous grace. No interactive/legacy fallback.
+    let interactive = scoped_call("run_process",json!({
+        "project":project,"executable":"echo","args":["interactive"],"interactive":true
+    })).await.result.unwrap();
+    assert!(!interactive.success);
+    for (tool, args) in [
+        ("run_process",json!({"project":project,"executable":"echo","args":["typed"],"timeout_secs":1})),
+        ("run_script",json!({"project":project,"language":"python","script":"print('typed')","timeout_secs":1})),
+    ] {
+        let admitted = scoped_call(tool,args.clone()).await.result.unwrap();
+        assert!(admitted.success, "{tool}: {:?}",admitted);
+        assert_eq!(admitted.output["execution_state"],"pending");
+        let job_id = admitted.output["continuation"]["arguments"]["items"][0]["job_id"].as_str().unwrap().to_owned();
+        let request = wait_for_patch_agent_request(&runtime,client).await;
+        assert_eq!(request.job_id.as_deref(),Some(job_id.as_str()));
+        assert_eq!(handoff().unwrap_err().code(),"agent_task_operation_unresolved");
+        assert!(!scoped_call(tool,args.clone()).await.result.unwrap().success);
+        let bypass = unscoped(tool,args).await.result.unwrap();
+        assert_eq!(bypass.output["error_kind"],"agent_task_project_scope_required","{:?}",bypass);
+        runtime.runner_registry.update_job(RunnerJobUpdateRequest {
+            request_id:Some(request.request_id),exit_code:Some(0),
+            command_execution_state:Some(ShellCommandExecutionState::Completed),
+            stdout_chunk:Some("typed".into()),
+            ..runner_job_update(client.into(),"inst".into(),job_id.clone(),"completed".into(),true)
+        }).await.unwrap();
+        let receipts = db.load_job_receipts(chrono::Utc::now().timestamp()).unwrap();
+        assert!(receipts.iter().any(|r|r.snapshot.job_id==job_id && r.kind==tool));
+    }
     assert!(db.project_requires_agent_task_scope(&project).unwrap());
     assert!(handoff().unwrap().state_changed);
     assert!(db.project_requires_agent_task_scope(&project).unwrap());

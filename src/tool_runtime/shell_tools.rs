@@ -25,6 +25,11 @@ impl ToolRuntime {
                 cwd,
                 purpose,
             } => {
+                if interactive && agent_task_attempt_ref.is_some() {
+                    return super::process::process_tool_failure_result(
+                        "Attempt-scoped interactive process is not supported",
+                        "invalid_arguments", crate::runner_protocol::ShellCommandExecutionState::NotStarted);
+                }
                 if interactive {
                     return self
                         .run_interactive_process(
@@ -54,6 +59,7 @@ impl ToolRuntime {
                     session_id,
                     validation_assertion_name,
                     auth,
+                    agent_task_attempt_ref,
                 )
                 .await
             }
@@ -109,6 +115,7 @@ impl ToolRuntime {
                     session_id,
                     validation_assertion_name,
                     auth,
+                    agent_task_attempt_ref,
                 )
                 .await
             }

@@ -48,6 +48,147 @@ impl ProjectAttemptAdmissionLanes {
     }
 }
 
+/// Exact consumed Attempt selector is validated by Store reservation at
+/// canonical Runner enqueue, not by this parsing/transport check.
+pub(crate) struct AttemptJobScope<'a> {
+    db: &'a crate::Database,
+    principal: webcodex_store::CommunicationPrincipal,
+    selector: u64,
+}
+
+pub(crate) fn supports_attempt_job_tool(name: &str) -> bool {
+    matches!(name, "run_shell" | "run_process" | "run_script")
+}
+
+impl super::ToolRuntime {
+    pub(crate) fn attempt_job_scope<'a>(
+        &'a self,
+        selector: Option<&str>,
+        ssh_resource: Option<&str>,
+        auth: Option<&crate::auth::AuthContext>,
+    ) -> Result<Option<AttemptJobScope<'a>>, super::ToolResult> {
+        use super::process::process_tool_failure_result;
+        use crate::runner_protocol::ShellCommandExecutionState::NotStarted;
+        let Some(selector) = selector else {
+            return Ok(None);
+        };
+        let index = super::agent_task::parse_agent_task_attempt_ref(selector).ok_or_else(|| {
+            process_tool_failure_result("Invalid Attempt selector", "invalid_arguments", NotStarted)
+        })?;
+        if ssh_resource.is_some() || auth.is_none() {
+            return Err(process_tool_failure_result(
+                "Attempt-scoped execution requires authenticated local Runner execution",
+                "permission_denied",
+                NotStarted,
+            ));
+        }
+        let principal = super::agent_task::task_principal(auth)?;
+        let db = self.communication_db.as_deref().ok_or_else(|| {
+            process_tool_failure_result("Attempt store unavailable", "runtime_error", NotStarted)
+        })?;
+        Ok(Some(AttemptJobScope {
+            db,
+            principal,
+            selector: index,
+        }))
+    }
+
+    /// All supported non-detached Job tools share one admission hook and one
+    /// settlement rule. Do not release a pin on cancellation/drop/timeout.
+    pub(crate) async fn start_attempt_capable_job(
+        &self,
+        mut request: crate::runner_http::JobStartRequest,
+        auth: Option<&crate::auth::AuthContext>,
+        scope: Option<&AttemptJobScope<'_>>,
+    ) -> Result<
+        crate::runner_protocol::ShellJobInfo,
+        webcodex_runner_registry::ExecutionAdmissionError,
+    > {
+        if scope.is_some() {
+            request.context.visibility = crate::runner_http::ShellJobVisibility::Public;
+        }
+        let mut operation_pin = None;
+        let mut reserve =
+            |identity: webcodex_runner_registry::JobAdmissionIdentity<'_>| -> Result<(), String> {
+                let scope = scope.ok_or("Attempt scope unavailable")?;
+                operation_pin = Some(
+                    scope
+                        .db
+                        .reserve_agent_task_job_operation(
+                            &scope.principal,
+                            scope.selector,
+                            identity.project_id,
+                            webcodex_store::AgentTaskOperationJob {
+                                job_id: identity.job_id,
+                                request_id: identity.request_id,
+                                client_id: identity.client_id,
+                                runner_instance_id: identity.runner_instance_id,
+                                kind: identity.kind,
+                            },
+                        )
+                        .map_err(|error| format!("{}: {}", error.code(), error.message()))?,
+                );
+                Ok(())
+            };
+        let admission = scope.map(|_| {
+            &mut reserve
+                as &mut (dyn FnMut(
+                    webcodex_runner_registry::JobAdmissionIdentity<'_>,
+                ) -> Result<(), String>
+                          + Send)
+        });
+        let result = self
+            .runner_registry
+            .start_job_with_admission(
+                request,
+                "tool_runtime".into(),
+                crate::runner_http::runner_access_from_auth(auth).as_ref(),
+                None,
+                admission,
+            )
+            .await;
+        // This non-detached path cannot return Err after enqueue.
+        if result.is_err() {
+            if let (Some(scope), Some(pin)) = (scope, operation_pin.as_ref()) {
+                if let Err(error) = scope.db.settle_verified_agent_task_operation(pin) {
+                    tracing::warn!(
+                        "rejected scoped Job admission pin remains unresolved: {}",
+                        error.code()
+                    );
+                }
+            }
+        }
+        result
+    }
+}
+
+/// Scoped Jobs are public before dispatch; never use hidden terminal cleanup.
+pub(crate) fn scoped_job_continuation(
+    job: crate::runner_protocol::ShellJobInfo,
+    budget: super::structured_execution::StructuredExecutionBudget,
+    summary: &str,
+    purpose: super::ExecutionPurpose,
+) -> super::ToolResult {
+    use super::structured_execution::*;
+    let (state, started) = continued_execution_state(&job.status, job.started_at.is_some());
+    continued_structured_job_result(
+        StructuredJobObservation {
+            job,
+            stdout_tail: String::new(),
+            stderr_tail: String::new(),
+            stdout_lines: 0,
+            stderr_lines: 0,
+            stdout_truncated: false,
+            stderr_truncated: false,
+        },
+        state,
+        started,
+        budget,
+        summary,
+        purpose,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -381,10 +381,10 @@ impl ToolRuntime {
             }
         }
         if invocation_metadata.agent_task_attempt_ref.is_some()
-            && (request.tool_name != "run_shell" || control.is_some())
+            && (!super::project_attempt_admission::supports_attempt_job_tool(&request.tool_name) || control.is_some())
         {
             return ToolCallOutcome::rejected(ToolCallErrorStatus::InvalidArguments {
-                message: "Attempt-scoped execution currently supports run_shell without control sidecars only".into(),
+                message: "Attempt-scoped execution supports non-interactive run_process, run_script and run_shell without control sidecars".into(),
             });
         }
         let ack_ref = invocation_metadata.ack_ref.clone();

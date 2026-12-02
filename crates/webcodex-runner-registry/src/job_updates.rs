@@ -821,8 +821,8 @@ impl RunnerRegistry {
             }
         }
         if let Some(admit) = admission {
-            if !self.inner.has_receipt_store() || job_kind != "shell" || detached_intent.is_some() {
-                return Err(ExecutionAdmissionError::invalid_request("Attempt admission requires receipt-backed, non-detached shell Job"));
+            if !self.inner.has_receipt_store() || !matches!(job_kind, "shell" | "run_process" | "run_script") || detached_intent.is_some() {
+                return Err(ExecutionAdmissionError::invalid_request("Attempt admission requires receipt-backed, non-detached shell, process or script Job"));
             }
             let project_id = context.runtime_project_id.as_deref()
                 .ok_or_else(|| ExecutionAdmissionError::invalid_request("Attempt admission requires canonical Project"))?;

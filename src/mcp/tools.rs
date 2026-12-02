@@ -767,7 +767,7 @@ fn invocation_envelope_schema(tool_name: &str, full: bool) -> Value {
     if allowed.contains(&"attempt_ref") {
         properties.insert("attempt_ref".into(), json!({
             "type":"string", "pattern":"^~ta[1-9][0-9]{0,18}$",
-            "description":"Exact consumed AgentTask Attempt selector for local receipt-backed run_shell. First admission enrolls the Project to this Task until terminal; other effectful Project tools are blocked during enrollment. Requires normal Project authorization, durable Jobs, and no control sidecars. Retains execution pin until authoritative outcome; never retry an unresolved operation."
+            "description":"Exact consumed AgentTask Attempt selector for local receipt-backed run_shell, non-interactive run_process, or run_script. First admission enrolls the Project to this Task until terminal; other effectful Project tools are blocked during enrollment. Requires normal Project authorization, durable Jobs, and no control sidecars. Retains execution pin until authoritative outcome; never retry an unresolved operation."
         }));
     }
     if allowed.contains(&"record") {

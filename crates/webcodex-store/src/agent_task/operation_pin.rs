@@ -119,11 +119,11 @@ impl Database {
         ]
         .iter()
         .any(|s| s.is_empty() || s.len() > 128 || s.contains('\0'))
-            || job.kind != "shell"
+            || !matches!(job.kind, "shell" | "run_process" | "run_script")
         {
             return Err(CommunicationStoreError::new(
                 "invalid_agent_task_operation_job",
-                "Invalid canonical shell Job identity",
+                "Invalid canonical non-detached execution Job identity",
             ));
         }
         self.reserve_agent_task_operation_inner(

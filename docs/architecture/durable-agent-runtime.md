@@ -980,17 +980,20 @@ reconciliation required. Concurrent reservation and handoff serialize on the
 same Store transaction boundary. A stale settlement cannot delete a new pin.
 The pin has no time-based expiry, and survives reopening the database.
 
-#### Opt-in local shell admission and durable settlement
+#### Local execution Job admission and durable settlement
 
-A full MCP `run_shell` invocation may explicitly supply `_wc.attempt_ref`
+A full MCP `run_shell`, non-interactive `run_process`, or `run_script` invocation
+may explicitly supply `_wc.attempt_ref`
 with the immutable consumed Attempt selector. This selector does not replace
-normal Project and Runner authorization. Control sidecars, SSH and legacy
-non-Job execution are rejected for this opt-in path. Canonical Runner admission
+normal Project and Runner authorization. Control sidecars, SSH, interactive
+process, detached replay and legacy non-Job execution are not supported by
+this scoped path. The three tools share one admission and public continuation
+adapter. Canonical Runner admission
 allocates the exact Job, request and Runner instance identities, then
 synchronously persists the operation pin and association before enqueue.
 A rejected pre-enqueue admission settles only its own exact reservation.
 
-Scoped shell calls always return the existing public Job observation
+Scoped execution calls always return the existing public Job observation
 continuation, even with a short execution timeout. They do not use hidden Job
 terminal cleanup. The existing immutable SQLite terminal receipt transaction
 settles an associated pin only for an exact Job/request/Runner/Project/kind
@@ -1002,7 +1005,7 @@ be cleared merely because no Job can be observed.
 
 #### Mandatory canonical Runtime admission after explicit enrollment
 
-The first scoped shell reservation durably binds the canonical Project to
+The first scoped execution reservation durably binds the canonical Project to
 the nonterminal Task in the same transaction as its operation pin. Job
 settlement and Attempt handoff do not release enrollment. A different Task
 cannot reserve the same Project until the existing Task reaches its terminal
@@ -1010,7 +1013,7 @@ state. Ordinary, unenrolled Projects retain the existing behavior.
 
 After normal authorization, the canonical Runtime rejects unscoped
 non-observation calls on enrolled Projects, including Shell and Edit.
-Only receipt-backed scoped shell effects are currently admitted; other
+Only receipt-backed scoped Shell, Process and Script effects are admitted; other
 effectful tools fail closed rather than dispatching without a fence.
 A process-local shared admission lane orders enrollment and scoped calls
 against in-flight canonical effectful requests. It does not wait for a

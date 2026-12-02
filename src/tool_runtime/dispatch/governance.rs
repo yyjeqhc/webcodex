@@ -475,11 +475,11 @@ impl ToolRuntime {
                 let denial = match permit.as_ref() {
                     None => Some(("agent_task_project_admission_busy",
                         "Project execution admission is busy; no operation was dispatched")),
-                    Some(_) if scoped && call.tool_name() == "run_shell" => None,
+                    Some(_) if scoped && super::super::project_attempt_admission::supports_attempt_job_tool(call.tool_name()) => None,
                     Some(_) => match db.project_requires_agent_task_scope(project) {
                         Ok(false) => None,
                         Ok(true) => Some(("agent_task_project_scope_required",
-                            "This Project is enrolled to an active Agent Task; only scoped run_shell is admitted for effects. Observe the existing Task/Job; do not bypass with an unscoped tool.")),
+                            "This Project is enrolled to an active Agent Task; only scoped non-interactive run_process, run_script or run_shell is admitted for effects. Observe the existing Task/Job; do not bypass with an unscoped tool.")),
                         Err(_) => Some(("agent_task_project_scope_unknown",
                             "Project execution scope could not be verified; no operation was dispatched")),
                     },

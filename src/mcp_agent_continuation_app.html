@@ -87,7 +87,8 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
   const MAX_AUTOMATIC_MESSAGE_CHARS = 1536;
   const VISIBLE_POLL_MS = 3000;
   const HIDDEN_HEARTBEAT_MS = 15000;
-  const LIVE_ENDPOINT_RETRY_MS = 30000;  const DISPATCH_STATES = new Set(["dispatch_prepared", "dispatch_accepted", "dispatch_unknown", "continuation_consumed"]);
+  const LIVE_ENDPOINT_RETRY_MS = 30000;
+  const DISPATCH_STATES = new Set(["dispatch_prepared", "dispatch_accepted", "dispatch_unknown", "continuation_consumed"]);
   const WAIT_STATES = new Set(["waiting", "triggered", "resumed", "cancelled"]);
   let nextAppCallSequence = 1;
   let appCallPrefix = null;
@@ -909,7 +910,8 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
         if (wake.wake_id === pendingFinish.wake.wake_id
             || wake.attempt_id === pendingFinish.wake.attempt_id) return;
         pendingFinish = null;
-      }      if (wake.dispatch_observation === "dispatch_accepted" || wake.dispatch_observation === "dispatch_unknown") return;
+      }
+      if (wake.dispatch_observation === "dispatch_accepted" || wake.dispatch_observation === "dispatch_unknown") return;
       if (wake.dispatch_observation === "dispatch_prepared") {
         // A prepared Attempt without this View's pre-call marker is never resent.
         if (dispatchStarted !== wake.attempt_id) {
@@ -1103,7 +1105,7 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
 
   request("ui/initialize", {
     protocolVersion: APP_PROTOCOL,
-    appInfo: { name: "webcodex-agent-continuation-app", title: "WebCodex Agent Continuation", version: "27.0.0" },
+    appInfo: { name: "webcodex-agent-continuation-app", title: "WebCodex Agent Continuation", version: "28.0.0" },
     appCapabilities: {},
   }).then(() => {
     if (tornDown) return;

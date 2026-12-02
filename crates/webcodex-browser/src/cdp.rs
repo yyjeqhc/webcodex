@@ -1782,7 +1782,11 @@ impl BrowserBackend for CdpBackend {
             deadline,
         )
         .map_err(|mut error| {
-            if error.execution_state == crate::types::ExecutionState::OutcomeUnknown {
+            // External leases can become stale after dispatch; retain their
+            // bridge-specific recovery instead of observing a revoked lease.
+            if matches!(&self.owner, CdpOwner::Owned { .. })
+                && error.execution_state == crate::types::ExecutionState::OutcomeUnknown
+            {
                 error.recovery_action = Some("pages");
             }
             error

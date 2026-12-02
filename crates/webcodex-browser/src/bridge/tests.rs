@@ -249,16 +249,11 @@ fn bridge_loss_invalidates_old_attachment_and_does_not_replay_a_sent_effect() {
     let lease = server
         .attach(&id, Instant::now() + Duration::from_secs(2))
         .unwrap();
-    let result = lease.browser_call(
-        "Target.closeTarget",
-        json!({"targetId":"tab_123"}),
-        true,
-        Instant::now() + Duration::from_secs(2),
-    );
-    assert_eq!(
-        result.unwrap_err().execution_state,
-        crate::ExecutionState::OutcomeUnknown
-    );
+    // Exercise the same backend close path as Supervisor, not just the lease.
+    let mut backend = crate::cdp::attach_external(lease.clone());
+    let error = backend.close_page("tab_123").unwrap_err();
+    assert_eq!(error.execution_state, crate::ExecutionState::OutcomeUnknown);
+    assert_eq!(error.recovery_action, Some("browsers"));
     worker.join().unwrap();
     assert!(lease.live_process_id().is_err());
     assert!(server

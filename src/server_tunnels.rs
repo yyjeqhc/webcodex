@@ -6,6 +6,7 @@ use crate::project_entry::{
 use futures_util::{stream::FuturesUnordered, StreamExt};
 use serde::Serialize;
 use std::{
+    future::Future,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::Path,
     sync::{Arc, Mutex},
@@ -154,19 +155,120 @@ async fn stopped(stop: &mut watch::Receiver<bool>) {
     }
 }
 
+// Retry only a clean initial timeout before any successful remote poll. The
+// owned client is fully settled before the next attempt, and the existing
+// durable admission/receipt fence is acquired again by the same profile.
+const STARTUP_RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_secs(5),
+    Duration::from_secs(15),
+    Duration::from_secs(30),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProfileAttempt {
+    Finished,
+    RetryableStartupTimeout,
+}
+
+#[derive(Debug)]
+enum ProfileExit {
+    Stopped,
+    StartupTimeout,
+    Failed(String),
+}
+
+fn retryable_initial_timeout(
+    outcome: &ProfileExit,
+    clean: bool,
+    first_poll: Option<u64>,
+    uncertain_work: bool,
+) -> bool {
+    matches!(outcome, ProfileExit::StartupTimeout)
+        && clean
+        && first_poll.is_none()
+        && !uncertain_work
+}
+
+/// Returns true only when shutdown was requested between attempts. Never
+/// cancel an active attempt here: it owns its own stop-and-drain protocol.
+async fn retry_startup_attempts<F, Fut>(
+    profile_id: &str,
+    mut stop: watch::Receiver<bool>,
+    mut attempt: F,
+) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = ProfileAttempt>,
+{
+    for retry in 0..=STARTUP_RETRY_DELAYS.len() {
+        if *stop.borrow() || stop.has_changed().is_err() {
+            return true;
+        }
+        if attempt().await != ProfileAttempt::RetryableStartupTimeout {
+            return false;
+        }
+        let Some(delay) = STARTUP_RETRY_DELAYS.get(retry).copied() else {
+            return false;
+        };
+        tracing::warn!(
+            profile = %profile_id,
+            retry = retry + 1,
+            delay_secs = delay.as_secs(),
+            "Retrying clean initial Tunnel timeout before any successful remote poll"
+        );
+        tokio::select! {
+            biased;
+            _ = stopped(&mut stop) => return true,
+            _ = tokio::time::sleep(delay) => {}
+        }
+    }
+    false
+}
+
 async fn run_profile(
     index: usize,
     profile: EmbeddedTunnelProfile,
     mcp_url: String,
     status: TunnelStatus,
-    mut stop: watch::Receiver<bool>,
+    stop: watch::Receiver<bool>,
 ) {
-    if persist_status(&profile, &status, index).is_err() {
+    let attempt_stop = stop.clone();
+    let cancelled = retry_startup_attempts(&profile.profile_id, stop, || {
+        run_profile_attempt(index, &profile, &mcp_url, &status, attempt_stop.clone())
+    })
+    .await;
+    if cancelled {
+        status.update(index, |state| {
+            state.state = TunnelState::Stopped;
+            state.tunnel_ready = false;
+            state.local_mcp_ready = false;
+            state.shutdown_outcome = Some("clean");
+            state.diagnostic = None;
+        });
+        let _ = persist_status(&profile, &status, index);
+    }
+}
+
+async fn run_profile_attempt(
+    index: usize,
+    profile: &EmbeddedTunnelProfile,
+    mcp_url: &str,
+    status: &TunnelStatus,
+    mut stop: watch::Receiver<bool>,
+) -> ProfileAttempt {
+    status.update(index, |state| {
+        state.state = TunnelState::Starting;
+        state.tunnel_ready = false;
+        state.local_mcp_ready = false;
+        state.shutdown_outcome = None;
+        state.diagnostic = None;
+    });
+    if persist_status(profile, status, index).is_err() {
         status.update(index, |state| {
             state.state = TunnelState::Failed;
             state.diagnostic = Some("tunnel_health_unavailable".into());
         });
-        return;
+        return ProfileAttempt::Finished;
     }
     let failed = |code: &str| {
         status.update(index, |state| {
@@ -174,7 +276,7 @@ async fn run_profile(
             state.tunnel_ready = false;
             state.diagnostic = Some(code.to_string());
         });
-        let _ = persist_status(&profile, &status, index);
+        let _ = persist_status(profile, status, index);
     };
     let proxy = match profile.proxy.as_ref() {
         Some(proxy) => ControlPlaneProxy::Explicit(proxy.expose().to_string()),
@@ -188,7 +290,7 @@ async fn run_profile(
         Ok(binding) => binding,
         Err(_) => {
             failed("tunnel_profile_configuration");
-            return;
+            return ProfileAttempt::Finished;
         }
     };
     let probe = match reqwest::Client::builder()
@@ -201,7 +303,7 @@ async fn run_profile(
         Ok(probe) => probe,
         Err(_) => {
             failed("tunnel_probe_configuration");
-            return;
+            return ProfileAttempt::Finished;
         }
     };
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -210,11 +312,11 @@ async fn run_profile(
             biased;
             _ = stopped(&mut stop) => {
                 status.update(index, |state| { state.state = TunnelState::Stopped; state.shutdown_outcome = Some("clean"); });
-                let _ = persist_status(&profile, &status, index);
-                return;
+                let _ = persist_status(profile, status, index);
+                return ProfileAttempt::Finished;
             }
-            ready = probe_local_mcp(&probe, &mcp_url, profile.local_token.expose()) => if ready { break; },
-            _ = tokio::time::sleep_until(deadline) => { failed("local_mcp_unavailable"); return; }
+            ready = probe_local_mcp(&probe, mcp_url, profile.local_token.expose()) => if ready { break; },
+            _ = tokio::time::sleep_until(deadline) => { failed("local_mcp_unavailable"); return ProfileAttempt::Finished; }
         }
         tokio::select! {
             _ = stopped(&mut stop) => continue,
@@ -222,19 +324,19 @@ async fn run_profile(
         }
         if Instant::now() >= deadline {
             failed("local_mcp_unavailable");
-            return;
+            return ProfileAttempt::Finished;
         }
     }
     let mut tunnel = match OpenAiTunnel::launch(
         &binding,
-        &mcp_url,
+        mcp_url,
         profile.local_token.expose(),
         OpenAiTunnelRecovery::Durable,
     ) {
         Ok(tunnel) => tunnel,
         Err(error) => {
             failed(&error.code);
-            return;
+            return ProfileAttempt::Finished;
         }
     };
     let health = tunnel.health();
@@ -244,14 +346,14 @@ async fn run_profile(
     let outcome = loop {
         tokio::select! {
             biased;
-            _ = stopped(&mut stop) => break None,
-            result = tunnel.wait_for_exit() => break Some(result.err().map(|error| error.code.to_owned()).unwrap_or_else(|| "tunnel_unexpected_exit".into())),
-            _ = tokio::time::sleep_until(deadline), if !reached_ready => break Some("tunnel_startup_timeout".into()),
+            _ = stopped(&mut stop) => break ProfileExit::Stopped,
+            result = tunnel.wait_for_exit() => break ProfileExit::Failed(result.err().map(|error| error.code.to_owned()).unwrap_or_else(|| "tunnel_unexpected_exit".into())),
+            _ = tokio::time::sleep_until(deadline), if !reached_ready => break ProfileExit::StartupTimeout,
             _ = tick.tick() => {
                 let local = tokio::select! {
                     biased;
-                    _ = stopped(&mut stop) => break None,
-                    ready = probe_local_mcp(&probe, &mcp_url, profile.local_token.expose()) => ready,
+                    _ = stopped(&mut stop) => break ProfileExit::Stopped,
+                    ready = probe_local_mcp(&probe, mcp_url, profile.local_token.expose()) => ready,
                 };
                 let ready = health.is_ready();
                 reached_ready |= ready && local;
@@ -259,7 +361,7 @@ async fn run_profile(
                     state.state = if reached_ready { TunnelState::Running } else { TunnelState::Starting };
                     state.tunnel_ready = ready; state.local_mcp_ready = local;
                 });
-                persist_heartbeat(&profile, &status, index);
+                persist_heartbeat(profile, status, index);
             }
         }
     };
@@ -267,10 +369,24 @@ async fn run_profile(
         state.state = TunnelState::Draining;
         state.tunnel_ready = false;
     });
-    let _ = persist_status(&profile, &status, index);
+    let _ = persist_status(profile, status, index);
     let clean = tunnel.stop_with_outcome().await.is_ok();
+    // Sample after the owned task settles: a successful poll can race the
+    // deadline. A clean stop alone is not sufficient to retry that case.
+    let retryable = retryable_initial_timeout(
+        &outcome,
+        clean,
+        health.initial_poll_ms(),
+        health.has_uncertain_work(),
+    );
+    let stopped_cleanly = clean && matches!(outcome, ProfileExit::Stopped);
+    let diagnostic = match outcome {
+        ProfileExit::Stopped => None,
+        ProfileExit::StartupTimeout => Some("tunnel_startup_timeout".into()),
+        ProfileExit::Failed(code) => Some(code),
+    };
     status.update(index, |state| {
-        state.state = if clean && outcome.is_none() {
+        state.state = if stopped_cleanly {
             TunnelState::Stopped
         } else {
             TunnelState::Failed
@@ -278,10 +394,16 @@ async fn run_profile(
         state.tunnel_ready = false;
         state.local_mcp_ready = false;
         state.shutdown_outcome = Some(if clean { "clean" } else { "uncertain" });
-        state.diagnostic = outcome.or_else(|| (!clean).then(|| "tunnel_restart_uncertain".into()));
+        state.diagnostic =
+            diagnostic.or_else(|| (!clean).then(|| "tunnel_restart_uncertain".into()));
     });
-    let _ = persist_status(&profile, &status, index);
+    let _ = persist_status(profile, status, index);
     tracing::info!(profile = %profile.profile_id, clean_shutdown = clean, "Server-owned Tunnel stopped");
+    if retryable {
+        ProfileAttempt::RetryableStartupTimeout
+    } else {
+        ProfileAttempt::Finished
+    }
 }
 
 fn persist_status(

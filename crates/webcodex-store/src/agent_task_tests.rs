@@ -5386,15 +5386,25 @@ fn endpoint_continuation_consumed_wake_stays_consumed_after_task_completion_but_
 
 #[test]
 fn expired_uncertain_task_wake_fences_old_token_and_allows_new_host_takeover() {
-    assert_expired_unconsumed_task_wake_recovery(false);
+    assert_expired_unconsumed_task_wake_recovery(false, false);
 }
 
 #[test]
 fn expired_accepted_task_wake_without_turn_receipt_allows_new_host_takeover() {
-    assert_expired_unconsumed_task_wake_recovery(true);
+    assert_expired_unconsumed_task_wake_recovery(true, false);
 }
 
-fn assert_expired_unconsumed_task_wake_recovery(accepted: bool) {
+#[test]
+fn watchdog_recovers_expired_unknown_task_wake_without_host_acquire() {
+    assert_expired_unconsumed_task_wake_recovery(false, true);
+}
+
+#[test]
+fn watchdog_recovers_expired_accepted_task_wake_without_host_acquire() {
+    assert_expired_unconsumed_task_wake_recovery(true, true);
+}
+
+fn assert_expired_unconsumed_task_wake_recovery(accepted: bool, watchdog: bool) {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("expired-unconsumed-task-wake.db");
     let db = Database::open(&path).unwrap();
@@ -5482,8 +5492,12 @@ fn assert_expired_unconsumed_task_wake_recovery(accepted: bool) {
     }).unwrap().goal.summary.goal_id;
     db.associate_goal_agent_task(&owner,&goal,&fixture.task_id,"unknown-task-recovery-goal-link").unwrap();
     let observed=db.execution_progress_page(wall_now_ms(),None).unwrap().observations.pop().unwrap();
-    assert!(db.recover_unconsumed_goal_attempt(&observed,wall_now_ms()).unwrap().is_none(),
-        "Watchdog must not bypass existing post-dispatch retirement");
+    // Even an expired source lease cannot bypass the Host grace window.
+    db.conn_for_tests().execute("UPDATE wc_agent_wakes SET updated_at_unix_ms=?2 WHERE wake_id=?1",
+        rusqlite::params![fixture.wake_id,wall_now_ms()]).unwrap();
+    assert!(db.recover_unconsumed_goal_attempt(&observed,wall_now_ms()).unwrap().is_none());
+    db.conn_for_tests().execute("UPDATE wc_agent_wakes SET updated_at_unix_ms=?2 WHERE wake_id=?1",
+        rusqlite::params![fixture.wake_id,stale_at]).unwrap();
     // The read-only Host bootstrap must stop showing the obsolete Wake even
     // before the canonical claim path performs transactional retirement.
     assert!(db
@@ -5510,6 +5524,20 @@ fn assert_expired_unconsumed_task_wake_recovery(accepted: bool) {
         .unwrap()
         .wake
         .is_none());
+    if watchdog {
+        let recovered=db.recover_unconsumed_goal_attempt(&observed,wall_now_ms()).unwrap();
+        assert_eq!(recovered,Some(fixture.assignee.clone()));
+        assert_eq!(db.agent_wake(&fixture.wake_id).unwrap().unwrap().state,AgentWakeState::Retired);
+        assert!(db.consume_agent_wake(&owner,&fixture.assignee,&fixture.endpoint_id,
+            fixture.endpoint_controller_generation,&fixture.wake_id,&fixture.consume_token).is_err());
+        assert!(db.recover_unconsumed_goal_attempt(&observed,wall_now_ms()).unwrap().is_none());
+        let task=db.read_agent_task(&owner,&fixture.task_id).unwrap();
+        assert_eq!(task.summary.latest_attempt.unwrap().attempt_number,2);
+        let claim=db.claim_next_agent_wake(&owner,&fixture.assignee,&fixture.endpoint_id,
+            fixture.endpoint_controller_generation,"mcp_app").unwrap().expect("successor Wake");
+        assert_ne!(claim.wake.wake_id,fixture.wake_id);
+        return;
+    }
     assert!(db
         .claim_next_agent_wake(
             &owner,

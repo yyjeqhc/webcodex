@@ -44,7 +44,7 @@ pub(crate) const STALE_INBOX_DELIVERY_UNKNOWN_MS: i64 = 15 * 60_000;
 // A Task Wake needs both a bounded Host scheduling window and an expired
 // exact source Attempt before an unconsumed dispatch may be retired. Host
 // acceptance alone does not prove that a model turn took over the work.
-pub(crate) const STALE_TASK_DELIVERY_UNKNOWN_MS: i64 = 15 * 60_000;
+pub(crate) const STALE_TASK_DELIVERY_UNKNOWN_MS: i64 = AGENT_TASK_ENDPOINT_DISPATCH_GRACE_MS;
 const MAX_ADAPTER_KIND_CHARS: usize = 64;
 const WAKE_TRIGGER_INBOX_CHANGED: &str = "inbox_changed";
 pub(crate) const WAKE_TRIGGER_AGENT_TASK_ATTEMPT: &str = "agent_task_attempt";
@@ -556,7 +556,7 @@ impl Database {
         release_expired_claims_for_agent(&transaction, agent_id, now)?;
         retire_stale_agent_task_wakes_for_agent(&transaction, agent_id, now)?;
         retire_stale_unconsumed_attention_wakes_for_agent(&transaction, agent_id, now)?;
-        retire_stale_unconsumed_task_wakes_for_agent(&transaction, agent_id, now)?;
+        retire_stale_unconsumed_task_wakes_for_agent(&transaction, agent_id, None, now)?;
         retire_stale_unconsumed_inbox_wakes_for_agent(&transaction, agent_id, now)?;
         let blocked: bool = transaction
             .query_row(
@@ -2211,9 +2211,10 @@ fn agent_task_wake_source_terminal(
     .map_err(store_error)
 }
 
-fn retire_stale_unconsumed_task_wakes_for_agent(
+pub(crate) fn retire_stale_unconsumed_task_wakes_for_agent(
     transaction: &Transaction<'_>,
     agent_id: &str,
+    exact_wake_id: Option<&str>,
     now: i64,
 ) -> Result<(), CommunicationStoreError> {
     let cutoff = now.saturating_sub(STALE_TASK_DELIVERY_UNKNOWN_MS);
@@ -2224,11 +2225,12 @@ fn retire_stale_unconsumed_task_wakes_for_agent(
                  JOIN wc_agent_task_attempts a ON a.attempt_id = w.source_task_attempt_id
                  WHERE w.target_agent_id = ?1 AND w.trigger_kind = 'agent_task_attempt'
                    AND w.state IN ('delivered', 'delivery_unknown') AND w.updated_at_unix_ms <= ?2
-                   AND (a.state != 'active' OR a.lease_expires_at_unix_ms <= ?3)",
+                   AND (a.state != 'active' OR a.lease_expires_at_unix_ms <= ?3)
+                   AND (?4 IS NULL OR w.wake_id = ?4)",
             )
             .map_err(store_error)?;
         let rows = statement
-            .query_map(params![agent_id, cutoff, now], |row| {
+            .query_map(params![agent_id, cutoff, now, exact_wake_id], |row| {
                 row.get::<_, String>(0)
             })
             .map_err(store_error)?

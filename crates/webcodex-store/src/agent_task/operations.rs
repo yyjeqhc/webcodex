@@ -1053,8 +1053,8 @@ impl Database {
 
     /// Watchdog recovery of an expired unbound Attempt or never-consumed, unpinned Goal Wake.
     /// Reuse the canonical Attempt/Wake transaction. This is not authority to
-    /// replace a consumed model turn or to retire an uncertain Host dispatch.
-    /// The Host polling path owns post-dispatch retirement and its grace period.
+    /// replace a consumed model turn. For an abandoned dispatch, reuse the
+    /// canonical retirement rule after both the Host grace and lease expire.
     pub fn recover_unconsumed_goal_attempt(
         &self, observed: &crate::ExecutionProgressObservation, now: i64,
     ) -> Result<Option<String>, CommunicationStoreError> {
@@ -1063,8 +1063,8 @@ impl Database {
         // Recheck the exact observed generation and Goal owner/controller in
         // the writer transaction. A concurrent consume, reassignment, Goal
         // completion or manual replacement invalidates the observation.
-        let binding: Option<(String,String,String)> = tx.query_row(
-            "SELECT t.owner_principal_kind,t.owner_principal_digest,t.assignee_agent_id
+        let binding: Option<(String,String,String,Option<String>)> = tx.query_row(
+            "SELECT t.owner_principal_kind,t.owner_principal_digest,t.assignee_agent_id,w.wake_id
              FROM wc_goals g
              JOIN wc_goal_correlations c ON c.goal_id=g.goal_id AND c.kind='agent_task'
              JOIN wc_agent_tasks t ON t.task_id=c.reference_id
@@ -1086,7 +1086,9 @@ impl Database {
                AND ((x.attempt_id IS NULL AND NOT EXISTS (
                        SELECT 1 FROM wc_agent_wakes prior WHERE prior.source_task_attempt_id=a.attempt_id))
                     OR (x.pinned_endpoint_id IS NULL AND w.trigger_kind='agent_task_attempt'
-                        AND w.state IN ('pending','claimed','retired') AND w.consumed_at_unix_ms IS NULL
+                        AND (w.state IN ('pending','claimed','retired')
+                            OR (w.state IN ('delivered','delivery_unknown') AND w.updated_at_unix_ms<=?7))
+                        AND w.consumed_at_unix_ms IS NULL
                         AND NOT EXISTS (SELECT 1 FROM wc_agent_wake_attempts wa
                             WHERE wa.wake_id=w.wake_id AND wa.consumed_at_unix_ms IS NOT NULL)))
                AND NOT EXISTS (SELECT 1 FROM wc_agent_wakes other
@@ -1097,10 +1099,17 @@ impl Database {
                    WHERE e.agent_id=i.agent_id AND e.controller_generation=i.current_controller_generation
                      AND e.lifecycle='attached' AND e.wake_capable=1 AND e.lease_expires_at_unix_ms>?5)",
             params![observed.goal_id, observed.task_id, observed.attempt_id,
-                observed.attempt_controller_generation,now,observed.project_id],
-            |row|Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+                observed.attempt_controller_generation,now,observed.project_id,
+                now.saturating_sub(super::agent_wake::STALE_TASK_DELIVERY_UNKNOWN_MS)],
+            |row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
         ).optional().map_err(store_error)?;
-        let Some((kind,digest,agent))=binding else {return Ok(None);};
+        let Some((kind,digest,agent,wake_id))=binding else {return Ok(None);};
+        // Retire the exact abandoned dispatch even when a View stops acquiring
+        // after its read-only projection hides the expired Wake.
+        if let Some(wake_id)=wake_id.as_deref() {
+            super::agent_wake::retire_stale_unconsumed_task_wakes_for_agent(
+                &tx,&agent,Some(wake_id),now)?;
+        }
         let principal=CommunicationPrincipal{kind,digest};
         let mut task=load_owned_task(&tx,&principal,&observed.task_id,now)?;
         materialize_expired_latest_attempt(&tx,&mut task,now)?;

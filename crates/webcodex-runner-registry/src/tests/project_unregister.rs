@@ -245,6 +245,33 @@ async fn goal_project_quiescence_requires_live_inventory_and_no_pending_or_activ
     registry.upsert_runner_project_for_instance("oe", "goal-fence", registered).await.unwrap();
     assert!(check().await);
     assert!(!registry.with_goal_project_quiescence(Some(&foreign), project, |quiet| quiet).await);
+    // Another Project's exact admitted Job and pending start must not block this
+    // Goal on the shared Runner. Unknown/missing attribution remains blocking.
+    let other = "agent:oe:other";
+    let mut registered_other = project_summary("other", "/other-fixture");
+    registered_other.registration_incarnation = Some(uuid::Uuid::new_v4().to_string());
+    registry.upsert_runner_project_for_instance("oe", "goal-fence", registered_other).await.unwrap();
+    let mut other_request = shell_job_start_request("oe", "echo other", Some(60));
+    other_request.context.project_id = Some(other.into());
+    let other_job = registry.start_job(other_request, "alice".into(), None, None).await.unwrap();
+    assert!(check().await, "exact unrelated Project work must not block handoff");
+    let other_request_id = {
+        let mut inner = registry.inner.lock().await;
+        let job = inner.jobs_by_id.get_mut(&other_job.job_id).unwrap();
+        let id = job.request_id.clone().unwrap();
+        job.project_id = None;
+        id
+    };
+    assert!(!check().await, "missing Project attribution fails closed");
+    {
+        let mut inner = registry.inner.lock().await;
+        let job = inner.jobs_by_id.get_mut(&other_job.job_id).unwrap();
+        job.project_id = Some(other.into());
+        job.lifecycle = crate::state::JobLifecycleState::Completed;
+        inner.pending_by_id.remove(&other_request_id).unwrap();
+    }
+    assert!(check().await);
+
     let mut request = shell_job_start_request("oe", "echo fixture", Some(60));
     request.context.project_id = Some(project.into());
     let job = registry.start_job(request, "alice".into(), None, None).await.unwrap();

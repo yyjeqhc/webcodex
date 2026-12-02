@@ -740,6 +740,57 @@ impl ToolRuntime {
         }
     }
 
+    /// Final checkpoint is an explicit yield, not a guess from idle telemetry.
+    pub(crate) async fn checkpoint_goal_with_handoff(
+        &self,
+        auth: Option<&AuthContext>,
+        goal_id: String,
+        expected_revision: i64,
+        checkpoint: GoalCheckpoint,
+        idempotency_key: String,
+        attempt_ref: String,
+    ) -> ToolResult {
+        let principal = match goal_principal(auth) {
+            Ok(principal) => principal,
+            Err(result) => return result,
+        };
+        let Some(db) = self.communication_db.as_ref() else {
+            return goal_store_unavailable();
+        };
+        let Some(index) = super::agent_task::parse_agent_task_attempt_ref(&attempt_ref) else {
+            return ToolResult::err("Invalid final checkpoint Attempt selector");
+        };
+        let reference = match db.lookup_agent_task_attempt_reference(&principal, index) {
+            Ok(Some(reference)) => reference,
+            _ => return ToolResult::err("Final checkpoint requires an owned Attempt selector"),
+        };
+        let task = match db.read_agent_task(&principal, &reference.task_id) {
+            Ok(task) => task,
+            Err(_) => return ToolResult::err("Final checkpoint Task unavailable"),
+        };
+        let Some(project) = task.summary.referenced_project_id.as_deref() else {
+            return ToolResult::err("Final checkpoint requires an exact Task Project");
+        };
+        let Some(auth) = auth else {
+            return ToolResult::err("Final checkpoint requires Project authorization");
+        };
+        if !self.exact_project_visible_to_auth(auth, project).await {
+            return ToolResult::err("Final checkpoint requires Project authorization");
+        }
+        let jobs = self.runner_registry.count_watchdog_active_project_jobs(&[project]).await;
+        let jobs_quiescent = jobs.get(project).copied() == Some(0);
+        match db.checkpoint_goal_and_handoff(&principal, &goal_id, expected_revision,
+            checkpoint, &idempotency_key, &reference, jobs_quiescent) {
+            Ok(result) => {
+                if let Some(controller) = self.agent_continuations.as_ref() {
+                    controller.schedule_agent(&reference.assignee_agent_id);
+                }
+                serialized_goal_success(result)
+            }
+            Err(error) => goal_error(error, RecoveryKind::Reconcile),
+        }
+    }
+
     pub(crate) fn revise_goal_plan(
         &self,
         auth: Option<&AuthContext>,

@@ -2050,6 +2050,10 @@ pub enum ToolCall {
         #[serde(default)]
         #[schemars(regex(pattern = "^[A-Za-z0-9_-]{1,32}$"))]
         current_step_id: Option<String>,
+        /// Exact consumed Attempt selector. Set only on the final checkpoint after all Jobs and uncertain effects are reconciled. Queues one successor atomically; stop old-turn work after success.
+        #[serde(default)]
+        #[schemars(regex(pattern = "^~ta[1-9][0-9]{0,18}$"))]
+        handoff_attempt_ref: Option<String>,
         /// Required bounded recovery point; additionally limited to 2048 UTF-8 bytes.
         #[schemars(length(min = 1, max = 2048))]
         summary: String,

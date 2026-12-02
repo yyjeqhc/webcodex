@@ -25,7 +25,7 @@ fn format_agent_task_attempt_ref(index: u64) -> String {
     format!("{AGENT_TASK_ATTEMPT_REF_PREFIX}{index}")
 }
 
-fn parse_agent_task_attempt_ref(raw: &str) -> Option<u64> {
+pub(super) fn parse_agent_task_attempt_ref(raw: &str) -> Option<u64> {
     let digits = raw.strip_prefix(AGENT_TASK_ATTEMPT_REF_PREFIX)?;
     if digits.is_empty()
         || digits.len() > 19

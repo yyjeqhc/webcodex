@@ -82,6 +82,21 @@ The c37c6810 production run observed three completed real turns (Attempts
 10–12), then an unconsumed dispatch and automatic successor Endpoint and
 Attempts. Nine uninterrupted rounds and failure-to-consume recovery are
 not established. The v30 candidate also rearms the bounded restart-rebind budget only after a separately verified healthy heartbeat, and resets the per-binding attempt budget when process-local binding is lost. Repeated restart tests are not proof of Host turn creation; treat v30 as a candidate until actual consumption.
+The final `checkpoint_goal` can now include the exact
+`handoff_attempt_ref` after all Jobs finish and uncertain effects are reconciled.
+The Server reauthorizes the Task Project and Goal controller correlation, then
+commits the checkpoint, predecessor fence revocation, sole successor Attempt,
+and pending Wake in the same SQLite transaction. Ordinary checkpoints omit
+the selector and never yield. Exact replay remains inert even if the successor
+has active Jobs. Failed validation or transaction rollback changes neither
+Goal nor Task. The existing handoff grace and native Watchdog are retained;
+this is an explicit final-checkpoint signal, not an inference of Host turn
+completion from idle telemetry. The current MCP Host has no authoritative
+turn-end callback; a vanished consumed turn without final-checkpoint intent
+remains diagnostic until its recovery authority is established. A queued
+successor is not proof of a new Host turn. Test recovery across reopens and
+independent production Wakes separately.
+
 If an old finish acknowledgement keeps failing, only acquisition of an exact
 distinct successor releases the local pending finish; a read projection or
 empty acquisition is insufficient. An optional closed `host_issue` observation accompanies `delivery_unknown` finish requests (not accepted dispatches); it survives finish retries and is available to the existing typed audit projection and authorized Server warning logs. No raw Host error, message, or token is sent for diagnosis. It does not authorize redispatch or prove new-turn creation; legacy carriers may omit the field. Trigger test

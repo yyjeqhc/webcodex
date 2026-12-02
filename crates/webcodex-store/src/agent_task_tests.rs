@@ -3334,6 +3334,7 @@ fn endpoint_continuation_start_is_endpoint_independent_replay_safe_and_payload_f
         "same assignee/fence/generation",
         "complete_agent_task_attempt",
         "start_agent_task_endpoint_continuation",
+        "checkpoint_goal(handoff_attempt_ref=attempt_ref)",
         "handoff=true",
         "heartbeat_agent_task_attempt",
         "active-turn proof",
@@ -3702,6 +3703,91 @@ fn endpoint_dispatch_grace_expiry_requires_explicit_new_attempt() {
         grace_expiry + 1,
     );
     assert_eq!(successor.attempt.attempt_number, 2);
+}
+
+#[test]
+fn final_goal_checkpoint_atomically_yields_and_replays_after_reopen() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("goal-final-checkpoint.db");
+    let db = Database::open(&path).unwrap();
+    let owner = principal('3');
+    let fixture = dispatched_endpoint_takeover_fixture(&db, &owner, "final-checkpoint", wall_now_ms());
+    let goal = db.create_goal(&owner, NewGoal {
+        title: "Continue Goal".into(), objective: "Resume after checkpoint".into(),
+        controller_agent_id: Some(fixture.assignee.clone()),
+        completion_conditions: vec![], steps: vec![],
+        idempotency_key: "final-goal".into(),
+    }).unwrap().goal.summary.goal_id;
+    let linked = db.associate_goal_agent_task(&owner, &goal, &fixture.task_id, "final-link").unwrap();
+    let revision = linked.goal.summary.revision;
+    let reference = db.get_or_create_agent_task_attempt_reference(&owner, &fixture.task_id,
+        &fixture.task_attempt_id, &fixture.assignee, &fixture.task_attempt_fence,
+        fixture.task_attempt_controller_generation, wall_now_ms()).unwrap();
+    let checkpoint = crate::GoalCheckpoint { completed_step_ids: vec![], current_step_id: None,
+        summary: "Durable recovery point".into() };
+    let close = |db: &Database, rev, key| db.checkpoint_goal_and_handoff(
+        &owner, &goal, rev, checkpoint.clone(), key, &reference, true);
+
+    // A delivered but not consumed Wake cannot yield.
+    assert_eq!(close(&db, revision, "close").unwrap_err().code(), "agent_task_handoff_not_consumed");
+    assert_eq!(db.read_goal(&owner, &goal).unwrap().summary.revision, revision);
+    db.consume_agent_wake(&owner, &fixture.assignee, &fixture.endpoint_id,
+        fixture.endpoint_controller_generation, &fixture.wake_id, &fixture.consume_token).unwrap();
+    let foreign_goal = db.create_goal(&owner, NewGoal {
+        title: "Unrelated".into(), objective: "Not this task".into(),
+        controller_agent_id: Some(fixture.assignee.clone()), completion_conditions: vec![], steps: vec![],
+        idempotency_key: "unrelated-final-goal".into(),
+    }).unwrap().goal;
+    assert_eq!(db.checkpoint_goal_and_handoff(&owner, &foreign_goal.summary.goal_id,
+        foreign_goal.summary.revision, checkpoint.clone(), "foreign-close", &reference, true)
+        .unwrap_err().code(), "goal_handoff_mismatch");
+    assert_eq!(close(&db, revision + 1, "wrong-revision").unwrap_err().code(), "goal_revision_changed");
+
+    assert_eq!(db.checkpoint_goal_and_handoff(&owner, &goal, revision,
+        checkpoint.clone(), "busy-close", &reference, false).unwrap_err().code(), "goal_handoff_jobs_active");
+    assert_eq!(db.read_goal(&owner, &goal).unwrap().summary.revision, revision);
+    // A failure AFTER successor insertion must roll back both the checkpoint
+    // and successor, including the predecessor fence and keyed replay row.
+    db.conn_for_tests().execute_batch("CREATE TRIGGER reject_goal_checkpoint BEFORE UPDATE OF plan_json ON wc_goals
+        BEGIN SELECT RAISE(ABORT, 'injected checkpoint commit failure'); END;").unwrap();
+    assert!(close(&db, revision, "close").is_err());
+    assert_eq!(db.read_goal(&owner, &goal).unwrap().summary.revision, revision);
+    assert_eq!(db.read_agent_task(&owner, &fixture.task_id).unwrap().summary.latest_attempt.unwrap().attempt_id,
+        fixture.task_attempt_id);
+    assert_eq!(db.conn_for_tests().query_row("SELECT count(*) FROM wc_agent_task_attempts WHERE task_id=?1",
+        [&fixture.task_id], |r| r.get::<_, i64>(0)).unwrap(), 1);
+    db.conn_for_tests().execute_batch("DROP TRIGGER reject_goal_checkpoint").unwrap();
+
+    // Ordinary progress remains ordinary; the final checkpoint is the one
+    // intentional yield. Both use the existing Goal revision contract.
+    let ordinary = db.checkpoint_goal(&owner, &goal, revision, checkpoint.clone(), "progress").unwrap();
+    let revision = ordinary.goal.summary.revision;
+    assert_eq!(db.read_agent_task(&owner, &fixture.task_id).unwrap().summary.latest_attempt.unwrap().attempt_id,
+        fixture.task_attempt_id);
+    let final_checkpoint = close(&db, revision, "close").unwrap();
+    assert_eq!(final_checkpoint.goal.summary.revision, revision + 1);
+    let successor = db.read_agent_task(&owner, &fixture.task_id).unwrap().summary.latest_attempt.unwrap();
+    assert_eq!(successor.attempt_number, 2);
+    assert_ne!(successor.attempt_id, fixture.task_attempt_id);
+    let next = db.execution_progress_page(wall_now_ms(), None).unwrap().observations
+        .into_iter().find(|o| o.goal_id == goal).unwrap();
+    assert_eq!(next.attempt_id, successor.attempt_id);
+    assert_eq!(next.state, crate::ExecutionProgressState::AwaitingHost);
+    assert_eq!(db.agent_wake(&fixture.wake_id).unwrap().unwrap().state, AgentWakeState::Consumed);
+    drop(db);
+    let db = Database::open(&path).unwrap();
+    let replay = close(&db, revision, "close").unwrap();
+    assert!(replay.replayed && !replay.state_changed);
+    assert_eq!(replay.goal.summary.revision, revision + 1);
+    let busy_replay = db.checkpoint_goal_and_handoff(&owner, &goal, revision,
+        checkpoint.clone(), "close", &reference, false).unwrap();
+    assert!(busy_replay.replayed && !busy_replay.state_changed);
+    assert_eq!(close(&db, revision + 1, "stale-predecessor").unwrap_err().code(), "goal_handoff_stale");
+    assert_eq!(db.read_goal(&owner, &goal).unwrap().summary.revision, revision + 1);
+    assert_eq!(db.read_agent_task(&owner, &fixture.task_id).unwrap().summary.latest_attempt.unwrap().attempt_id,
+        successor.attempt_id);
+    assert_eq!(db.conn_for_tests().query_row("SELECT count(*) FROM wc_agent_task_attempts WHERE task_id=?1",
+        [&fixture.task_id], |r| r.get::<_, i64>(0)).unwrap(), 2);
 }
 
 #[test]

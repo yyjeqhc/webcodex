@@ -214,7 +214,7 @@ pub(super) const DEFINITIONS: &[ToolDefinition] = &[
                 Some(COMMUNICATION_MANAGE),
                 false,
             ),
-            "Checkpoint one exact owned active Goal at a recovery-worthy milestone. Atomically complete selected stable step ids, optionally select one current step, and record a bounded summary using the exact revision and idempotency key. The whole batch validates before mutation; completed steps never regress, at most one step is in_progress, and each new checkpoint increments revision once. Exact replay is read-only; changed replay conflicts. Terminal Goals are immutable. This is progress truth, not effect replay, execution authority, or a routine read_session_handoff requirement.",
+            "Checkpoint one exact owned active Goal at a recovery-worthy milestone. Atomically complete selected stable step ids, optionally select one current step, and record a bounded summary using the exact revision and idempotency key. The whole batch validates before mutation; completed steps never regress, at most one step is in_progress, and each new checkpoint increments revision once. Exact replay is read-only; changed replay conflicts. Terminal Goals are immutable. Ordinary checkpoints record progress only. For the final checkpoint of an ongoing consumed Goal turn, after all Jobs finish and uncertain effects are reconciled, supply the exact handoff_attempt_ref. The Server atomically checkpoints and queues one fenced successor; stop old-turn work after success. Never use it on intermediate checkpoints or infer Host turn end from silence.",
         ),
         COMMUNICATION_MANAGE_SCOPES,
     ).with_individual_host_review(175),

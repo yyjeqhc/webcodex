@@ -1135,15 +1135,29 @@ impl Database {
         authority: AttemptAuthority<'_>,
         now: i64,
     ) -> Result<AgentTaskEndpointExecutionMutation, CommunicationStoreError> {
-        const OP: &str = "handoff_agent_task_endpoint_continuation";
-        let task_id = authority.task_id;
-        let source_attempt_id = authority.attempt_id;
-        let request_hash = task_request_hash(&authority.identity_json());
         let mut conn = self.lock_connection(crate::StoreDomain::AgentTask);
         let transaction = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(store_error)?;
-        let task = load_owned_task(&transaction, principal, task_id, now)?;
+        let result = Self::handoff_agent_task_endpoint_in_transaction(
+            &transaction, principal, authority, now,
+        )?;
+        transaction.commit().map_err(store_error)?;
+        Ok(result)
+    }
+
+    // One canonical handoff transition, also used by Goal checkpoint closeout.
+    pub(crate) fn handoff_agent_task_endpoint_in_transaction(
+        transaction: &Transaction<'_>,
+        principal: &CommunicationPrincipal,
+        authority: AttemptAuthority<'_>,
+        now: i64,
+    ) -> Result<AgentTaskEndpointExecutionMutation, CommunicationStoreError> {
+        const OP: &str = "handoff_agent_task_endpoint_continuation";
+        let task_id = authority.task_id;
+        let source_attempt_id = authority.attempt_id;
+        let request_hash = task_request_hash(&authority.identity_json());
+        let task = load_owned_task(transaction, principal, task_id, now)?;
         // The predecessor is the idempotency key. Replaying a lost response can
         // only return that predecessor's original successor, never another turn.
         if let Some(successor_id) = lookup_idempotent_resource(
@@ -1161,7 +1175,6 @@ impl Database {
                             "Handoff successor execution is missing",
                         )
                     })?;
-            transaction.commit().map_err(store_error)?;
             return Ok(AgentTaskEndpointExecutionMutation {
                 execution,
                 replayed: true,
@@ -1235,7 +1248,6 @@ impl Database {
             &successor_id,
             now,
         )?;
-        transaction.commit().map_err(store_error)?;
         Ok(result)
     }
 

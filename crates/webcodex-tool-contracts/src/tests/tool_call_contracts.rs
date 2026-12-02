@@ -127,6 +127,7 @@ fn start_agent_task_endpoint_continuation_parses_ref_or_explicit_tuple() {
             assignee_agent_id: None,
             attempt_fence: None,
             attempt_controller_generation: None,
+            handoff: None,
         } if selector == "~ta1"
     ));
     let by_tuple = ToolCall::from_tool_name(
@@ -149,6 +150,18 @@ fn start_agent_task_endpoint_continuation_parses_ref_or_explicit_tuple() {
             assignee_agent_id: Some(_),
             attempt_fence: Some(_),
             attempt_controller_generation: Some(1),
+            handoff: None,
+        }
+    ));
+    assert!(matches!(
+        ToolCall::from_tool_name(
+            "start_agent_task_endpoint_continuation",
+            json!({"attempt_ref":"~ta1", "handoff":true})
+        )
+        .unwrap(),
+        ToolCall::StartAgentTaskEndpointContinuation {
+            handoff: Some(true),
+            ..
         }
     ));
     assert!(ToolCall::from_tool_name(

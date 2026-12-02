@@ -604,6 +604,7 @@ pub(super) fn typed_agent_task_request_audit(
                 "attempt_id",
                 "assignee_agent_id",
                 "attempt_controller_generation",
+                "handoff",
             ] {
                 if let Some(value) = obj.get(key).filter(|value| !value.is_null()) {
                     out.insert((*key).to_string(), value.clone());

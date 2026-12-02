@@ -2893,6 +2893,73 @@ fn mcp_app_dispatch_grace_then_consume_promotes_and_polling_never_slides() {
             "MCP App state/Endpoint heartbeat must never slide the TaskAttempt active-turn lease"
         );
     }
+    // The consumed turn explicitly hands off only after its work is finished.
+    let task_id = resume_field(&automatic_message, "task_id");
+    let current = fixture.runtime.read_agent_task(None, task_id.clone());
+    let current_ref = current.output["task"]["summary"]["attempt_ref"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let handoff = || {
+        fixture
+            .runtime
+            .start_agent_task_endpoint_continuation_with_selector(
+                None,
+                Some(current_ref.clone()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                true,
+            )
+    };
+    let next = handoff();
+    assert!(next.success, "{:?}", next.output);
+    assert_eq!(next.output["execution"]["wake_state"], "pending");
+    let next_wake = next.output["execution"]["wake_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let replay = handoff();
+    assert!(replay.success, "{:?}", replay.output);
+    assert_eq!(replay.output["replayed"], true);
+    assert_eq!(replay.output["execution"]["wake_id"], next_wake);
+    let acquired = acquire_mcp_app(
+        &fixture.runtime,
+        &fixture.receiver,
+        &fixture.receiver_endpoint,
+        fixture.receiver_generation,
+        &binding,
+    );
+    assert_eq!(acquired["wake"]["wake_id"], next_wake);
+    let wake_attempt_id = acquired["wake"]["attempt_id"].as_str().unwrap();
+    let (_, successor_message) = prepare_mcp_app(
+        &fixture.runtime,
+        &fixture.receiver,
+        &fixture.receiver_endpoint,
+        fixture.receiver_generation,
+        &binding,
+        &next_wake,
+        wake_attempt_id,
+    );
+    assert!(successor_message.contains("handoff=true"));
+    assert!(successor_message.chars().count() <= 1536);
+    let consumed = fixture.runtime.consume_agent_wake(
+        None,
+        fixture.receiver.clone(),
+        fixture.receiver_endpoint.clone(),
+        fixture.receiver_generation,
+        next_wake,
+        resume_field(&successor_message, "consume_token"),
+    );
+    assert!(consumed.success, "{:?}", consumed.output);
+    let current = fixture.runtime.read_agent_task(None, task_id);
+    assert_eq!(
+        current.output["task"]["summary"]["latest_attempt"]["attempt_number"],
+        2
+    );
+    assert_eq!(current.output["task"]["summary"]["state"], "active");
 }
 
 #[test]

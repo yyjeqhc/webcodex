@@ -1030,6 +1030,7 @@ impl ToolCallAuditProjection for ToolCall {
                 assignee_agent_id,
                 attempt_fence,
                 attempt_controller_generation,
+                handoff,
             } => typed_agent_task_request_audit(
                 AgentTaskRequestAudit::StartEndpointContinuation,
                 &serde_json::json!({
@@ -1039,6 +1040,7 @@ impl ToolCallAuditProjection for ToolCall {
                     "assignee_agent_id": assignee_agent_id,
                     "attempt_fence": attempt_fence,
                     "attempt_controller_generation": attempt_controller_generation,
+                    "handoff": handoff,
                 }),
             ),
             Self::StartAgentTaskCodingRun {

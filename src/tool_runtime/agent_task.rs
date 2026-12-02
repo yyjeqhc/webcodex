@@ -747,6 +747,7 @@ impl ToolRuntime {
         assignee_agent_id: Option<String>,
         attempt_fence: Option<String>,
         attempt_controller_generation: Option<i64>,
+        handoff: bool,
     ) -> ToolResult {
         let (task_id, attempt_id, assignee_agent_id, attempt_fence, attempt_controller_generation) =
             match self.resolve_agent_task_attempt_selector(
@@ -761,6 +762,31 @@ impl ToolRuntime {
                 Ok(selector) => selector,
                 Err(result) => return result,
             };
+        if handoff {
+            let principal = match task_principal(auth) {
+                Ok(principal) => principal,
+                Err(result) => return result,
+            };
+            let Some(db) = self.communication_db.as_ref() else {
+                return agent_task_store_unavailable();
+            };
+            return match db.handoff_agent_task_endpoint_continuation(
+                &principal,
+                &task_id,
+                &attempt_id,
+                &assignee_agent_id,
+                &attempt_fence,
+                attempt_controller_generation,
+            ) {
+                Ok(result) => {
+                    if let Some(controller) = self.agent_continuations.as_ref() {
+                        controller.schedule_agent(&assignee_agent_id);
+                    }
+                    serialized_task_success(result)
+                }
+                Err(error) => agent_task_error(error, RecoveryKind::Reconcile),
+            };
+        }
         self.start_agent_task_endpoint_continuation(
             auth,
             task_id,

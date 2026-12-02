@@ -1494,12 +1494,18 @@ impl Database {
                 })?;
             let observed_at = now_unix_ms();
             let stale_task = wake.trigger_kind == WAKE_TRIGGER_AGENT_TASK_ATTEMPT
-                && matches!(wake.state, AgentWakeState::Delivered | AgentWakeState::DeliveryUnknown)
+                && matches!(
+                    wake.state,
+                    AgentWakeState::Delivered | AgentWakeState::DeliveryUnknown
+                )
                 && wake.updated_at_unix_ms
                     <= observed_at.saturating_sub(STALE_TASK_DELIVERY_UNKNOWN_MS)
                 && agent_task_wake_source_terminal(&conn, &wake, observed_at)?;
             let stale_inbox = wake.trigger_kind == WAKE_TRIGGER_INBOX_CHANGED
-                && matches!(wake.state, AgentWakeState::Delivered | AgentWakeState::DeliveryUnknown)
+                && matches!(
+                    wake.state,
+                    AgentWakeState::Delivered | AgentWakeState::DeliveryUnknown
+                )
                 && wake.updated_at_unix_ms
                     <= observed_at.saturating_sub(STALE_INBOX_DELIVERY_UNKNOWN_MS)
                 && conn
@@ -1511,7 +1517,10 @@ impl Database {
                     )
                     .map_err(store_error)?;
             let stale_attention = wake.trigger_kind == WAKE_TRIGGER_ATTENTION_EVENT
-                && matches!(wake.state, AgentWakeState::Delivered | AgentWakeState::DeliveryUnknown)
+                && matches!(
+                    wake.state,
+                    AgentWakeState::Delivered | AgentWakeState::DeliveryUnknown
+                )
                 && wake.updated_at_unix_ms
                     <= observed_at.saturating_sub(STALE_ATTENTION_DELIVERY_UNKNOWN_MS);
             (!matches!(
@@ -2936,7 +2945,7 @@ fn wake_envelope(
             )
             .map_err(store_error)?;
         let resume_hint = format!(
-                "WebCodex AgentTask continuation.\n\nagent_id={}\nendpoint_id={}\ncontroller_generation={}\nwake_id={}\nconsume_token={}\ntask_id={}\nattempt_id={}\nattempt_fence={}\nattempt_controller_generation={}\n\nBootstrap this exact Wake with bootstrap_agent_conversation, consume it immediately with consume_agent_wake, then read_agent_task(task_id). Exact consume establishes the bounded 30-minute active-turn reservation only if this Attempt is still current. Work only if the Task still names this active Attempt with the same assignee/fence/generation; otherwise stop.\nComplete only this exact Attempt with complete_agent_task_attempt. Near reservation expiry, heartbeat_agent_task_attempt before expiry using this wake_id/consume_token as active-turn proof.\n",
+                "WebCodex AgentTask continuation.\n\nagent_id={}\nendpoint_id={}\ncontroller_generation={}\nwake_id={}\nconsume_token={}\ntask_id={}\nattempt_id={}\nattempt_fence={}\nattempt_controller_generation={}\n\nBootstrap exact Wake with bootstrap_agent_conversation; immediately consume_agent_wake, then read_agent_task(task_id). Consume grants the bounded 30-minute active-turn reservation if still current. Work only on the latest active Attempt with the same assignee/fence/generation; otherwise stop.\nIf done, complete_agent_task_attempt. For ongoing Goal, finish Jobs, checkpoint, then start_agent_task_endpoint_continuation(attempt_ref, handoff=true) (unpinned only); stop old work. Before expiry heartbeat_agent_task_attempt with wake_id/consume_token as active-turn proof.\n",
                 wake.target_agent_id,
                 endpoint_id,
                 controller_generation,

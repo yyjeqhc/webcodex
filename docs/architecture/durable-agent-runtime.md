@@ -934,6 +934,27 @@ Task retry/Ready semantics require an explicit new Attempt. A post-fence
 `delivery_unknown` observation remains exactly consumable and is never blindly
 re-dispatched.
 
+An explicit model-turn handoff uses the existing
+`start_agent_task_endpoint_continuation` with `handoff=true` and the exact
+current consumed, unpinned Attempt reference. Only invoke it after all external
+Jobs are terminal and the Goal checkpoint is durable, and only if work remains.
+The transaction revokes the predecessor lease with `voluntary_handoff`, creates
+one successor Attempt and its pending Task-origin Wake, and records replay
+identity using the predecessor Attempt. Exact replay after response loss or
+restart returns that same successor; it cannot slide the reservation or spawn
+another. The successor receives the existing bounded 21-minute queue reservation
+even without a blocking dispatch, not an active-turn lease. The next exact Wake
+claim and consumption use the existing fences and scheduling/takeover rules.
+A queued or unconsumed Attempt, stale fence, terminal Task, pinned carrier or
+CodingAgentRun is not eligible. The old model must stop issuing external work
+after handoff; ordinary Job authorization is separate and this is not a general
+Job cancellation or cross-domain atomic checkpoint. The Task remains active.
+No LLM, automatic model reasoning or guaranteed Host delivery is added. The
+independent scheduled recovery path remains necessary if the ChatGPT View is
+suspended or destroyed. App v26 also permits a previously bound View whose
+recovery probe reports a live Endpoint to retry after a subsequent heartbeat
+failure; a live observation is not a lease renewal.
+
 The same delivery closes repeated Endpoint-successor recovery in App protocol v15.
 Every durable recovery edge remains exactly one generation (`E1 -> E2`, `E2 -> E3`,
 ...), and replay of E1 may reveal only its recorded E2 even when a later generation is

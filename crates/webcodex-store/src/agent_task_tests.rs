@@ -3333,6 +3333,8 @@ fn endpoint_continuation_start_is_endpoint_independent_replay_safe_and_payload_f
         "still current",
         "same assignee/fence/generation",
         "complete_agent_task_attempt",
+        "start_agent_task_endpoint_continuation",
+        "handoff=true",
         "heartbeat_agent_task_attempt",
         "active-turn proof",
     ] {
@@ -3700,6 +3702,140 @@ fn endpoint_dispatch_grace_expiry_requires_explicit_new_attempt() {
         grace_expiry + 1,
     );
     assert_eq!(successor.attempt.attempt_number, 2);
+}
+
+#[test]
+fn consumed_endpoint_attempt_handoff_is_atomic_replayable_and_repeatable_after_reopen() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("agent-task-voluntary-handoff.db");
+    let db = Database::open(&path).unwrap();
+    let owner = principal('0');
+    let fixture = dispatched_endpoint_takeover_fixture(&db, &owner, "handoff", wall_now_ms());
+    let handoff = |db: &Database| {
+        db.handoff_agent_task_endpoint_continuation(
+            &owner,
+            &fixture.task_id,
+            &fixture.task_attempt_id,
+            &fixture.assignee,
+            &fixture.task_attempt_fence,
+            fixture.task_attempt_controller_generation,
+        )
+    };
+    assert_eq!(
+        handoff(&db).unwrap_err().code(),
+        "agent_task_handoff_not_consumed"
+    );
+    db.consume_agent_wake(
+        &owner,
+        &fixture.assignee,
+        &fixture.endpoint_id,
+        fixture.endpoint_controller_generation,
+        &fixture.wake_id,
+        &fixture.consume_token,
+    )
+    .unwrap();
+
+    let next = handoff(&db).unwrap();
+    assert!(next.state_changed);
+    assert_ne!(next.execution.attempt_id, fixture.task_attempt_id);
+    assert_ne!(next.execution.wake_id, fixture.wake_id);
+    assert_eq!(next.execution.wake_state, AgentWakeState::Pending);
+    let task = db
+        .read_agent_task(&owner, &fixture.task_id)
+        .unwrap()
+        .summary;
+    assert_eq!(task.state, AgentTaskState::Active);
+    let attempt = task.latest_attempt.unwrap();
+    assert_eq!(attempt.attempt_number, 2);
+    assert_eq!(attempt.attempt_id, next.execution.attempt_id);
+    assert_eq!(
+        attempt.lease_expires_at_unix_ms,
+        attempt.created_at_unix_ms + AGENT_TASK_ENDPOINT_QUEUED_WAKE_LEASE_MS,
+    );
+    let old: (String, String) = db
+        .conn_for_tests()
+        .query_row(
+            "SELECT state, terminal_reason FROM wc_agent_task_attempts WHERE attempt_id = ?1",
+            [&fixture.task_attempt_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(old, ("expired".into(), "voluntary_handoff".into()));
+    assert_eq!(
+        db.agent_wake(&fixture.wake_id).unwrap().unwrap().state,
+        AgentWakeState::Consumed
+    );
+    assert_eq!(
+        db.heartbeat_agent_task_attempt(
+            &owner,
+            &fixture.task_id,
+            &fixture.task_attempt_id,
+            &fixture.assignee,
+            &fixture.task_attempt_fence,
+            fixture.task_attempt_controller_generation,
+        )
+        .unwrap_err()
+        .code(),
+        "agent_task_attempt_stale"
+    );
+
+    drop(db);
+    let db = Database::open(&path).unwrap();
+    let replay = handoff(&db).unwrap();
+    assert!(replay.replayed);
+    assert!(!replay.state_changed);
+    assert_eq!(replay.execution.wake_id, next.execution.wake_id);
+    assert_eq!(
+        attempt_lease_expires_at(&db, &next.execution.attempt_id),
+        attempt.lease_expires_at_unix_ms
+    );
+
+    let (_, consumed_wake_id, _) = dispatch_and_consume_next_wake(
+        &db,
+        &owner,
+        &fixture.assignee,
+        &fixture.endpoint_id,
+        fixture.endpoint_controller_generation,
+    );
+    assert_eq!(consumed_wake_id, next.execution.wake_id);
+    let attempt = db
+        .read_agent_task(&owner, &fixture.task_id)
+        .unwrap()
+        .summary
+        .latest_attempt
+        .unwrap();
+    let fence: String = db
+        .conn_for_tests()
+        .query_row(
+            "SELECT attempt_fence FROM wc_agent_task_attempts WHERE attempt_id = ?1",
+            [&attempt.attempt_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let third = db
+        .handoff_agent_task_endpoint_continuation(
+            &owner,
+            &fixture.task_id,
+            &attempt.attempt_id,
+            &fixture.assignee,
+            &fence,
+            attempt.attempt_controller_generation,
+        )
+        .unwrap();
+    assert_ne!(third.execution.wake_id, next.execution.wake_id);
+    assert_eq!(
+        db.read_agent_task(&owner, &fixture.task_id)
+            .unwrap()
+            .summary
+            .latest_attempt
+            .unwrap()
+            .attempt_number,
+        3
+    );
+    assert_eq!(
+        handoff(&db).unwrap().execution.wake_id,
+        next.execution.wake_id
+    );
 }
 
 #[test]
@@ -5384,13 +5520,17 @@ fn assert_expired_unconsumed_task_wake_recovery(accepted: bool) {
         db.agent_wake_attempts(&fixture.wake_id).unwrap()[0].state,
         super::agent_wake::AgentWakeAttemptState::Revoked,
     );
-    assert!(!db.has_consumed_agent_wake(
-        &owner,
-        &fixture.assignee,
-        &fixture.endpoint_id,
-        fixture.endpoint_controller_generation,
-        &fixture.wake_id,
-    ).unwrap(), "retirement must never be reported as model takeover");
+    assert!(
+        !db.has_consumed_agent_wake(
+            &owner,
+            &fixture.assignee,
+            &fixture.endpoint_id,
+            fixture.endpoint_controller_generation,
+            &fixture.wake_id,
+        )
+        .unwrap(),
+        "retirement must never be reported as model takeover"
+    );
     assert_eq!(
         db.read_agent_task(&owner, &fixture.task_id)
             .unwrap()
@@ -5467,13 +5607,15 @@ fn assert_expired_unconsumed_task_wake_recovery(accepted: bool) {
         db.agent_wake(&claim.wake.wake_id).unwrap().unwrap().state,
         AgentWakeState::Consumed,
     );
-    assert!(db.has_consumed_agent_wake(
-        &owner,
-        &fixture.assignee,
-        &fixture.endpoint_id,
-        fixture.endpoint_controller_generation,
-        &claim.wake.wake_id,
-    ).unwrap());
+    assert!(db
+        .has_consumed_agent_wake(
+            &owner,
+            &fixture.assignee,
+            &fixture.endpoint_id,
+            fixture.endpoint_controller_generation,
+            &claim.wake.wake_id,
+        )
+        .unwrap());
     assert_eq!(
         db.agent_wake(&fixture.wake_id).unwrap().unwrap().state,
         AgentWakeState::Retired,

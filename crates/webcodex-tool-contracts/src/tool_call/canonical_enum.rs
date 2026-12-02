@@ -2350,6 +2350,12 @@ pub enum ToolCall {
         #[schemars(range(min = 1))]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         attempt_controller_generation: Option<i64>,
+        /// Explicitly yield a consumed unpinned Endpoint Attempt after external work
+        /// is finished and its Goal checkpoint is saved. Revoke it and queue its
+        /// sole successor atomically. Exact replay returns that Wake.
+        /// Omitted/false retains ordinary start/replay behavior.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        handoff: Option<bool>,
     },
 
     /// Explicitly dispatch the exact latest fenced AgentTaskAttempt to one durable CodingAgentRun.

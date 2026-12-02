@@ -28,6 +28,7 @@ async fn retired_app_resources_fail_closed_instead_of_serving_current_templates(
         "ui://webcodex/agent-continuation/v25",
         "ui://webcodex/agent-continuation/v26",
         "ui://webcodex/agent-continuation/v27",
+        "ui://webcodex/agent-continuation/v28",
         "ui://webcodex/job-terminal-continuation/v3",
         "ui://webcodex/agent-continuation/v2",
         "ui://webcodex/agent-continuation/v3",

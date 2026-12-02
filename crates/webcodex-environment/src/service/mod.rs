@@ -6,7 +6,10 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-#[cfg(target_os = "linux")]
+// Unit rendering and exact file-policy migration tests use only Unix APIs.
+// Exercise them on macOS development hosts too; native dispatch stays Linux-only.
+#[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod linux;
 mod log;
 mod scope;

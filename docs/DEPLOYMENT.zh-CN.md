@@ -257,6 +257,11 @@ webcodex runner status --scope user --profile workstation
 webcodex runner logs --scope user --profile workstation --lines 100
 ```
 
+托管的 Linux Runner 服务在异常退出或正常退出后均会自动重启，间隔为 5 秒。
+退出码 2（启动配置无效）不自动重启；显式停止服务仍然有效。重新安装已确认归属的
+历史 unit 时只升级已知重启策略，不重启正在运行的进程。前台或 tmux 中运行的 Runner
+不具备此托管服务保证。无人值守运行应使用现有平台服务管理器，而非新增应用层监管器。
+
 已启用的 user unit 跟随该账号的 user manager。如需无人值守的开机持久化，管理员
 可显式运行 `sudo loginctl enable-linger <runner-user>`；WebCodex 不会自动修改
 lingering。

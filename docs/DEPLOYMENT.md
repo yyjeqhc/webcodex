@@ -289,6 +289,15 @@ webcodex runner status --scope user --profile workstation
 webcodex runner logs --scope user --profile workstation --lines 100
 ```
 
+Managed Linux Runner units restart after both unexpected failure and clean
+process exit, with a five-second delay. Exit status 2 (invalid startup
+configuration) remains excluded from automatic restart. An explicit service
+stop is respected. Explicit reinstall of an owned historical unit updates only
+its known restart policy and does not restart the active process. A foreground
+or tmux Runner is not a managed service and does not inherit this guarantee.
+Use the existing platform-managed service for unattended operation rather
+than adding a second application-level supervisor.
+
 An enabled user unit follows that account's user manager. For unattended boot
 persistence, an administrator may explicitly run
 `sudo loginctl enable-linger <runner-user>`; WebCodex never changes lingering

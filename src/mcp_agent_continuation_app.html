@@ -100,7 +100,8 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
   let endpointRecoveryProbeEpoch = -1;
   let endpointRecoveryRetryAt = 0;
   let bindRetryNotBefore = 0;
-  let pageSuspended = false;  let bindingId = null;
+  let pageSuspended = false;
+  let bindingId = null;
   let timer = null;
   let coordinationInFlight = false;
   let hostInitialized = false;
@@ -753,6 +754,45 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
     return message;
   }
 
+  // A slow Host ACK must not starve the exact Endpoint lease. This lane
+  // renews only that lease; all acquire/prepare/dispatch/recovery stays serial.
+  function beginDispatchHeartbeat() {
+    const selector = identitySnapshot();
+    const dispatchBinding = bindingId;
+    let stopped = false;
+    let pulseTimer = null;
+    const current = () => !stopped && !tornDown && snapshotIsCurrent(selector)
+      && dispatchBinding && bindingId === dispatchBinding;
+    function schedule() {
+      if (current()) pulseTimer = setTimeout(pulse, HIDDEN_HEARTBEAT_MS);
+    }
+    async function pulse() {
+      pulseTimer = null;
+      if (!current()) return;
+      if (!pageSuspended) {
+        try {
+          const response = await callTool("get_agent_continuation_state",
+            exactArgsFor(selector, { binding_id: dispatchBinding }));
+          if (!current()) return;
+          const projection = projectionOf(response);
+          if (!toolCallSucceeded(response) || !projection
+            || !sameIdentity(projection, selector) || restartRecoveryOf(projection)) return;
+          // The exact Server renewal is sufficient. Do not mutate the main
+          // coordination state or interpret a new Wake from this projection.
+        } catch (_) {
+          // Transient bridge failure does not authorize a second dispatch.
+          // Retry only this exact renewal while the original Host call lives.
+        }
+      }
+      schedule();
+    }
+    schedule();
+    return () => {
+      stopped = true;
+      if (pulseTimer !== null) clearTimeout(pulseTimer);
+    };
+  }
+
   async function dispatchWake(wake) {
     if (dispatchStarted === wake.attempt_id || prepareUncertain === wake.attempt_id) return;
     let automaticMessage;
@@ -779,6 +819,7 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
     let outcome = "delivery_unknown";
     lastHostDispatchIssue = null;
     timing("host_dispatch_start");
+    const stopDispatchHeartbeat = beginDispatchHeartbeat();
     try {
       const hostMessageResult = await request("ui/message", {
         role: "user",
@@ -807,6 +848,8 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
         : error && error.rpcCode === -32602 ? "invalid_params" : "transport";
       timing("host_dispatch_error", { outcome, failure_kind: failureKind, duration_ms: performance.now() - hostDispatchStartedAt });
       // Post-fence failure is always delivery_unknown: no automatic resend.
+    } finally {
+      stopDispatchHeartbeat();
     }
     // Observation only: acceptance is not proof of a new turn or Wake consumption.
     // Do not log the prepared message, private Attempt ids, or Host errors.
@@ -851,7 +894,8 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
             // recovery decision. Re-probe after a quiet interval; never rotate a live lease.
             endpointRecoveryRetryAt = performance.now() + LIVE_ENDPOINT_RETRY_MS;
             el("binding").textContent = "Reconnecting";
-            el("status").textContent = "Connection interrupted · retrying…";            return false;
+            el("status").textContent = "Connection interrupted · retrying…";
+            return false;
           }
           accepted = acceptReplacementIdentity(response, stale);
           if (accepted) break;

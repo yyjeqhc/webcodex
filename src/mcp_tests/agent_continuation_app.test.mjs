@@ -1154,6 +1154,56 @@ test("slow Host acknowledgement beyond ordinary tool timeout still settles the o
   assert.equal(hostMessages(view).length, 1);
 });
 
+test("slow Host dispatch renews only the same endpoint without acquiring or dispatching twice", async () => {
+  const view = await boundView();
+  const initial = view.calls("get_agent_continuation_state").at(-1);
+  await view.reply(initial, toolResult({ agent_continuation: projection }));
+  await view.reply(view.calls("acquire_agent_continuation_wake").at(-1), toolResult({ wake }));
+  await view.reply(view.calls("prepare_agent_continuation_wake").at(-1), prepared());
+  const message = hostMessages(view)[0];
+  const count = view.calls("get_agent_continuation_state").length;
+  await view.fireTimers(15000);
+  const renewal = view.calls("get_agent_continuation_state").at(-1);
+  assert.equal(view.calls("get_agent_continuation_state").length, count + 1);
+  assert.deepEqual(businessArgs(renewal), businessArgs(initial));
+  await view.reply(renewal, toolResult({ agent_continuation: projection }));
+  await view.fireTimers(15000);
+  assert.equal(view.calls("get_agent_continuation_state").length, count + 2);
+  await view.reply(view.calls("get_agent_continuation_state").at(-1),
+    toolResult({ agent_continuation: projection }));
+  assert.equal(view.calls("acquire_agent_continuation_wake").length, 1);
+  assert.equal(view.calls("prepare_agent_continuation_wake").length, 1);
+  assert.equal(hostMessages(view).length, 1);
+  await view.reply(message, {});
+  const finish = view.calls("finish_agent_continuation_wake").at(-1);
+  assert.equal(finish.params.arguments.outcome, "dispatch_accepted");
+  await view.fireTimers(15000);
+  assert.equal(view.calls("get_agent_continuation_state").length, count + 2);
+  await view.reply(finish, toolResult({}));
+  assert.equal(hostMessages(view).length, 1);
+  await view.teardown();
+});
+
+test("dispatch renewal bridge failure never repeats the prepared message", async () => {
+  const view = await boundView();
+  const initial = view.calls("get_agent_continuation_state").at(-1);
+  await view.reply(initial, toolResult({ agent_continuation: projection }));
+  await view.reply(view.calls("acquire_agent_continuation_wake").at(-1), toolResult({ wake }));
+  await view.reply(view.calls("prepare_agent_continuation_wake").at(-1), prepared());
+  const message = hostMessages(view)[0];
+  await view.fireTimers(15000);
+  await view.reject(view.calls("get_agent_continuation_state").at(-1));
+  await view.fireTimers(15000);
+  const renewed = view.calls("get_agent_continuation_state").at(-1);
+  assert.deepEqual(businessArgs(renewed), businessArgs(initial));
+  await view.reply(renewed, toolResult({ agent_continuation: projection }));
+  assert.equal(hostMessages(view).length, 1);
+  assert.equal(view.calls("acquire_agent_continuation_wake").length, 1);
+  await view.reply(message, {});
+  await view.reply(view.calls("finish_agent_continuation_wake").at(-1), toolResult({}));
+  await view.teardown();
+});
+
 test("Host dispatch timeout is finished as unknown and the same Attempt is never resent", async () => {
   const view = await boundView();
   await view.reply(view.calls("get_agent_continuation_state").at(-1), toolResult({ agent_continuation: projection }));

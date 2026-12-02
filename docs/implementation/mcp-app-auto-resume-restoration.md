@@ -72,6 +72,16 @@ terminal timestamp. It neither proves Host idleness nor resends an ambiguous
 dispatch. Measure it against actual consecutive consumed Wakes before declaring
 live recovery complete. The Agent card waits at most 60 seconds for the single
 `ui/message` response (ordinary tool calls retain their 10-second timeout).
+During that wait, the v28 candidate renews only the exact existing Endpoint
+and binding every 15 seconds, independently of serial dispatch. It cannot
+acquire or prepare another Wake, change the controller, or prove Host
+acceptance. A transient renewal failure remains bounded by the original
+Host request; normal coordination reconciles the result afterward. Local
+regression is not evidence that the production Host keeps the View mounted.
+The c37c6810 production run observed three completed real turns (Attempts
+10–12), then an unconsumed dispatch and automatic successor Endpoint and
+Attempts. Nine uninterrupted rounds and failure-to-consume recovery are
+not established. Treat the v28 change as a candidate, not a proven fix.
 If an old finish acknowledgement keeps failing, only acquisition of an exact
 distinct successor releases the local pending finish; a read projection or
 empty acquisition is insufficient. An optional closed `host_issue` observation accompanies `delivery_unknown` finish requests (not accepted dispatches); it survives finish retries and is available to the existing typed audit projection and authorized Server warning logs. No raw Host error, message, or token is sent for diagnosis. It does not authorize redispatch or prove new-turn creation; legacy carriers may omit the field. Trigger test

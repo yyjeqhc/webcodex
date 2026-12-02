@@ -99,7 +99,7 @@ ChatGPT 在不同工作目录之间切换时，不需要先停止 Runtime 或 Op
 | 所有者或 Runner 不可用 | 打开 Runtime 设置，检查本机 Server 和同一用户的 Runner。若提示缺少 `cloudflared`，点击**连接 Gemini**可自动下载校验版本，离线环境也可手动安装 2025.4.0 或更高版本后再启动连接。 |
 | 暂时无法读取 Gemini 登录所需的信息 | 保持连接运行，WebCodex 会自动重新检查公网登录元数据。 |
 | 地址尚未出现或固定地址无法连接 | 等待启动及公网验证完成。Named 请核对 Cloudflare 主机名路由和本机转发目标，修正后重新连接。复制失败时，可手动选中卡片中的地址复制。 |
-| 看不到 Custom apps | Google 目前要求用户位于美国、年满 18 岁、使用个人账号、选择英语并开启 Gemini 历史记录。工作或学校账号暂不支持此入口。可用性以当前账号和 Google 帮助为准。 |
+| 看不到 Custom apps | 根据 [Google 官方文档](https://support.google.com/gemini/answer/17209137)，Gemini 自定义应用目前要求用户位于美国、年满 18 岁、使用个人 Google 账号及英语，并开启 Gemini 历史记录。有用户反馈，在其他地区、使用非英语界面也能使用此功能。实际可用性请以当前账号显示的功能为准。 |
 | 首次登录被取消，或尚未观察到授权 | 在 Gemini 重新打开应用完成授权，再查询一次 Runtime 状态。调试时可使用 Developer Mode 的 Event Log。[Google 调试指南](https://developers.google.com/connected-apps/mcp/dev-mode/usage) |
 | 关闭窗口或重新启动 | 持久化服务独立运行。重新打开 Desktop 会读取当前连接状态。Quick 停止重建后请复制新地址，在 Gemini 重新添加并授权。Named 保持同一配置、所有者及固定地址时会保留有效授权。 |
 

@@ -141,7 +141,7 @@ impl ToolRuntime {
                 expected_controller_generation,
             )
         });
-        let projection = agent_continuation_projection(bootstrap, binding, observation, None);
+        let projection = agent_continuation_projection(db, &principal, bootstrap, binding, observation, None);
         ToolResult::ok(json!({
             "agent_wait": mutation.agent_wait,
             "agent_continuation": projection["agent_continuation"].clone(),

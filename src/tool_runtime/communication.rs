@@ -247,22 +247,39 @@ pub(super) fn serialized_success<T: Serialize>(value: T) -> ToolResult {
 }
 
 pub(super) fn agent_continuation_projection(
+    db: &crate::db::Database,
+    principal: &CommunicationPrincipal,
     bootstrap: crate::db::AgentConversationBootstrapRecord,
     binding: crate::agent_wake::AgentHostBindingStatus,
     observation: Option<crate::agent_wake::McpAppHostBindingObservation>,
     recovery_kind: Option<&str>,
 ) -> serde_json::Value {
     let wake = bootstrap.wake.as_ref();
-    let dispatch_observation = observation.as_ref().and_then(|observation| {
-        if observation.active_wake_id.is_some() && wake.is_none() {
-            Some("continuation_consumed")
-        } else if observation.active_wake_id.as_deref() == wake.map(|wake| wake.wake_id.as_str()) {
-            observation.dispatch_phase.map(|phase| phase.as_str())
-        } else {
-            // A successor Wake must not inherit the previous Attempt's phase.
-            None
-        }
-    });
+    // Durable Wake state, not the lifetime of a process-local claim, owns
+    // delivery truth. Retirement and consumption both remove an unresolved
+    // Wake from bootstrap; only the exact consumption receipt proves takeover.
+    let dispatch_observation = match wake.map(|wake| wake.state) {
+        Some(AgentWakeState::Prepared) => Some("dispatch_prepared"),
+        Some(AgentWakeState::Delivered) => Some("dispatch_accepted"),
+        Some(AgentWakeState::DeliveryUnknown) => Some("dispatch_unknown"),
+        Some(_) => None,
+        None => observation
+            .as_ref()
+            .and_then(|observation| observation.active_wake_id.as_deref())
+            .filter(|wake_id| {
+                matches!(
+                    db.has_consumed_agent_wake(
+                        principal,
+                        &bootstrap.acting_agent.agent_id,
+                        &bootstrap.endpoint.endpoint_id,
+                        bootstrap.endpoint.controller_generation,
+                        wake_id,
+                    ),
+                    Ok(true)
+                )
+            })
+            .map(|_| "continuation_consumed"),
+    };
     json!({
         "agent_continuation": {
             "version": 1,
@@ -727,6 +744,8 @@ impl ToolRuntime {
             )
         });
         ToolResult::ok(agent_continuation_projection(
+            db,
+            &principal,
             bootstrap,
             binding,
             observation,
@@ -801,7 +820,7 @@ impl ToolRuntime {
             &endpoint_id,
             expected_controller_generation,
         );
-        let mut output = agent_continuation_projection(bootstrap, binding, observation, None);
+        let mut output = agent_continuation_projection(db, &principal, bootstrap, binding, observation, None);
         output["state_changed"] = json!(true);
         ToolResult::ok(output)
     }
@@ -913,7 +932,7 @@ impl ToolRuntime {
             &current_endpoint_id,
             current_generation,
         );
-        let mut output = agent_continuation_projection(bootstrap, binding, observation, None);
+        let mut output = agent_continuation_projection(db, &principal, bootstrap, binding, observation, None);
         output["endpoint_recovery"] = replacement;
         output["replayed"] = json!(replayed);
         output["state_changed"] = json!(state_changed);
@@ -992,6 +1011,8 @@ impl ToolRuntime {
         let binding =
             controller.binding_status(&agent_id, &endpoint_id, expected_controller_generation);
         ToolResult::ok(agent_continuation_projection(
+            db,
+            &principal,
             bootstrap,
             binding,
             observation,

@@ -5250,14 +5250,29 @@ fn endpoint_continuation_consumed_wake_stays_consumed_after_task_completion_but_
 
 #[test]
 fn expired_uncertain_task_wake_fences_old_token_and_allows_new_host_takeover() {
+    assert_expired_unconsumed_task_wake_recovery(false);
+}
+
+#[test]
+fn expired_accepted_task_wake_without_turn_receipt_allows_new_host_takeover() {
+    assert_expired_unconsumed_task_wake_recovery(true);
+}
+
+fn assert_expired_unconsumed_task_wake_recovery(accepted: bool) {
     let temp = tempfile::tempdir().unwrap();
-    let path = temp.path().join("expired-unknown-task-wake.db");
+    let path = temp.path().join("expired-unconsumed-task-wake.db");
     let db = Database::open(&path).unwrap();
     let owner = principal('b');
     let start_at = wall_now_ms();
     let fixture =
-        prepared_endpoint_takeover_fixture(&db, &owner, "unknown-task-recovery", start_at);
-    db.mark_agent_wake_delivery_unknown_at(
+        prepared_endpoint_takeover_fixture(&db, &owner, "unconsumed-task-recovery", start_at);
+    let finish = if accepted {
+        Database::complete_agent_wake_delivery_at
+    } else {
+        Database::mark_agent_wake_delivery_unknown_at
+    };
+    finish(
+        &db,
         &owner,
         &fixture.assignee,
         &fixture.endpoint_id,
@@ -5268,9 +5283,14 @@ fn expired_uncertain_task_wake_fences_old_token_and_allows_new_host_takeover() {
         start_at + 2,
     )
     .unwrap();
+    let unconsumed_state = if accepted {
+        AgentWakeState::Delivered
+    } else {
+        AgentWakeState::DeliveryUnknown
+    };
     assert_eq!(
         db.agent_wake(&fixture.wake_id).unwrap().unwrap().state,
-        AgentWakeState::DeliveryUnknown,
+        unconsumed_state,
     );
 
     // Even if an uncertain Host dispatch looks old, the source execution
@@ -5306,7 +5326,7 @@ fn expired_uncertain_task_wake_fences_old_token_and_allows_new_host_takeover() {
         .is_none());
     assert_eq!(
         db.agent_wake(&fixture.wake_id).unwrap().unwrap().state,
-        AgentWakeState::DeliveryUnknown,
+        unconsumed_state,
     );
 
     // Model a lost Host turn whose 5-minute one-shot dispatch grace has
@@ -5364,6 +5384,13 @@ fn expired_uncertain_task_wake_fences_old_token_and_allows_new_host_takeover() {
         db.agent_wake_attempts(&fixture.wake_id).unwrap()[0].state,
         super::agent_wake::AgentWakeAttemptState::Revoked,
     );
+    assert!(!db.has_consumed_agent_wake(
+        &owner,
+        &fixture.assignee,
+        &fixture.endpoint_id,
+        fixture.endpoint_controller_generation,
+        &fixture.wake_id,
+    ).unwrap(), "retirement must never be reported as model takeover");
     assert_eq!(
         db.read_agent_task(&owner, &fixture.task_id)
             .unwrap()
@@ -5440,6 +5467,13 @@ fn expired_uncertain_task_wake_fences_old_token_and_allows_new_host_takeover() {
         db.agent_wake(&claim.wake.wake_id).unwrap().unwrap().state,
         AgentWakeState::Consumed,
     );
+    assert!(db.has_consumed_agent_wake(
+        &owner,
+        &fixture.assignee,
+        &fixture.endpoint_id,
+        fixture.endpoint_controller_generation,
+        &claim.wake.wake_id,
+    ).unwrap());
     assert_eq!(
         db.agent_wake(&fixture.wake_id).unwrap().unwrap().state,
         AgentWakeState::Retired,

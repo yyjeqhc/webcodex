@@ -52,6 +52,9 @@ include!("agent_task/operations.rs");
 include!("agent_task/invariants.rs");
 
 mod completion;
+mod operation_pin;
+pub use operation_pin::AgentTaskOperationPin;
+use operation_pin::{has_unresolved_operation, require_no_unresolved_operation};
 mod endpoint_loss;
 pub(super) use endpoint_loss::{
     clear_endpoint_execution_bindings_for_endpoint_loss_in_transaction,

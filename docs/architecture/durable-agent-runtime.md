@@ -964,6 +964,31 @@ fence, verified quiescence or cancellation, and atomic successor creation.
 A suspended ChatGPT View still requires an independently scheduled Host turn;
 the Server has no model or guaranteed Host turn creation API.
 
+#### Attempt-scoped operation admission barrier (Store foundation)
+
+The Store can reserve an opaque, durable operation pin in the same writer
+transaction that validates an immutable Attempt reference, its current lease
+and controller generation, exact authorized Project, and consumed Task Wake.
+Only one unresolved pin per Task and Project is admitted. The pin is not a
+replacement lifecycle, a model token, or a Project authorization grant. A
+participating execution adapter must independently authorize the Project.
+
+Handoff, replacement after expiry, reassignment through expiry, and explicit
+Task completion fail closed while an admitted effect is unresolved. An expired
+Attempt with a pin still projects an active Task with outcome unknown and
+reconciliation required. Concurrent reservation and handoff serialize on the
+same Store transaction boundary. A stale settlement cannot delete a new pin.
+The pin has no time-based expiry, and survives reopening the database.
+
+This foundation is deliberately not enabled on ordinary tool dispatch yet.
+The next integration must bind pins to canonical Runner invocation/Job
+identities and reconcile their authoritative terminal/no-effect receipts across
+process restart. A dropped request, returned async Job handle, or expired
+lease alone cannot settle a pin. Mandatory coverage of mutating Project
+operations and authenticated model-turn attribution are still required before
+automated takeover can be enabled. Old reference rejection is not proof that
+an old model cannot read a newer reference. The watchdog remains diagnostic-only.
+
 An explicit model-turn handoff uses the existing
 `start_agent_task_endpoint_continuation` with `handoff=true` and the exact
 current consumed, unpinned Attempt reference. Only invoke it after all external

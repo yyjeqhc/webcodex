@@ -1,0 +1,165 @@
+//! Durable admission barrier for an exact consumed Endpoint Attempt.
+//!
+//! This is an internal store primitive, not a model-callable lock or a
+//! substitute for canonical Project authorization. The future execution
+//! adapter must reserve before dispatch, and settle only from authoritative
+//! not-started / terminal effect evidence. A timeout or dropped future is
+//! not terminal evidence. Unresolved pins deliberately survive restart.
+use super::{
+    load_endpoint_execution_for_attempt, load_owned_task, require_current_attempt, AgentWakeState,
+    AttemptAuthority, Database,
+};
+use crate::store_primitives::{
+    new_proof, now_unix_ms, store_error, CommunicationPrincipal, CommunicationStoreError,
+};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+
+/// Opaque server-created capability. Never serialize or expose it to tools.
+/// Dropping the value does not settle the persisted effect.
+#[must_use = "an admitted operation must be settled only after authoritative outcome evidence"]
+pub struct AgentTaskOperationPin {
+    task_id: String,
+    attempt_id: String,
+    generation: i64,
+    pin_id: String,
+}
+
+fn unresolved_error() -> CommunicationStoreError {
+    CommunicationStoreError::new(
+        "agent_task_operation_unresolved",
+        "An admitted Project operation has unresolved effects; reconcile it before replacement or completion",
+    )
+}
+
+pub(super) fn has_unresolved_operation(
+    conn: &Connection,
+    task_id: &str,
+) -> Result<bool, CommunicationStoreError> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM wc_agent_task_operation_pins WHERE task_id = ?1)",
+        [task_id],
+        |row| row.get(0),
+    )
+    .map_err(store_error)
+}
+
+pub(super) fn require_no_unresolved_operation(
+    conn: &Connection,
+    task_id: &str,
+) -> Result<(), CommunicationStoreError> {
+    if has_unresolved_operation(conn, task_id)? {
+        return Err(unresolved_error());
+    }
+    Ok(())
+}
+
+impl Database {
+    /// Atomically validate the exact immutable Attempt reference against
+    /// current ownership and consumed Wake, then reserve a single Project
+    /// operation. The caller must independently resolve and authorize the
+    /// canonical Project. Neither a reference nor a pin grants Project access.
+    /// No automatic retry: an existing pin represents unresolved effects.
+    pub fn reserve_agent_task_operation(
+        &self,
+        principal: &CommunicationPrincipal,
+        attempt_ref_index: u64,
+        authorized_project_id: &str,
+    ) -> Result<AgentTaskOperationPin, CommunicationStoreError> {
+        // The immutable reference cannot retarget between lookup and validation.
+        let record = self
+            .lookup_agent_task_attempt_reference(principal, attempt_ref_index)?
+            .ok_or_else(|| {
+                CommunicationStoreError::new(
+                    "unknown_agent_task_attempt_ref",
+                    "Attempt reference is not owned by this caller",
+                )
+            })?;
+        let authority = AttemptAuthority::validated(
+            principal,
+            &record.task_id,
+            &record.attempt_id,
+            &record.assignee_agent_id,
+            &record.attempt_fence,
+            record.attempt_controller_generation,
+        )?;
+        let mut conn = self.lock_connection(crate::StoreDomain::AgentTask);
+        let transaction = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(store_error)?;
+        let now = now_unix_ms();
+        let task = load_owned_task(&transaction, principal, &record.task_id, now)?;
+        require_current_attempt(&transaction, &task, authority, now)?;
+        if task.referenced_project_id.as_deref() != Some(authorized_project_id) {
+            return Err(CommunicationStoreError::new(
+                "agent_task_project_mismatch",
+                "Authorized Project differs from Attempt Project",
+            ));
+        }
+        if !load_endpoint_execution_for_attempt(&transaction, &record.task_id, &record.attempt_id)?
+            .is_some_and(|execution| execution.wake_state == AgentWakeState::Consumed)
+        {
+            return Err(CommunicationStoreError::new(
+                "agent_task_operation_not_consumed",
+                "Project operation requires a consumed Endpoint Attempt",
+            ));
+        }
+        require_no_unresolved_operation(&transaction, &record.task_id)?;
+        let occupied = transaction
+            .query_row(
+                "SELECT task_id FROM wc_agent_task_operation_pins WHERE project_id = ?1",
+                [authorized_project_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(store_error)?;
+        if occupied.is_some() {
+            return Err(CommunicationStoreError::new(
+                "agent_task_project_operation_unresolved",
+                "Another admitted operation on this Project is unresolved",
+            ));
+        }
+        let pin_id = new_proof("wc_agent_operation_pin_");
+        transaction
+            .execute(
+                "INSERT INTO wc_agent_task_operation_pins
+             (task_id, attempt_id, controller_generation, project_id, pin_id, created_at_unix_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    record.task_id,
+                    record.attempt_id,
+                    record.attempt_controller_generation,
+                    authorized_project_id,
+                    pin_id,
+                    now
+                ],
+            )
+            .map_err(store_error)?;
+        transaction.commit().map_err(store_error)?;
+        Ok(AgentTaskOperationPin {
+            task_id: record.task_id,
+            attempt_id: record.attempt_id,
+            generation: record.attempt_controller_generation,
+            pin_id,
+        })
+    }
+
+    /// Settle only from the trusted execution adapter after it establishes
+    /// that this exact operation never started or is terminal. In particular,
+    /// a returned asynchronous Job handle does not authorize settlement.
+    /// A stale receipt cannot delete a newer pin. Controller rotation or lease
+    /// expiry does not prevent settlement of the original admitted effect.
+    pub fn settle_verified_agent_task_operation(
+        &self,
+        pin: &AgentTaskOperationPin,
+    ) -> Result<bool, CommunicationStoreError> {
+        let conn = self.lock_connection(crate::StoreDomain::AgentTask);
+        let changed = conn
+            .execute(
+                "DELETE FROM wc_agent_task_operation_pins
+             WHERE task_id = ?1 AND attempt_id = ?2 AND controller_generation = ?3 AND pin_id = ?4",
+                params![pin.task_id, pin.attempt_id, pin.generation, pin.pin_id],
+            )
+            .map_err(store_error)?;
+        Ok(changed == 1)
+    }
+}

@@ -102,6 +102,17 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_wc_agent_task_endpoint_executions_task
                 ON wc_agent_task_endpoint_executions(task_id, updated_at_unix_ms DESC);
 
+            -- An admitted effect remains unresolved across lease expiry, endpoint
+            -- rotation, and restart. No TTL can safely settle an unknown effect.
+            CREATE TABLE IF NOT EXISTS wc_agent_task_operation_pins (
+                task_id TEXT PRIMARY KEY REFERENCES wc_agent_tasks(task_id),
+                attempt_id TEXT NOT NULL REFERENCES wc_agent_task_attempts(attempt_id),
+                controller_generation INTEGER NOT NULL CHECK(controller_generation >= 1),
+                project_id TEXT NOT NULL UNIQUE,
+                pin_id TEXT NOT NULL UNIQUE,
+                created_at_unix_ms INTEGER NOT NULL
+            );
+
             CREATE UNIQUE INDEX IF NOT EXISTS idx_wc_agent_task_attempts_one_active
                 ON wc_agent_task_attempts(task_id) WHERE state = 'active';
             CREATE INDEX IF NOT EXISTS idx_wc_agent_task_attempts_task_number
@@ -985,6 +996,7 @@ impl Database {
         lease_ms: i64,
     ) -> Result<(String, String), CommunicationStoreError> {
         let task_id = &task.task_id;
+        require_no_unresolved_operation(transaction, task_id)?;
         let attempt_number = task
             .latest_attempt
             .as_ref()
@@ -1091,6 +1103,7 @@ impl Database {
             });
         }
         let source = require_current_attempt(&transaction, &task, authority, now)?;
+        require_no_unresolved_operation(&transaction, task_id)?;
         let previous =
             load_endpoint_execution_for_attempt(&transaction, task_id, source_attempt_id)?;
         if !previous.is_some_and(|execution| execution.wake_state == AgentWakeState::Consumed)

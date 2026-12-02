@@ -5830,3 +5830,169 @@ fn execution_progress_real_consumed_wake_and_diagnostics() {
     assert_eq!(db.execution_progress_page(consumed + 94_000, None).unwrap().observations[0], recent);
     assert!(db.execution_progress_page(initial.lease_expires_at_ms, None).unwrap().observations.is_empty());
 }
+
+fn operation_pin_ref(db: &Database, owner: &CommunicationPrincipal, task: &str) -> u64 {
+    let live = db.live_agent_task_attempt_pin(owner, task).unwrap().unwrap();
+    db.get_or_create_agent_task_attempt_reference(owner, task, &live.attempt_id,
+        &live.assignee_agent_id, &live.attempt_fence, live.attempt_controller_generation,
+        wall_now_ms()).unwrap().ref_index
+}
+
+#[test]
+fn operation_pin_blocks_handoff_completion_and_expired_replacement_across_reopen() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("attempt-operation-pin.db");
+    let db = Database::open(&path).unwrap();
+    let owner = principal('a');
+    let fixture = dispatched_endpoint_takeover_fixture(&db, &owner, "operation-pin", wall_now_ms());
+    let project = "agent:special:reference-only";
+    let selector = operation_pin_ref(&db, &owner, &fixture.task_id);
+    assert_eq!(db.reserve_agent_task_operation(&owner, selector, project).err().unwrap().code(),
+        "agent_task_operation_not_consumed");
+    db.consume_agent_wake(&owner, &fixture.assignee, &fixture.endpoint_id,
+        fixture.endpoint_controller_generation, &fixture.wake_id, &fixture.consume_token).unwrap();
+    let selector = operation_pin_ref(&db, &owner, &fixture.task_id);
+    assert_eq!(db.reserve_agent_task_operation(&principal('b'), selector, project).err().unwrap().code(),
+        "unknown_agent_task_attempt_ref");
+    assert_eq!(db.reserve_agent_task_operation(&owner, selector, "other-project").err().unwrap().code(),
+        "agent_task_project_mismatch");
+    let live = db.live_agent_task_attempt_pin(&owner, &fixture.task_id).unwrap().unwrap();
+    let pin = db.reserve_agent_task_operation(&owner, selector, project).unwrap();
+    assert_eq!(db.reserve_agent_task_operation(&owner, selector, project).err().unwrap().code(),
+        "agent_task_operation_unresolved");
+    let handoff = |db: &Database| db.handoff_agent_task_endpoint_continuation(&owner,
+        &fixture.task_id, &live.attempt_id, &live.assignee_agent_id, &live.attempt_fence,
+        live.attempt_controller_generation);
+    assert_eq!(handoff(&db).unwrap_err().code(), "agent_task_operation_unresolved");
+    assert_eq!(db.complete_agent_task_attempt(&owner, &fixture.task_id, &live.attempt_id,
+        &live.assignee_agent_id, &live.attempt_fence, live.attempt_controller_generation,
+        AgentTaskState::Succeeded, None, None, "pin-completion").unwrap_err().code(),
+        "agent_task_operation_unresolved");
+    let lease = attempt_lease_expires_at(&db, &live.attempt_id);
+    assert_eq!(db.start_agent_task_attempt_at(&owner, &fixture.task_id, &fixture.assignee,
+        "pin-expired-replacement", lease + 1).unwrap_err().code(), "agent_task_operation_unresolved");
+    let blocked = db.read_agent_task_at(&owner, &fixture.task_id, lease + 1).unwrap().summary;
+    assert_eq!(blocked.state, AgentTaskState::Active);
+    assert_eq!(blocked.execution_status, Some(AgentTaskExecutionStatus::OutcomeUnknown));
+    assert_eq!(blocked.recovery_kind, AgentTaskExecutionRecoveryKind::Reconcile);
+    drop(db);
+    let db = Database::open(&path).unwrap();
+    assert_eq!(handoff(&db).unwrap_err().code(), "agent_task_operation_unresolved");
+    assert!(db.settle_verified_agent_task_operation(&pin).unwrap());
+    let next_pin = db.reserve_agent_task_operation(&owner, selector, project).unwrap();
+    assert!(!db.settle_verified_agent_task_operation(&pin).unwrap());
+    assert_eq!(handoff(&db).unwrap_err().code(), "agent_task_operation_unresolved");
+    assert!(db.settle_verified_agent_task_operation(&next_pin).unwrap());
+    let successor = handoff(&db).unwrap();
+    assert!(successor.state_changed);
+    assert_eq!(db.reserve_agent_task_operation(&owner, selector, project).err().unwrap().code(),
+        "agent_task_attempt_stale");
+}
+
+#[test]
+fn operation_pin_serializes_participating_tasks_on_exact_project() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = Arc::new(Database::open(&temp.path().join("project-operation-pin.db")).unwrap());
+    let owner = principal('c');
+    let make = |label| {
+        let f = dispatched_endpoint_takeover_fixture(&db, &owner, label, wall_now_ms());
+        db.consume_agent_wake(&owner, &f.assignee, &f.endpoint_id,
+            f.endpoint_controller_generation, &f.wake_id, &f.consume_token).unwrap();
+        operation_pin_ref(&db, &owner, &f.task_id)
+    };
+    let selectors = [make("pin-project-one"), make("pin-project-two")];
+    let barrier = Arc::new(Barrier::new(3));
+    let mut handles = Vec::new();
+    for selector in selectors {
+        let db = db.clone();
+        let owner = owner.clone();
+        let barrier = barrier.clone();
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            db.reserve_agent_task_operation(&owner, selector, "agent:special:reference-only")
+        }));
+    }
+    barrier.wait();
+    let outcomes: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    assert_eq!(outcomes.iter().filter(|r| r.is_ok()).count(), 1);
+    assert_eq!(outcomes.iter().filter_map(|r| r.as_ref().err()).next().unwrap().code(),
+        "agent_task_project_operation_unresolved");
+    let pin = outcomes.into_iter().find_map(Result::ok).unwrap();
+    assert!(db.settle_verified_agent_task_operation(&pin).unwrap());
+}
+
+#[test]
+fn operation_pin_and_handoff_have_one_atomic_winner() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = Arc::new(Database::open(&temp.path().join("operation-handoff-race.db")).unwrap());
+    let owner = principal('d');
+    let fixture = dispatched_endpoint_takeover_fixture(&db, &owner, "pin-handoff-race", wall_now_ms());
+    db.consume_agent_wake(&owner, &fixture.assignee, &fixture.endpoint_id,
+        fixture.endpoint_controller_generation, &fixture.wake_id, &fixture.consume_token).unwrap();
+    let selector = operation_pin_ref(&db, &owner, &fixture.task_id);
+    let live = db.live_agent_task_attempt_pin(&owner, &fixture.task_id).unwrap().unwrap();
+    let barrier = Arc::new(Barrier::new(3));
+    let reserve = {
+        let db = db.clone();
+        let owner = owner.clone();
+        let barrier = barrier.clone();
+        std::thread::spawn(move || {
+            barrier.wait();
+            db.reserve_agent_task_operation(&owner, selector, "agent:special:reference-only")
+        })
+    };
+    let handoff = {
+        let db = db.clone();
+        let owner = owner.clone();
+        let barrier = barrier.clone();
+        let task_id = fixture.task_id.clone();
+        std::thread::spawn(move || {
+            barrier.wait();
+            db.handoff_agent_task_endpoint_continuation(&owner, &task_id, &live.attempt_id,
+                &live.assignee_agent_id, &live.attempt_fence, live.attempt_controller_generation)
+        })
+    };
+    barrier.wait();
+    match (reserve.join().unwrap(), handoff.join().unwrap()) {
+        (Ok(pin), Err(error)) => {
+            assert_eq!(error.code(), "agent_task_operation_unresolved");
+            assert!(db.settle_verified_agent_task_operation(&pin).unwrap());
+        }
+        (Err(error), Ok(successor)) => {
+            assert_eq!(error.code(), "agent_task_attempt_stale");
+            assert!(successor.state_changed);
+        }
+        _ => panic!("reservation and handoff must have exactly one winner"),
+    }
+}
+
+#[test]
+fn operation_pin_survives_controller_generation_replacement() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = Database::open(&temp.path().join("operation-pin-rotation.db")).unwrap();
+    let owner = principal('e');
+    let fixture = dispatched_endpoint_takeover_fixture(&db, &owner, "pin-rotation", wall_now_ms());
+    db.consume_agent_wake(&owner, &fixture.assignee, &fixture.endpoint_id,
+        fixture.endpoint_controller_generation, &fixture.wake_id, &fixture.consume_token).unwrap();
+    let project = "agent:special:reference-only";
+    let old_ref = operation_pin_ref(&db, &owner, &fixture.task_id);
+    let old = db.live_agent_task_attempt_pin(&owner, &fixture.task_id).unwrap().unwrap();
+    let admitted = db.reserve_agent_task_operation(&owner, old_ref, project).unwrap();
+    let next = db.replace_agent_task_attempt_controller_at(
+        &owner, &fixture.task_id, &old.attempt_id, &old.assignee_agent_id,
+        &old.attempt_fence, old.attempt_controller_generation, wall_now_ms()).unwrap();
+    assert_eq!(next.attempt_controller_generation, old.attempt_controller_generation + 1);
+    let next_ref = operation_pin_ref(&db, &owner, &fixture.task_id);
+    assert_ne!(old_ref, next_ref);
+    assert_eq!(db.reserve_agent_task_operation(&owner, old_ref, project).err().unwrap().code(),
+        "agent_task_attempt_stale");
+    assert_eq!(db.reserve_agent_task_operation(&owner, next_ref, project).err().unwrap().code(),
+        "agent_task_operation_unresolved");
+    assert_eq!(db.handoff_agent_task_endpoint_continuation(&owner, &fixture.task_id,
+        &old.attempt_id, &old.assignee_agent_id, &old.attempt_fence,
+        next.attempt_controller_generation).unwrap_err().code(), "agent_task_operation_unresolved");
+    assert!(db.settle_verified_agent_task_operation(&admitted).unwrap());
+    let admitted_next = db.reserve_agent_task_operation(&owner, next_ref, project).unwrap();
+    assert!(!db.settle_verified_agent_task_operation(&admitted).unwrap());
+    assert!(db.settle_verified_agent_task_operation(&admitted_next).unwrap());
+}

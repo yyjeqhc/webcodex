@@ -446,6 +446,7 @@ fn load_owned_task(
                 latest_attempt: None,
                 latest_coding_run: None,
                 latest_endpoint_execution: None,
+                unresolved_operation: false,
             })
         }
     };
@@ -468,6 +469,7 @@ fn load_owned_task(
         latest_attempt: Some(latest_attempt),
         latest_coding_run,
         latest_endpoint_execution,
+        unresolved_operation: has_unresolved_operation(conn, task_id)?,
     })
 }
 
@@ -650,6 +652,7 @@ fn materialize_expired_latest_attempt(
     {
         return Ok(());
     }
+    require_no_unresolved_operation(transaction, &task.task_id)?;
     transaction
         .execute(
             "UPDATE wc_agent_task_attempts

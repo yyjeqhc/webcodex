@@ -5,7 +5,7 @@
 //! commit a Task without its attention events or Wait matches.
 
 use super::{
-    require_current_attempt, retire_pre_dispatch_endpoint_execution_for_attempt,
+    require_current_attempt, require_no_unresolved_operation, retire_pre_dispatch_endpoint_execution_for_attempt,
     AgentTaskAttemptState, AgentTaskState, AttemptAuthority, StoredTask,
 };
 use crate::agent_attention::create_agent_task_terminal_attention_in_transaction;
@@ -34,6 +34,7 @@ pub(super) fn complete_attempt_in_transaction(
     let attempt_id = authority.attempt_id;
     let assignee_agent_id = authority.assignee_agent_id;
     let _attempt = require_current_attempt(transaction, task, authority, now)?;
+    require_no_unresolved_operation(transaction, task_id)?;
     let attempt_state = match outcome {
         AgentTaskState::Succeeded => AgentTaskAttemptState::Succeeded,
         AgentTaskState::Failed => AgentTaskAttemptState::Failed,

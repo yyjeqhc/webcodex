@@ -75,6 +75,8 @@ fn agent_task_recovery_kind(
         "agent_task_attempt_stale"
         | "agent_task_execution_active"
         | "agent_task_execution_outcome_unknown"
+        | "agent_task_operation_unresolved"
+        | "agent_task_project_operation_unresolved"
         | "agent_task_coding_run_identity_mismatch"
         | "agent_task_coding_run_observation_conflict"
         | "agent_task_coding_run_observation_stale" => RecoveryKind::Reconcile,

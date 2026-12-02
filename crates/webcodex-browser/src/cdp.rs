@@ -1775,18 +1775,56 @@ impl BrowserBackend for CdpBackend {
 
     fn close_page(&mut self, target_id: &str) -> BrowserResult<()> {
         let deadline = Instant::now() + REQUEST_TIMEOUT;
-        let result = self
-            .browser_call_until(
-                "Target.closeTarget",
-                json!({ "targetId": target_id }),
-                true,
-                deadline,
-            )
-            .map(|_| ());
-        if result.is_ok() {
-            self.collectors.remove(target_id);
+        self.browser_call_until(
+            "Target.closeTarget",
+            json!({ "targetId": target_id }),
+            true,
+            deadline,
+        )
+        .map_err(|mut error| {
+            if error.execution_state == crate::types::ExecutionState::OutcomeUnknown {
+                error.recovery_action = Some("pages");
+            }
+            error
+        })?;
+
+        // Chromium can acknowledge Target.closeTarget before the exact target
+        // disappears from /json/list. Returning success early lets Supervisor
+        // discard the page identity and then mint a new one for the same tab.
+        // The external bridge already awaits chrome.tabs.remove; preserve that path.
+        if let CdpOwner::Owned {
+            child, endpoint, ..
+        } = &mut self.owner
+        {
+            let port = endpoint.port().unwrap_or_default();
+            confirm_closed_target(deadline, |deadline| {
+                let exited = |child: &mut ManagedChild| {
+                    child
+                        .try_wait()
+                        .map(|status| status.is_some())
+                        .map_err(|error| {
+                            BrowserError::observed(
+                                "cdp_process_check_failed",
+                                format!(
+                                    "Could not verify the exact owned Browser process: {error}"
+                                ),
+                                None,
+                            )
+                        })
+                };
+                // Closing the last tab can end the exact owned process.
+                if exited(child)? {
+                    return Ok(true);
+                }
+                let observed = fetch_page_descriptors(port, deadline);
+                if exited(child)? {
+                    return Ok(true);
+                }
+                target_absent(&observed?, target_id)
+            })?;
         }
-        result
+        self.collectors.remove(target_id);
+        Ok(())
     }
 
     fn shutdown(&mut self, timeout: Duration) -> BrowserResult<()> {
@@ -1819,6 +1857,56 @@ impl BrowserBackend for CdpBackend {
         let _ = child.try_wait();
         Ok(())
     }
+}
+
+// Use the full bounded descriptor list, not the truncated page projection:
+// only an exact, valid target inventory can prove a target is absent.
+fn target_absent(descriptors: &[Value], target_id: &str) -> BrowserResult<bool> {
+    let mut present = false;
+    for descriptor in descriptors {
+        let id = descriptor
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| {
+                BrowserError::observed(
+                    "cdp_list_invalid",
+                    "CDP target inventory contained an invalid target identity",
+                    None,
+                )
+            })?;
+        present |= id == target_id;
+    }
+    Ok(!present)
+}
+
+fn confirm_closed_target(
+    deadline: Instant,
+    mut observe_absence: impl FnMut(Instant) -> BrowserResult<bool>,
+) -> BrowserResult<()> {
+    while Instant::now() < deadline {
+        let absent = observe_absence(deadline).map_err(|error| {
+            BrowserError::uncertain(
+                "page_close_unconfirmed",
+                format!(
+                    "Close was dispatched but target absence could not be confirmed: {}",
+                    error.message
+                ),
+                "pages",
+            )
+        })?;
+        if absent && Instant::now() < deadline {
+            return Ok(());
+        }
+        std::thread::sleep(
+            Duration::from_millis(10).min(deadline.saturating_duration_since(Instant::now())),
+        );
+    }
+    Err(BrowserError::uncertain(
+        "page_close_unconfirmed",
+        "Close was dispatched but target absence was not confirmed within the shared CDP deadline",
+        "pages",
+    ))
 }
 
 fn pre_dispatch_error(mut error: BrowserError) -> BrowserError {

@@ -832,6 +832,12 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
             if (!projection || !sameIdentity(projection, stale)) throw malformedResult(response);
             el("binding").textContent = "Unavailable";
             el("status").textContent = "Connection unavailable. Queued work is preserved.";
+            // A live probe is a point-in-time observation, not a lease renewal.
+            // A previously bound View keeps polling; the next failed heartbeat
+            // must be allowed to reconcile again if the lease expires meanwhile.
+            // Do not restart exhausted initial binds or retry rejected/malformed
+            // recovery envelopes. The Server remains the replacement authority.
+            if (bindingId) endpointRecoveryProbeEpoch = -1;
             return false;
           }
           accepted = acceptReplacementIdentity(response, stale);
@@ -1046,7 +1052,7 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
 
   request("ui/initialize", {
     protocolVersion: APP_PROTOCOL,
-    appInfo: { name: "webcodex-agent-continuation-app", title: "WebCodex Agent Continuation", version: "25.0.0" },
+    appInfo: { name: "webcodex-agent-continuation-app", title: "WebCodex Agent Continuation", version: "26.0.0" },
     appCapabilities: {},
   }).then(() => {
     if (tornDown) return;

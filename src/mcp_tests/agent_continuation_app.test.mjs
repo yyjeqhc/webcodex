@@ -801,6 +801,25 @@ for (const invalid of ["old Endpoint", "old generation", "new generation", "proj
   });
 }
 
+test("live recovery probe does not permanently suppress later expiry during a heartbeat outage", async () => {
+  const view = await boundView();
+  await view.reject(view.calls("get_agent_continuation_state")[0]);
+  await view.reply(view.calls("recover_agent_continuation_endpoint")[0], toolResult({
+    agent_continuation: projection,
+    endpoint_recovery: { kind: "controller_live", replacement: null, successor_needs_recovery: false },
+  }));
+  assert.equal(view.calls("bind_agent_continuation").length, 1);
+  await view.fireTimers(3000);
+  await view.reject(view.calls("get_agent_continuation_state").at(-1));
+  const recovery = view.calls("recover_agent_continuation_endpoint")[1];
+  assert.ok(recovery, "an exact live probe is not permanent proof against subsequent expiry");
+  assert.deepEqual(businessArgs(recovery), businessArgs(view.calls("recover_agent_continuation_endpoint")[0]));
+  await view.reply(recovery, toolResult(replacementOutput()));
+  assert.equal(view.calls("bind_agent_continuation").length, 2);
+  assert.equal(hostMessages(view).length, 0);
+  await view.teardown();
+});
+
 test("healthy heartbeat permits a later expiry probe on the same long-lived card", async () => {
   const view = await boundView();
   await view.reject(view.calls("get_agent_continuation_state")[0]);

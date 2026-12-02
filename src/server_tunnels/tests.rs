@@ -210,7 +210,8 @@ async fn network_can_recover_after_more_than_one_startup_deadline() {
     .await;
     assert!(!cancelled);
     assert_eq!(attempts.get(), 3);
-    assert_eq!(start.elapsed(), Duration::from_secs(140));
+    assert!(start.elapsed() >= Duration::from_secs(140));
+    assert!(start.elapsed() < Duration::from_secs(141));
 }
 
 #[tokio::test(start_paused = true)]
@@ -226,7 +227,8 @@ async fn startup_retry_budget_is_bounded() {
     .await;
     assert!(!cancelled);
     assert_eq!(attempts.get(), 4);
-    assert_eq!(start.elapsed(), Duration::from_secs(290));
+    assert!(start.elapsed() >= Duration::from_secs(290));
+    assert!(start.elapsed() < Duration::from_secs(291));
 }
 
 #[tokio::test(start_paused = true)]

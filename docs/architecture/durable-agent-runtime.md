@@ -930,7 +930,8 @@ and later Endpoint registration schedules the Agent again; there is no busy wait
 Message/Delivery, implicit Task failure, or lease extension. If the TaskAttempt expires
 before exact model takeover, claim/other authoritative mutation paths retire the
 pre-fence Task Wake when still possible, the old Attempt remains stale, and the existing
-Task retry/Ready semantics require an explicit new Attempt. A post-fence
+Task retry/Ready semantics permit a new Attempt; the Goal watchdog can requeue
+a narrowly eligible unconsumed Attempt. A post-fence
 `delivery_unknown` observation remains exactly consumable and is never blindly
 re-dispatched.
 
@@ -958,8 +959,19 @@ Goal, Session and Project authorization. No raw attempt identities or proofs
 are exposed to the card.
 
 The Server logs changes of observed diagnostic state with bounded in-memory
-deduplication; no persistent recovery decision or Wake is fabricated. This
-stage intentionally does **not** revoke a live lease or force a successor.
+deduplication. For an exact active Goal with an expired, never-consumed,
+unpinned Endpoint Attempt, the watchdog can atomically create one successor
+Attempt and its pending Wake using the existing Task lifecycle. It requires a
+current wake-capable Endpoint, a Project reference, no observed active Project
+Jobs (including hidden Jobs), and no unresolved post-dispatch Wake on the
+Agent. Pending/claimed predecessors can be retired by the existing expiry
+logic; delivered/uncertain predecessors must first pass the existing Host
+polling retirement rules. The writer transaction rechecks exact latest Attempt,
+generation, Goal ownership and consumption evidence. Repeated scans and manual
+replacement races cannot create duplicate successors. The original Goal and
+Task remain unchanged in identity. This is a durable requeue, not proof of
+Host delivery or productive execution. Consumed model turns and unexpired
+leases remain outside automatic replacement; silence alone is not authority.
 A stalled Goal must resume from actual state, not from a replay of every
 individual operation. Use the existing Runner service supervisor to restart
 a failed process; verify the old execution has stopped, inspect active Jobs,

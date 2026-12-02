@@ -5475,6 +5475,15 @@ fn assert_expired_unconsumed_task_wake_recovery(accepted: bool) {
             rusqlite::params![fixture.task_attempt_id, wall_now_ms() - 1],
         )
         .unwrap();
+    let goal=db.create_goal(&owner,NewGoal{
+        title:"Recover unconsumed Goal".into(),objective:"Resume the original task".into(),
+        controller_agent_id:Some(fixture.assignee.clone()),completion_conditions:vec![],steps:vec![],
+        idempotency_key:"unknown-task-recovery-goal".into(),
+    }).unwrap().goal.summary.goal_id;
+    db.associate_goal_agent_task(&owner,&goal,&fixture.task_id,"unknown-task-recovery-goal-link").unwrap();
+    let observed=db.execution_progress_page(wall_now_ms(),None).unwrap().observations.pop().unwrap();
+    assert!(db.recover_unconsumed_goal_attempt(&observed,wall_now_ms()).unwrap().is_none(),
+        "Watchdog must not bypass existing post-dispatch retirement");
     // The read-only Host bootstrap must stop showing the obsolete Wake even
     // before the canonical claim path performs transactional retirement.
     assert!(db
@@ -5834,6 +5843,7 @@ fn execution_progress_real_consumed_wake_and_diagnostics() {
     assert_eq!(db.execution_progress_page(consumed + 94_000, None).unwrap().observations[0], recent);
     let expired = db.execution_progress_page(initial.lease_expires_at_ms, None).unwrap().observations.pop().unwrap();
     assert_eq!(expired.state, AttemptExpired);
+    assert!(db.recover_unconsumed_goal_attempt(&expired,initial.lease_expires_at_ms).unwrap().is_none());
     assert_eq!(expired.state_with_active_project_jobs(1), ActiveProjectJobs);
     // The canonical expiry transition persists Ready, not Active. The
     // watchdog must still report the latest expired Endpoint Attempt.
@@ -5845,4 +5855,47 @@ fn execution_progress_real_consumed_wake_and_diagnostics() {
     }
     assert_eq!(db.execution_progress_page(initial.lease_expires_at_ms, None).unwrap().observations[0].state, AttemptExpired);
     assert_eq!(attempt_lease_expires_at(&db, &fixture.task_attempt_id), initial.lease_expires_at_ms);
+}
+
+#[test]
+fn watchdog_requeues_expired_unconsumed_goal_wake_once() {
+    use crate::ExecutionProgressState::*;
+    let temp=tempfile::tempdir().unwrap();
+    let path=temp.path().join("watchdog-requeue.db");
+    let db=Database::open(&path).unwrap();
+    let owner=principal('4');
+    let agent=agent(&db,&owner,"watchdog-requeue-agent");
+    let task=create_assigned_task(&db,&owner,&agent,"watchdog-requeue-task");
+    let started_at=wall_now_ms();
+    let started=start(&db,&owner,&task,&agent,"watchdog-requeue-first",started_at);
+    let execution=db.start_agent_task_endpoint_continuation_at(
+        &owner,&task,&started.attempt.attempt_id,&agent,&started.attempt_fence,
+        started.attempt.attempt_controller_generation,started_at).unwrap().execution;
+    let goal=db.create_goal(&owner,NewGoal{
+        title:"Recover Goal".into(),objective:"Resume the same Goal".into(),
+        controller_agent_id:Some(agent.clone()),completion_conditions:vec![],steps:vec![],
+        idempotency_key:"watchdog-requeue-goal".into(),
+    }).unwrap().goal.summary.goal_id;
+    db.associate_goal_agent_task(&owner,&goal,&task,"watchdog-requeue-link").unwrap();
+    let expiry=started.attempt.lease_expires_at_unix_ms;
+    let observation=db.execution_progress_page(expiry,None).unwrap().observations.pop().unwrap();
+    assert_eq!(observation.state,AttemptExpired);
+    assert!(db.recover_unconsumed_goal_attempt(&observation,expiry).unwrap().is_none(),"Host offline");
+    let endpoint=attach_wake_endpoint(&db,&owner,&agent,"ChatGPT",Some("watchdog-requeue-view"),"watchdog-requeue-endpoint");
+    assert!(endpoint.lease_expires_at_unix_ms>expiry);
+    assert!(db.recover_unconsumed_goal_attempt(&observation,expiry-1).unwrap().is_none(),"old lease still valid");
+    let mut stale=observation.clone();stale.attempt_controller_generation+=1;
+    assert!(db.recover_unconsumed_goal_attempt(&stale,expiry).unwrap().is_none());
+    assert_eq!(db.recover_unconsumed_goal_attempt(&observation,expiry).unwrap(),Some(agent.clone()));
+    assert_eq!(db.agent_wake(&execution.wake_id).unwrap().unwrap().state,AgentWakeState::Retired);
+    drop(db);
+    let db=Database::open(&path).unwrap();
+    assert!(db.recover_unconsumed_goal_attempt(&observation,expiry+1).unwrap().is_none());
+    let next=db.execution_progress_page(expiry+1,None).unwrap().observations.pop().unwrap();
+    assert_ne!(next.attempt_id,observation.attempt_id);
+    assert_eq!(next.state,AwaitingHost);
+    assert_eq!(next.task_id,task);
+    let conn=db.conn_for_tests();
+    let total:i64=conn.query_row("SELECT COUNT(*) FROM wc_agent_task_attempts WHERE task_id=?1",[&task],|r|r.get(0)).unwrap();
+    assert_eq!(total,2);
 }

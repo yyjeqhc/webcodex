@@ -817,10 +817,11 @@ explicitly allow remote shared-key auth."
         }
     });
     // Observe durable Goal execution independently of any MCP App View.
-    // This is deliberately diagnostic-only until Job and Attempt fencing
-    // share an authoritative execution admission boundary.
+    // Only expired never-consumed Wakes with no uncertain dispatch can be
+    // requeued automatically. Consumed-turn silence remains diagnostic.
     let progress_db = db.clone();
     let progress_registry = runner_registry.clone();
+    let progress_continuations = tool_runtime.agent_continuations.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(
             webcodex_store::EXECUTION_PROGRESS_SWEEP_INTERVAL_SECS,
@@ -844,10 +845,30 @@ explicitly allow remote shared-key auth."
                     cursor = page.next_cursor;
                     let projects: Vec<&str> = page.observations.iter()
                         .filter_map(|row| row.project_id.as_deref()).collect();
-                    let active_jobs = progress_registry.count_active_jobs_for_projects(None, &projects).await;
+                    let active_jobs = progress_registry.count_watchdog_active_project_jobs(&projects).await;
                     for row in page.observations {
                         let state = row.state_with_active_project_jobs(row.project_id.as_ref()
                             .and_then(|project| active_jobs.get(project)).copied().unwrap_or(0));
+                        if state == webcodex_store::ExecutionProgressState::AttemptExpired
+                            && row.wake_consumed_at_ms.is_none() && row.project_id.is_some()
+                        {
+                            let recovery_db=progress_db.clone();
+                            let candidate=row.clone();
+                            match tokio::task::spawn_blocking(move || recovery_db.recover_unconsumed_goal_attempt(
+                                &candidate,chrono::Utc::now().timestamp_millis())).await {
+                                Ok(Ok(Some(agent))) => {
+                                    tracing::info!(goal_id=%row.goal_id,task_id=%row.task_id,
+                                        "Execution watchdog requeued expired unconsumed Goal Wake");
+                                    if let Some(controller)=progress_continuations.as_ref(){
+                                        controller.schedule_agent(&agent);
+                                    }
+                                    continue;
+                                }
+                                Ok(Ok(None)) => {}
+                                Ok(Err(error)) => tracing::warn!("Goal Wake recovery rejected: {error}"),
+                                Err(error) => tracing::warn!("Goal Wake recovery worker failed: {error}"),
+                            }
+                        }
                         if seen.len() >= 1024 { seen.clear(); }
                         let key = (row.goal_id.clone(), row.attempt_id.clone(), row.attempt_controller_generation);
                         if seen.insert(key, state) == Some(state) { continue; }

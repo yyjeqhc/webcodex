@@ -209,11 +209,20 @@ fn managed_browser_minimized_surface_round_trip_live() {
     }
 
     // CDP remains independent of the native visibility state.
-    let count = supervisor.pages(&owned.id, 32).unwrap().len();
+    let baseline = supervisor.pages(&owned.id, 32).unwrap();
+    let count = baseline.len();
     let added = supervisor.new_page(&owned.id).unwrap();
     assert_eq!(supervisor.pages(&owned.id, 32).unwrap().len(), count + 1);
     supervisor.close_page(&owned.id, &added.page_id).unwrap();
-    assert_eq!(supervisor.pages(&owned.id, 32).unwrap().len(), count);
+    let baseline_ids: std::collections::BTreeSet<_> =
+        baseline.iter().map(|page| page.page_id.clone()).collect();
+    let current_ids: std::collections::BTreeSet<_> = supervisor
+        .pages(&owned.id, 32)
+        .unwrap()
+        .into_iter()
+        .map(|page| page.page_id)
+        .collect();
+    assert_eq!(current_ids, baseline_ids);
 
     // Chromium may raise its native window while creating a foreground tab.
     // Test recovery from a genuinely minimized state independently of CDP.

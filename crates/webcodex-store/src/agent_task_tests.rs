@@ -190,7 +190,9 @@ fn prepared_endpoint_takeover_fixture(
         .unwrap()
         .unwrap();
     assert_eq!(claim.wake.wake_id, execution.execution.wake_id);
-    db.prepare_agent_wake_dispatch(
+    assert_eq!(attempt_lease_expires_at(db, &started.attempt.attempt_id),
+        pre_dispatch_lease_expires_at_unix_ms, "claim alone does not extend the short lease");
+    db.prepare_agent_wake_dispatch_at(
         owner,
         &assignee,
         &endpoint.endpoint_id,
@@ -199,12 +201,13 @@ fn prepared_endpoint_takeover_fixture(
         &claim.attempt.attempt_id,
         &claim.claim_fence,
         &claim.consume_token,
+        started_at + 2,
     )
     .unwrap();
     assert_eq!(
         attempt_lease_expires_at(db, &started.attempt.attempt_id),
-        pre_dispatch_lease_expires_at_unix_ms,
-        "claim and prepare do not extend the short pre-dispatch lease"
+        started_at + 2 + AGENT_TASK_ENDPOINT_DISPATCH_GRACE_MS,
+        "Prepared must reserve scheduling grace before calling the Host"
     );
     let task_attempt_controller_generation = db
         .read_agent_task(owner, &task_id)
@@ -251,7 +254,7 @@ fn dispatched_endpoint_takeover_fixture(
     assert_eq!(
         attempt_lease_expires_at(db, &fixture.task_attempt_id),
         fixture.dispatch_grace_expires_at_unix_ms,
-        "first durable Host dispatch outcome establishes only the bounded scheduling grace"
+        "Host ACK preserves the already established Prepared scheduling grace"
     );
     fixture
 }
@@ -3383,7 +3386,7 @@ fn endpoint_dispatch_outcomes_grant_bounded_one_shot_scheduling_grace() {
         accepted_at,
     )
     .unwrap();
-    let accepted_grace = accepted_at + AGENT_TASK_ENDPOINT_DISPATCH_GRACE_MS;
+    let accepted_grace = accepted.dispatch_grace_expires_at_unix_ms;
     assert_eq!(
         attempt_lease_expires_at(&db, &accepted.task_attempt_id),
         accepted_grace,
@@ -3420,7 +3423,7 @@ fn endpoint_dispatch_outcomes_grant_bounded_one_shot_scheduling_grace() {
         unknown_at,
     )
     .unwrap();
-    let unknown_grace = unknown_at + AGENT_TASK_ENDPOINT_DISPATCH_GRACE_MS;
+    let unknown_grace = unknown.dispatch_grace_expires_at_unix_ms;
     assert_eq!(
         attempt_lease_expires_at(&db, &unknown.task_attempt_id),
         unknown_grace,
@@ -3482,7 +3485,7 @@ fn prepared_task_wake_host_binding_loss_gets_one_shot_dispatch_grace() {
         db.agent_wake(&fixture.wake_id).unwrap().unwrap().state,
         AgentWakeState::DeliveryUnknown
     );
-    let grace_expiry = recovery_at + AGENT_TASK_ENDPOINT_DISPATCH_GRACE_MS;
+    let grace_expiry = fixture.dispatch_grace_expires_at_unix_ms;
     assert_eq!(
         attempt_lease_expires_at(&db, &fixture.task_attempt_id),
         grace_expiry,
@@ -3554,7 +3557,7 @@ fn server_takeover_preserves_prepared_task_dispatch_uncertainty_with_bounded_gra
         db.agent_wake(&fixture.wake_id).unwrap().unwrap().state,
         AgentWakeState::DeliveryUnknown
     );
-    let grace_expiry = recovery_at + AGENT_TASK_ENDPOINT_DISPATCH_GRACE_MS;
+    let grace_expiry = fixture.dispatch_grace_expires_at_unix_ms;
     assert_eq!(
         attempt_lease_expires_at(&db, &fixture.task_attempt_id),
         grace_expiry,
@@ -3604,7 +3607,7 @@ fn endpoint_dispatch_grace_fails_closed_for_expired_or_wrong_exact_binding() {
     let owner = principal('8');
     let started_at = wall_now_ms();
     let fixture = prepared_endpoint_takeover_fixture(&db, &owner, "dispatch-fence", started_at);
-    let pre_dispatch_lease = fixture.pre_dispatch_lease_expires_at_unix_ms;
+    let pre_dispatch_lease = fixture.dispatch_grace_expires_at_unix_ms;
 
     for (endpoint_id, generation, wake_id) in [
         (
@@ -3958,6 +3961,32 @@ fn consumed_endpoint_attempt_handoff_is_atomic_replayable_and_repeatable_after_r
         handoff(&db).unwrap().execution.wake_id,
         next.execution.wake_id
     );
+}
+
+#[test]
+fn prepared_task_wake_can_consume_after_short_lease_before_host_ack() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = Database::open(&temp.path().join("prepared-slow-host.db")).unwrap();
+    let owner = principal('0');
+    let started_at = wall_now_ms();
+    let fixture = prepared_endpoint_takeover_fixture(&db, &owner, "slow-host", started_at);
+    let consume_at = fixture.pre_dispatch_lease_expires_at_unix_ms + 15_000;
+    assert!(consume_at < fixture.dispatch_grace_expires_at_unix_ms);
+    let consumed = db.consume_agent_wake_at(
+        &owner, &fixture.assignee, &fixture.endpoint_id,
+        fixture.endpoint_controller_generation, &fixture.wake_id,
+        &fixture.consume_token, consume_at,
+    ).unwrap();
+    assert!(consumed.state_changed);
+    let active_lease = consume_at + AGENT_TASK_ENDPOINT_TAKEOVER_LEASE_MS;
+    assert_eq!(attempt_lease_expires_at(&db, &fixture.task_attempt_id), active_lease);
+    db.complete_agent_wake_delivery_at(
+        &owner, &fixture.assignee, &fixture.endpoint_id,
+        fixture.endpoint_controller_generation, &fixture.wake_id,
+        &fixture.wake_attempt_id, &fixture.wake_claim_fence, consume_at + 1,
+    ).unwrap();
+    assert_eq!(attempt_lease_expires_at(&db, &fixture.task_attempt_id), active_lease,
+        "late Host ACK cannot modify the consumed turn reservation");
 }
 
 #[test]

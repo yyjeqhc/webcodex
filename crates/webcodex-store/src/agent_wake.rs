@@ -795,6 +795,25 @@ impl Database {
         claim_fence: &str,
         consume_token: &str,
     ) -> Result<AgentWakePrepared, CommunicationStoreError> {
+        self.prepare_agent_wake_dispatch_at(
+            principal, agent_id, endpoint_id, expected_controller_generation,
+            wake_id, attempt_id, claim_fence, consume_token, now_unix_ms(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_agent_wake_dispatch_at(
+        &self,
+        principal: &CommunicationPrincipal,
+        agent_id: &str,
+        endpoint_id: &str,
+        expected_controller_generation: i64,
+        wake_id: &str,
+        attempt_id: &str,
+        claim_fence: &str,
+        consume_token: &str,
+        now: i64,
+    ) -> Result<AgentWakePrepared, CommunicationStoreError> {
         validate_wake_mutation_ids(agent_id, endpoint_id, wake_id, attempt_id)?;
         validate_communication_principal(principal)?;
         validate_proof(
@@ -802,7 +821,6 @@ impl Database {
             AGENT_WAKE_CONSUME_TOKEN_PREFIX,
             "invalid_wake_consume_token",
         )?;
-        let now = now_unix_ms();
         let mut conn = self.lock_connection(crate::StoreDomain::AgentWake);
         let transaction = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -896,6 +914,12 @@ impl Database {
             )
             .map_err(store_error)?;
         let wake = load_wake(&transaction, wake_id)?.expect("prepared Wake must exist");
+        // The external Host callback can outlive the ordinary 60-second
+        // Attempt lease (or deliver a model turn before reporting its result).
+        // Establish the bounded dispatch reservation at the durable fence.
+        reserve_agent_task_endpoint_dispatch_grace_in_transaction(
+            &transaction, principal, &wake, endpoint_id, expected_controller_generation, now,
+        )?;
         let attempt = load_attempt(&transaction, attempt_id)?.expect("prepared Attempt must exist");
         let envelope = wake_envelope(
             &transaction,
@@ -2500,7 +2524,19 @@ fn reserve_agent_task_endpoint_dispatch_grace_in_transaction(
             "Agent Task Wake is missing source_task_attempt_id",
         )
     })?;
-    let grace_expires_at = now.saturating_add(AGENT_TASK_ENDPOINT_DISPATCH_GRACE_MS);
+    // Anchor the one-shot reservation to the durable Prepared timestamp.
+    // A delayed ACK, uncertain dispatch, restart, or repeated reconciliation
+    // may observe the reservation, but must never move its deadline forward.
+    let prepared_at: i64 = transaction
+        .query_row(
+            "SELECT prepared_at_unix_ms FROM wc_agent_wake_attempts
+             WHERE attempt_id = ?1 AND wake_id = ?2 AND endpoint_id = ?3
+               AND controller_generation = ?4",
+            params![wake.claimed_attempt_id, wake.wake_id, endpoint_id, endpoint_controller_generation],
+            |row| row.get(0),
+        )
+        .map_err(store_error)?;
+    let grace_expires_at = prepared_at.saturating_add(AGENT_TASK_ENDPOINT_DISPATCH_GRACE_MS);
     let extended = transaction
         .execute(
             "UPDATE wc_agent_task_attempts

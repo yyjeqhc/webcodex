@@ -85,8 +85,7 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
   const MAX_AUTOMATIC_MESSAGE_CHARS = 1536;
   const VISIBLE_POLL_MS = 3000;
   const HIDDEN_HEARTBEAT_MS = 15000;
-  const DEFERRED_EXPIRY_PROBE_MS = 125000;
-  const DISPATCH_STATES = new Set(["dispatch_prepared", "dispatch_accepted", "dispatch_unknown", "continuation_consumed"]);
+  const LIVE_ENDPOINT_RETRY_MS = 30000;  const DISPATCH_STATES = new Set(["dispatch_prepared", "dispatch_accepted", "dispatch_unknown", "continuation_consumed"]);
   const WAIT_STATES = new Set(["waiting", "triggered", "resumed", "cancelled"]);
   let nextAppCallSequence = 1;
   let appCallPrefix = null;
@@ -96,9 +95,9 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
   let initialResultUnavailable = false;
   let identityEpoch = 0;
   let endpointRecoveryProbeEpoch = -1;
-  let deferredExpiryEpoch = -1;
-  let deferredExpiryTimer = null;
-  let bindingId = null;
+  let endpointRecoveryRetryAt = 0;
+  let bindRetryNotBefore = 0;
+  let pageSuspended = false;  let bindingId = null;
   let timer = null;
   let coordinationInFlight = false;
   let hostInitialized = false;
@@ -347,6 +346,8 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
     // exact bind/heartbeat proves this generation healthy again, a later lease
     // expiry must be allowed to probe replacement on the same long-lived card.
     endpointRecoveryProbeEpoch = -1;
+    endpointRecoveryRetryAt = 0;
+    bindRetryNotBefore = 0;
   }
 
   function acceptIdentity(candidate) {
@@ -418,6 +419,8 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
     };
     identityEpoch++;
     endpointRecoveryProbeEpoch = -1;
+    endpointRecoveryRetryAt = 0;
+    bindRetryNotBefore = 0;
     bindingId = null;
     bindingStarted = false;
     bindAttempts = 0;
@@ -626,11 +629,12 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
   }
 
   function scheduleNext() {
-    if (tornDown) return;
+    if (tornDown || pageSuspended) return;
     if (timer !== null) clearTimeout(timer);
     const scheduledEpoch = identityEpoch;
     const scheduledAt = performance.now();
-    const delayMs = document.hidden ? HIDDEN_HEARTBEAT_MS : VISIBLE_POLL_MS;
+    const delayMs = Math.max(document.hidden ? HIDDEN_HEARTBEAT_MS : VISIBLE_POLL_MS,
+      bindingId ? 0 : bindRetryNotBefore - performance.now());
     timing("poll_scheduled", { delay_ms: delayMs });
     timer = setTimeout(() => {
       timer = null;
@@ -763,7 +767,7 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
       return;
     }
 
-    if (tornDown) return;
+    if (tornDown || pageSuspended) return;
     // This process-local marker is set before the Host call. Reload/loss cannot
     // cause a blind resend: replacement binding reconciles prepared -> unknown.
     dispatchStarted = wake.attempt_id;
@@ -814,27 +818,13 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
     prepareUncertain = null;
   }
 
-  function deferInitialExpiryProbe(stale, projection) {
-    // An initial bind can fail before the Server's 120s lease expires.
-    // One delayed authoritative probe per generation, independent of the
-    // heartbeat timer, permits natural expiry without restarting bind retries.
-    if (tornDown || bindingId || deferredExpiryEpoch === stale.epoch
-      || !Number.isSafeInteger(projection.endpoint_lease_expires_at_unix_ms)
-      || projection.endpoint_lease_expires_at_unix_ms <= 0) return;
-    deferredExpiryEpoch = stale.epoch;
-    if (deferredExpiryTimer !== null) clearTimeout(deferredExpiryTimer);
-    deferredExpiryTimer = setTimeout(async () => {
-      deferredExpiryTimer = null;
-      if (tornDown || bindingId || !snapshotIsCurrent(stale)) return;
-      endpointRecoveryProbeEpoch = -1;
-      if (await recoverExpiredEndpoint()) void maybeStartBinding();
-    }, DEFERRED_EXPIRY_PROBE_MS);
-  }
-
   async function recoverExpiredEndpoint() {
     let stale = identitySnapshot();
-    if (!stale || !viewBindingId || endpointRecoveryProbeEpoch === stale.epoch) return false;
+    if (!stale || !viewBindingId || pageSuspended) return false;
+    if (endpointRecoveryProbeEpoch === stale.epoch &&
+      (!endpointRecoveryRetryAt || performance.now() < endpointRecoveryRetryAt)) return false;
     endpointRecoveryProbeEpoch = stale.epoch;
+    endpointRecoveryRetryAt = 0;
     el("binding").textContent = "Reconnecting";
     el("status").textContent = "Reconnecting…";
     let lastError = null;
@@ -853,16 +843,11 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
             && recovery.successor_needs_recovery === false) {
             const projection = projectionOf(response);
             if (!projection || !sameIdentity(projection, stale)) throw malformedResult(response);
-            el("binding").textContent = "Unavailable";
-            el("status").textContent = "Connection unavailable. Queued work is preserved.";
-            // A live probe is a point-in-time observation, not a lease renewal.
-            // A previously bound View keeps polling; the next failed heartbeat
-            // must be allowed to reconcile again if the lease expires meanwhile.
-            // Do not restart exhausted initial binds or retry rejected/malformed
-            // recovery envelopes. The Server remains the replacement authority.
-            if (bindingId) endpointRecoveryProbeEpoch = -1;
-            else deferInitialExpiryProbe(stale, projection);
-            return false;
+            // A live lease is a point-in-time observation, not a terminal
+            // recovery decision. Re-probe after a quiet interval; never rotate a live lease.
+            endpointRecoveryRetryAt = performance.now() + LIVE_ENDPOINT_RETRY_MS;
+            el("binding").textContent = "Reconnecting";
+            el("status").textContent = "Connection interrupted · retrying…";            return false;
           }
           accepted = acceptReplacementIdentity(response, stale);
           if (accepted) break;
@@ -872,7 +857,18 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
           if (tornDown || !snapshotIsCurrent(stale) || (error && error.definitive)) break;
         }
       }
-      if (!accepted) break;
+      if (!accepted) {
+        // A timeout is not evidence of a failed replacement. The same exact
+        // Window/endpoint recovery request can be replayed after cooldown.
+        // Do not re-arm on a definitive refusal or malformed identity.
+        if (!tornDown && snapshotIsCurrent(stale) && lastError?.hostFailureKind === "bridge-timeout") {
+          endpointRecoveryRetryAt = performance.now() + LIVE_ENDPOINT_RETRY_MS;
+          el("binding").textContent = "Reconnecting";
+          el("status").textContent = "Connection interrupted · retrying…";
+          return false;
+        }
+        break;
+      }
       if (!accepted.successorNeedsRecovery) return true;
       stale = identitySnapshot();
       if (!stale) return false;
@@ -889,31 +885,28 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
   }
 
   async function reconcile() {
-    if (tornDown || !identity || !bindingId || coordinationInFlight) return scheduleNext();
+    if (tornDown || pageSuspended || !identity || !bindingId || coordinationInFlight) return scheduleNext();
     coordinationInFlight = true;
     try {
       await retryPendingFinish();
       const projection = await heartbeat();
-      if (!projection) return;
+      if (!projection || pageSuspended) return;
       if (waitId) {
         try { await refreshWaitState(); } catch (_) {}
         renderWaitStatus(projection);
       }
-      // Retry the old ACK first. If the Server projects a different Wake,
-      // acquire is the authoritative reconciliation: it returns the old
-      // unresolved claim or a distinct, fenced successor. Never discard the
-      // pending ACK based only on the read projection or a null acquisition.
-      if (pendingFinish && (!projection.wake
-          || projection.wake.wake_id === pendingFinish.wake.wake_id)) return;
+      // Retry the old ACK first. Only a distinct authoritative acquired Wake
+      // may retire a pending ACK. Suspension never dispatches new work.
+      if (pageSuspended || (pendingFinish && (!projection.wake
+          || projection.wake.wake_id === pendingFinish.wake.wake_id))) return;
       if (!projection.wake || projection.dispatch_observation === "continuation_consumed") return;
       const wake = await acquire();
-      if (!wake || tornDown) return;
+      if (!wake || tornDown || pageSuspended) return;
       if (pendingFinish) {
         if (wake.wake_id === pendingFinish.wake.wake_id
             || wake.attempt_id === pendingFinish.wake.attempt_id) return;
         pendingFinish = null;
-      }
-      if (wake.dispatch_observation === "dispatch_accepted" || wake.dispatch_observation === "dispatch_unknown") return;
+      }      if (wake.dispatch_observation === "dispatch_accepted" || wake.dispatch_observation === "dispatch_unknown") return;
       if (wake.dispatch_observation === "dispatch_prepared") {
         // A prepared Attempt without this View's pre-call marker is never resent.
         if (dispatchStarted !== wake.attempt_id) {
@@ -1002,7 +995,8 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
   }
 
   async function maybeStartBinding() {
-    if (!hostInitialized || !identity || bindingStarted || timer !== null || tornDown) return;
+    if (!hostInitialized || !identity || bindingStarted || timer !== null || tornDown || pageSuspended) return;
+    if (performance.now() < bindRetryNotBefore) return scheduleNext();
     bindingStarted = true;
     el("binding").textContent = "Connecting";
     el("status").textContent = "Connecting…";
@@ -1022,6 +1016,14 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
             && await recoverExpiredEndpoint();
           if (recovered) {
             void maybeStartBinding();
+          } else if (!tornDown && (!error.definitive || error.endpointExpired === true)
+            && endpointRecoveryRetryAt > performance.now()) {
+            // Preserve the same View fence across bounded retry batches.
+            // A live probe may precede eventual expiry or a recovered bridge.
+            bindingStarted = false;
+            bindAttempts = 0;
+            bindRetryNotBefore = endpointRecoveryRetryAt;
+            scheduleNext();
           } else if (!tornDown) {
             el("binding").textContent = "Unavailable";
             el("status").textContent = diagnostic
@@ -1050,8 +1052,7 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
     tornDown = true;
     if (timer !== null) clearTimeout(timer);
     timer = null;
-    if (deferredExpiryTimer !== null) clearTimeout(deferredExpiryTimer);
-    deferredExpiryTimer = null;
+
     bridge.close();
   }
 
@@ -1081,12 +1082,25 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
     timer = null;
     void reconcile();
   });
-  addEventListener("pagehide", teardown, { once: true });
-  addEventListener("beforeunload", teardown, { once: true });
+  // pagehide.persisted is a reversible browser-cache suspension. Do not
+  // unbind or close the bridge on that path. beforeunload is not a reliable
+  // teardown signal (navigation can be cancelled).
+  addEventListener("pagehide", event => {
+    if (!event.persisted) return teardown();
+    pageSuspended = true;
+    if (timer !== null) clearTimeout(timer);
+    timer = null;
+  });
+  addEventListener("pageshow", event => {
+    if (!event.persisted || tornDown || !pageSuspended) return;
+    pageSuspended = false;
+    if (bindingId) void reconcile();
+    else void maybeStartBinding();
+  });
 
   request("ui/initialize", {
     protocolVersion: APP_PROTOCOL,
-    appInfo: { name: "webcodex-agent-continuation-app", title: "WebCodex Agent Continuation", version: "26.0.0" },
+    appInfo: { name: "webcodex-agent-continuation-app", title: "WebCodex Agent Continuation", version: "27.0.0" },
     appCapabilities: {},
   }).then(() => {
     if (tornDown) return;

@@ -63,6 +63,25 @@ pub(super) fn require_no_unresolved_operation(
 }
 
 impl Database {
+    /// Internal post-authorization admission query. It never exposes the
+    /// owning Task or grants Project access. Expiry/Handoff cannot remove
+    /// protection; only the existing Task terminal state releases enrollment.
+    pub fn project_requires_agent_task_scope(
+        &self,
+        project_id: &str,
+    ) -> Result<bool, CommunicationStoreError> {
+        let conn = self.lock_connection(crate::StoreDomain::AgentTask);
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM wc_agent_task_scoped_projects s
+                JOIN wc_agent_tasks t ON t.task_id = s.task_id
+                WHERE s.project_id = ?1 AND t.state IN ('ready','active'))
+             OR EXISTS(SELECT 1 FROM wc_agent_task_operation_pins WHERE project_id = ?1)",
+            [project_id],
+            |row| row.get(0),
+        )
+        .map_err(store_error)
+    }
+
     /// Atomically validate the exact immutable Attempt reference against
     /// current ownership and consumed Wake, then reserve a single Project
     /// operation. The caller must independently resolve and authorize the
@@ -161,6 +180,25 @@ impl Database {
             ));
         }
         require_no_unresolved_operation(&transaction, &record.task_id)?;
+        let enrollment: Option<String> = transaction
+            .query_row(
+                "SELECT s.task_id FROM wc_agent_task_scoped_projects s
+             JOIN wc_agent_tasks t ON t.task_id = s.task_id
+             WHERE s.project_id = ?1 AND t.state IN ('ready','active')",
+                [authorized_project_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(store_error)?;
+        if enrollment
+            .as_deref()
+            .is_some_and(|task| task != record.task_id)
+        {
+            return Err(CommunicationStoreError::new(
+                "agent_task_project_scope_conflict",
+                "Project is enrolled to a different nonterminal Task",
+            ));
+        }
         let occupied = transaction
             .query_row(
                 "SELECT task_id FROM wc_agent_task_operation_pins WHERE project_id = ?1",
@@ -192,6 +230,13 @@ impl Database {
             )
             .map_err(store_error)?;
         if let Some(job) = job {
+            transaction
+                .execute(
+                    "INSERT INTO wc_agent_task_scoped_projects (project_id, task_id)
+                 VALUES (?1, ?2) ON CONFLICT(project_id) DO UPDATE SET task_id = excluded.task_id",
+                    params![authorized_project_id, record.task_id],
+                )
+                .map_err(store_error)?;
             transaction
                 .execute(
                     "INSERT INTO wc_agent_task_operation_jobs

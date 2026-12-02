@@ -2776,6 +2776,34 @@ async fn attempt_scoped_shell_admits_and_settles_exact_public_job() {
         ToolInvocationMetadata {agent_task_attempt_ref:Some(format!("~ta{selector}")), ..Default::default()},
         ToolProtocolCapabilities::default(),
     );
+    let unscoped = |tool: &str, arguments: Value| {
+        runtime.call_tool_with_invocation_metadata(
+            ToolCallRequest {tool_name:tool.to_owned(), arguments},
+            ToolCallContext {transport:ToolTransport::Mcp, session_id:None, auth:Some(&auth),
+                window:None, record_oauth_scope_denials:false,
+                host_file_import_trust:HostFileImportTrust::Untrusted},
+            ToolInvocationMetadata::default(), ToolProtocolCapabilities::default(),
+        )
+    };
+    assert!(!db.project_requires_agent_task_scope(&project).unwrap());
+    // An ordinary legacy Job may predate enrollment. Do not create a scope
+    // or dispatch a competing scoped Job while the Registry still tracks it.
+    let legacy = runtime.dispatch_with_auth(ToolCall::RunJob {
+        project:project.clone(), command:"echo legacy".into(), session_id:None,
+        timeout_secs:Some(60), cwd:None, purpose:None, shell:None,
+    }, Some(&auth)).await;
+    assert!(legacy.success, "{:?}", legacy);
+    let legacy_job = legacy.output["job_id"].as_str().unwrap().to_string();
+    let legacy_request = wait_for_patch_agent_request(&runtime, client).await;
+    assert_eq!(legacy_request.job_id.as_deref(), Some(legacy_job.as_str()));
+    let denied = call().await.result.unwrap();
+    assert!(!denied.success, "{:?}", denied);
+    assert!(!db.project_requires_agent_task_scope(&project).unwrap());
+    runtime.runner_registry.update_job(RunnerJobUpdateRequest {
+        request_id:Some(legacy_request.request_id), exit_code:Some(0),
+        command_execution_state:Some(ShellCommandExecutionState::Completed),
+        ..runner_job_update(client.into(), "inst".into(), legacy_job.clone(), "completed".into(), true)
+    }).await.unwrap();
     let result = call().await.result.unwrap();
     assert!(result.success, "{:?}", result);
     assert_eq!(result.output["execution_state"], "pending", "{:?}", result);
@@ -2789,6 +2817,18 @@ async fn attempt_scoped_shell_admits_and_settles_exact_public_job() {
     assert_eq!(handoff().unwrap_err().code(), "agent_task_operation_unresolved");
     let competing = call().await.result.unwrap();
     assert!(!competing.success, "{:?}", competing);
+    assert!(db.project_requires_agent_task_scope(&project).unwrap());
+    for (tool, args) in [
+        ("run_shell", json!({"project":project,"command":"echo bypass"})),
+        ("edit_project_files", json!({"project":project,"changes":[
+            {"kind":"create","path":"forbidden.txt","content":"not admitted"}]})),
+    ] {
+        let rejected = unscoped(tool, args).await.result.unwrap();
+        assert!(!rejected.success, "{:?}", rejected);
+        assert_eq!(rejected.output["error_kind"], "agent_task_project_scope_required", "{:?}", rejected);
+        assert_eq!(rejected.output["state_changed"], false);
+    }
+
     runtime.runner_registry.update_job(RunnerJobUpdateRequest {
         request_id:Some(request.request_id), exit_code:Some(0),
         command_execution_state:Some(ShellCommandExecutionState::Completed),
@@ -2796,9 +2836,14 @@ async fn attempt_scoped_shell_admits_and_settles_exact_public_job() {
         ..runner_job_update(client.into(), "inst".into(), job.clone(), "completed".into(), true)
     }).await.unwrap();
     let receipts = db.load_job_receipts(chrono::Utc::now().timestamp()).unwrap();
-    assert_eq!(receipts.len(), 1);
-    assert_eq!(receipts[0].snapshot.job_id, job);
+    assert_eq!(receipts.len(), 2);
+    assert!(receipts.iter().any(|receipt| receipt.snapshot.job_id == job));
+    assert!(receipts.iter().any(|receipt| receipt.snapshot.job_id == legacy_job));
+    assert!(db.project_requires_agent_task_scope(&project).unwrap());
     assert!(handoff().unwrap().state_changed);
+    assert!(db.project_requires_agent_task_scope(&project).unwrap());
+    let bypass = unscoped("run_shell",json!({"project":project,"command":"echo bypass after handoff"})).await.result.unwrap();
+    assert_eq!(bypass.output["error_kind"], "agent_task_project_scope_required", "{:?}", bypass);
     let stale = call().await.result.unwrap();
     assert!(!stale.success, "old Attempt must not admit a new shell: {:?}", stale);
 }

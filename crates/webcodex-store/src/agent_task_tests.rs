@@ -6057,3 +6057,45 @@ fn operation_job_receipt_settles_only_exact_conclusive_identity() {
         "SELECT COUNT(*) FROM wc_agent_task_operation_jobs", [], |row| row.get(0)).unwrap();
     assert_eq!(count, 0);
 }
+
+#[test]
+fn scoped_project_enrollment_survives_settlement_reopen_and_rejects_other_task_until_terminal() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("project-enrollment.db");
+    let db = Database::open(&path).unwrap();
+    let owner = principal('7');
+    let project = "agent:special:reference-only";
+    let make = |db: &Database, label: &str| {
+        let f = dispatched_endpoint_takeover_fixture(db, &owner, label, wall_now_ms());
+        db.consume_agent_wake(&owner, &f.assignee, &f.endpoint_id, f.endpoint_controller_generation,
+            &f.wake_id, &f.consume_token).unwrap();
+        f
+    };
+    let a = make(&db, "project-enrollment-a");
+    let b = make(&db, "project-enrollment-b");
+    let ar = operation_pin_ref(&db, &owner, &a.task_id);
+    let br = operation_pin_ref(&db, &owner, &b.task_id);
+    let reserve = |db: &Database, selector: u64, id: &str| {
+        db.reserve_agent_task_job_operation(&owner, selector, project, crate::AgentTaskOperationJob {
+            job_id: id, request_id: &format!("req-{id}"), client_id: "special",
+            runner_instance_id: "inst", kind: "shell",
+        })
+    };
+    assert!(!db.project_requires_agent_task_scope(project).unwrap());
+    let pin = reserve(&db, ar, "first").unwrap();
+    assert!(db.settle_verified_agent_task_operation(&pin).unwrap());
+    assert!(db.project_requires_agent_task_scope(project).unwrap());
+    assert!(!db.project_requires_agent_task_scope("agent:other:project").unwrap());
+    drop(db);
+    let db = Database::open(&path).unwrap();
+    assert!(db.project_requires_agent_task_scope(project).unwrap());
+    assert_eq!(reserve(&db, br, "second").err().unwrap().code(), "agent_task_project_scope_conflict");
+    let a_live = db.live_agent_task_attempt_pin(&owner, &a.task_id).unwrap().unwrap();
+    db.complete_agent_task_attempt(&owner, &a.task_id, &a_live.attempt_id,
+        &a_live.assignee_agent_id, &a_live.attempt_fence, a_live.attempt_controller_generation,
+        AgentTaskState::Succeeded, None, None, "scope-done").unwrap();
+    assert!(!db.project_requires_agent_task_scope(project).unwrap());
+    let next = reserve(&db, br, "second").unwrap();
+    assert!(db.settle_verified_agent_task_operation(&next).unwrap());
+    assert!(db.project_requires_agent_task_scope(project).unwrap());
+}

@@ -1000,12 +1000,37 @@ authorize another writer. The association survives Server restart. A crash
 after reservation but before enqueue can leave an unresolved pin; it must not
 be cleared merely because no Job can be observed.
 
-This is an opt-in shell path, not mandatory project fencing. Ordinary unscoped
-shell calls, Edit, other execution tools and external actors are not fenced by
-this integration. Authenticated model-turn attribution and the remaining
-write/Job admission coverage are still necessary before automated takeover.
-Old reference rejection is not proof that an old model cannot read a newer
-reference. The watchdog remains diagnostic-only.
+#### Mandatory canonical Runtime admission after explicit enrollment
+
+The first scoped shell reservation durably binds the canonical Project to
+the nonterminal Task in the same transaction as its operation pin. Job
+settlement and Attempt handoff do not release enrollment. A different Task
+cannot reserve the same Project until the existing Task reaches its terminal
+state. Ordinary, unenrolled Projects retain the existing behavior.
+
+After normal authorization, the canonical Runtime rejects unscoped
+non-observation calls on enrolled Projects, including Shell and Edit.
+Only receipt-backed scoped shell effects are currently admitted; other
+effectful tools fail closed rather than dispatching without a fence.
+A process-local shared admission lane orders enrollment and scoped calls
+against in-flight canonical effectful requests. It does not wait for a
+conflicting lane (including recursive/composite calls), and unrelated
+Projects retain independent lanes. The Registry additionally refuses scoped
+Job admission when it already tracks an active Job for that exact Project,
+including hidden Jobs. An unresolved pin also blocks ordinary admission.
+The initial reservation enrolls the Project even if subsequent enqueue fails;
+the rejected reservation can be settled, but protection continues until
+Task terminal.
+
+This is not a universal writer exclusion boundary. Independently invoked
+Runner/HTTP operations, external writers, existing untracked effects, and
+specialized gateways without canonical Project resolution are not proven
+quiescent by these checks. Enrollment must not be used as a proof that
+previous effects stopped. Authenticated model-turn attribution and the
+remaining write/Job admission coverage, including direct Edit admission,
+are still required before automated takeover. Old reference rejection is
+not proof that an old model cannot read a newer reference. The watchdog
+remains diagnostic-only.
 
 An explicit model-turn handoff uses the existing
 `start_agent_task_endpoint_continuation` with `handoff=true` and the exact

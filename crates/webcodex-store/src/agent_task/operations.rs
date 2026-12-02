@@ -113,6 +113,13 @@ impl Database {
                 created_at_unix_ms INTEGER NOT NULL
             );
 
+            -- Enrollment is a binding, not a second lifecycle. The owning
+            -- Task's existing terminal state determines when it stops guarding.
+            CREATE TABLE IF NOT EXISTS wc_agent_task_scoped_projects (
+                project_id TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL UNIQUE REFERENCES wc_agent_tasks(task_id)
+            );
+
             CREATE TABLE IF NOT EXISTS wc_agent_task_operation_jobs (
                 pin_id TEXT PRIMARY KEY REFERENCES wc_agent_task_operation_pins(pin_id) ON DELETE CASCADE,
                 job_id TEXT NOT NULL UNIQUE,

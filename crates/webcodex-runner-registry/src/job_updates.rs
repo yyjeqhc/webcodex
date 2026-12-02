@@ -826,6 +826,16 @@ impl RunnerRegistry {
             }
             let project_id = context.runtime_project_id.as_deref()
                 .ok_or_else(|| ExecutionAdmissionError::invalid_request("Attempt admission requires canonical Project"))?;
+            // Include hidden and public active Jobs, not just model-visible
+            // inventory. The registry lock prevents a concurrent Job enqueue
+            // from racing this pre-enqueue observation.
+            if inner.jobs_by_id.active_ids().iter().any(|id|
+                inner.jobs_by_id.get(id).is_some_and(|job| job.project_id.as_deref() == Some(project_id)
+                    && job.lifecycle.is_active()))
+            {
+                return Err(ExecutionAdmissionError::permission_denied(
+                    "Attempt-scoped admission requires no pre-existing active Project Job"));
+            }
             admit(crate::JobAdmissionIdentity {
                 job_id: &job_id, request_id: &request_id, client_id: &client_id,
                 runner_instance_id: &runner_instance_id, project_id, kind: job_kind,

@@ -1532,6 +1532,30 @@ test("server-restart success observation performs one exact bounded rebind and r
   assert.ok(view.nodes["timing-log"].textContent.split("\n").map(JSON.parse).some(event => event.event === "poll_actual" && event.timer_gap_ms === 80000));
 });
 
+test("a healthy exact heartbeat rearms one rebind for each independent Server restart", async () => {
+  const view = await boundView();
+  const originalBinding = bindingId(view);
+  const quiet = { ...projection, wake: null, queued_delivery_count: 0 };
+  const missing = toolResult({ agent_continuation: {
+    ...quiet, host_binding: { bound: false },
+    recovery: { kind: "host_binding_missing_in_process" },
+  } });
+  await view.reply(view.calls("get_agent_continuation_state")[0], toolResult({ agent_continuation: quiet }));
+  for (let episode = 0; episode < 3; episode++) {
+    await view.fireTimers(3000);
+    await view.reply(view.calls("get_agent_continuation_state").at(-1), missing);
+    await view.fireTimers(3000);
+    assert.equal(view.calls("bind_agent_continuation").length, episode + 2,
+      "a later independent restart must recover the same View");
+    const rebind = view.calls("bind_agent_continuation").at(-1);
+    assert.deepEqual(businessArgs(rebind), { ...input, binding_id: originalBinding });
+    await view.reply(rebind, toolResult({ agent_continuation: quiet }));
+    await view.reply(view.calls("get_agent_continuation_state").at(-1), toolResult({ agent_continuation: quiet }));
+    assert.equal(view.nodes.binding.textContent, "Connected");
+  }
+  assert.equal(hostMessages(view).length, 0, "binding recovery is not a Wake dispatch");
+});
+
 test("repeated restart success observation is bounded and does not rebind-loop", async () => {
   const view = await boundView();
   const missing = toolResult({ agent_continuation: {

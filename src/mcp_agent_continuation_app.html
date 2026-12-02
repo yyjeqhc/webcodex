@@ -690,6 +690,12 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
     if (restartRecoveryOf(projection)) {
       throw Object.assign(new Error("Process-local Host binding was lost"), { recoverableBindingLoss: true });
     }
+    // Rearm only on an independently verified healthy heartbeat, not the
+    // bind acknowledgement itself. A bind followed immediately by another
+    // missing-binding observation remains one bounded recovery episode.
+    if (projection.host_binding?.bound === true && projection.recovery == null) {
+      recoveryRebinds = 0;
+    }
     markCurrentEndpointHealthy();
     renderWithWait(projection);
     return projection;
@@ -860,6 +866,7 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
   function resetLostProcessBindingForRebind() {
     bindingId = null;
     bindingStarted = false;
+    bindAttempts = 0;
     pendingFinish = null;
     dispatchStarted = null;
     prepareUncertain = null;

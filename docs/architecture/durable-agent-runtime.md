@@ -1038,16 +1038,36 @@ rejection, proven not-started result, validated success or verified complete
 rollback settles the exact pin. Malformed or contradictory result metadata,
 dispatched response loss, cancellation and unknown effects leave the pin
 unresolved across restart. The pin is deliberately not cleared by a timeout
-or by merely reading files. Unlike Job receipts, the synchronous file
-transaction response does not have an independently durable receipt that can
-reconcile an interrupted Server. That recovery path remains fail closed.
+or by merely reading files.
+
+Scoped Edit admission now binds the exact Server-allocated request identity,
+Runner instance and non-secret authentication partition to the pin in one
+SQLite transaction. It retains only the structural expectation needed by the
+existing transaction-result decoder (paths, change kinds, edit kinds and
+expected match counts, not source or replacement text). The Registry records
+dispatch intent before exposing the request to its transport. On result ingress,
+it checks the current Runner instance and stored partition, then persists the
+first receipt digest and conclusive verdict and settles the exact pin in one
+transaction, before notifying the original waiter. A recreated Registry can
+accept the exact same-instance result without any original pending request.
+An identical receipt is idempotent; conflicting replay, wrong ownership,
+wrong instance and unrecorded dispatch cannot settle an operation. Terminal
+receipt metadata is retained for bounded-time replay recognition and pruned
+on subsequent scoped admissions; unresolved evidence is retained.
+
+This is Server-side receipt reconciliation, not guaranteed Runner delivery.
+A Runner process replacement, lost result after transport retries exhaust,
+or crash before a conclusive result is recorded remains unresolved. A
+dispatch intent is not proof of execution, and no request is automatically
+re-executed. The Runner-side durable result outbox and recovery/acknowledgment
+protocol are still required before autonomous recovery can be enabled.
 
 This is not a universal writer exclusion boundary. Independently invoked
 Runner/HTTP operations, external writers, existing untracked effects, and
 specialized gateways without canonical Project resolution are not proven
 quiescent by these checks. Enrollment must not be used as a proof that
 previous effects stopped. Authenticated model-turn attribution and the
-remaining write/Job admission coverage and direct Edit restart reconciliation,
+remaining write/Job admission coverage and Runner-side Edit receipt delivery,
 are still required before automated takeover. Old reference rejection is
 not proof that an old model cannot read a newer reference. The watchdog
 remains diagnostic-only.

@@ -21,6 +21,15 @@ impl JobReceiptStore for SqliteJobReceiptStore {
             .load_job_receipts(now)
             .map_err(|_| "Job receipt read failed".to_string())
     }
+    fn mark_edit_dispatch(&self,request:&str,client:&str,instance:&str,partition:&str)->Result<(),String>{
+        self.0.mark_agent_task_edit_dispatch(request,client,instance,partition)
+            .map_err(|_|"Scoped Edit dispatch evidence rejected".into())
+    }
+    fn record_edit_result(&self,payload:&crate::runner_protocol::RunnerResultPayload,partition:&str)->Result<bool,String>{
+        self.0.reconcile_agent_task_edit_result(payload,partition,|project,expected|
+            crate::tool_runtime::files::validate_durable_edit_receipt(payload,project,expected))
+            .map_err(|_|"Scoped Edit receipt rejected".into())
+    }
     fn prune(&self, now: i64) -> Result<(), String> {
         self.0
             .prune_job_receipts(now)

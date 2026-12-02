@@ -2718,15 +2718,20 @@ async fn observe_jobs_metrics_sum_utf8_bytes_of_returned_producer_output() {
 
 #[tokio::test]
 async fn attempt_scoped_shell_admits_and_settles_exact_public_job() {
-    attempt_scoped_execution_and_edit_receipts(false).await;
+    attempt_scoped_execution_and_edit_receipts(false,false).await;
 }
 
 #[tokio::test]
 async fn attempt_scoped_edit_malformed_receipt_keeps_pin_across_reopen() {
-    attempt_scoped_execution_and_edit_receipts(true).await;
+    attempt_scoped_execution_and_edit_receipts(true,false).await;
 }
 
-async fn attempt_scoped_execution_and_edit_receipts(unknown_edit: bool) {
+#[tokio::test]
+async fn attempt_scoped_edit_receipt_reconciles_after_registry_restart() {
+    attempt_scoped_execution_and_edit_receipts(false,true).await;
+}
+
+async fn attempt_scoped_execution_and_edit_receipts(unknown_edit: bool, restart: bool) {
     use crate::db::{NewAgentIdentity, NewAgentTask, NewAgentEndpoint};
     use crate::runner_protocol::ShellCommandExecutionState;
     use crate::tool_runtime::kernel::{ToolInvocationMetadata, ToolProtocolCapabilities};
@@ -2899,6 +2904,45 @@ async fn attempt_scoped_execution_and_edit_receipts(unknown_edit: bool) {
     let (rejected_edit, ()) = tokio::join!(rejected_edit,reject_response);
     assert!(!rejected_edit.result.unwrap().success);
     let edit_args = json!({"project":project,"changes":[{"kind":"create","path":"scoped.txt","content":"scoped"}]});
+    if restart {
+        let mut edit = Box::pin(scoped_call("edit_project_files",edit_args));
+        let request = tokio::select! {
+            request = wait_for_patch_agent_request(&runtime,client) => request,
+            result = &mut edit => panic!("unexpected early result: {:?}",result.result),
+        };
+        assert_eq!(request.kind,"file_apply_text_edits");
+        assert_eq!(handoff().unwrap_err().code(),"agent_task_operation_unresolved");
+        drop(edit);
+        let stdout=json!({"dry_run":false,"applied_count":1,"changed":true,"would_change":true,
+            "files":[{"index":0,"kind":"create","path":"scoped.txt","to_path":null,
+                "old_sha256":null,"new_sha256":"b".repeat(64),"changed":true,"would_change":true,"edits":[]}],
+            "changed_paths":["scoped.txt"]}).to_string();
+        let receipt=crate::runner_protocol::RunnerResultRequest {
+            exit_code:Some(0),stdout:Some(stdout),
+            ..runner_result_request(client.into(),"inst".into(),request.request_id)
+        };
+        // A new DB handle and an empty registry have no pending request or
+        // waiter. The authenticated same-instance receipt can still settle.
+        let reopened=Arc::new(crate::Database::open(&temp.path().join("attempt-shell.db")).unwrap());
+        let wrong=ToolRuntime::new(Arc::new(crate::job_receipts::production_registry(reopened.clone()).await),
+            Arc::new(RuntimeInfo::default())).with_communication_database(reopened.clone());
+        register_agent(&wrong,client,Some("other-owner"),RunnerCapabilities::default()).await;
+        assert!(wrong.runner_registry.complete(receipt.clone()).await.is_err());
+        drop(wrong);
+        assert_eq!(handoff().unwrap_err().code(),"agent_task_operation_unresolved");
+        let fresh=ToolRuntime::new(Arc::new(crate::job_receipts::production_registry(reopened.clone()).await),
+            Arc::new(RuntimeInfo::default())).with_communication_database(reopened);
+        register_agent(&fresh,client,Some("tester"),RunnerCapabilities::default()).await;
+        let mut wrong_instance=receipt.clone();wrong_instance.runner_instance_id="different".into();
+        assert!(fresh.runner_registry.complete(wrong_instance).await.is_err());
+        assert_eq!(handoff().unwrap_err().code(),"agent_task_operation_unresolved");
+        fresh.runner_registry.complete(receipt.clone()).await.unwrap();
+        fresh.runner_registry.complete(receipt.clone()).await.unwrap();
+        let mut conflicting=receipt;conflicting.stdout=Some("different result".into());
+        assert!(fresh.runner_registry.complete(conflicting).await.is_err());
+        assert!(handoff().unwrap().state_changed);
+        return;
+    }
     // Drive the actual canonical runtime concurrently with the simulated
     // Runner, not a standalone settlement helper.
     let edit = scoped_call("edit_project_files", edit_args);

@@ -53,7 +53,7 @@ include!("agent_task/invariants.rs");
 
 mod completion;
 mod operation_pin;
-pub use operation_pin::{AgentTaskOperationJob, AgentTaskOperationPin};
+pub use operation_pin::{AgentTaskEditRequest, AgentTaskOperationJob, AgentTaskOperationPin};
 use operation_pin::{has_unresolved_operation, require_no_unresolved_operation};
 mod endpoint_loss;
 pub(super) use endpoint_loss::{

@@ -67,9 +67,10 @@ impl AttemptJobScope<'_> {
     pub(crate) fn reserve_edit(
         &self,
         project: &str,
+        request: webcodex_store::AgentTaskEditRequest<'_>,
     ) -> Result<webcodex_store::AgentTaskOperationPin, String> {
         self.db
-            .reserve_agent_task_edit_operation(&self.principal, self.selector, project)
+            .reserve_agent_task_edit_operation(&self.principal, self.selector, project, request)
             .map_err(|error| format!("{}: {}", error.code(), error.message()))
     }
 

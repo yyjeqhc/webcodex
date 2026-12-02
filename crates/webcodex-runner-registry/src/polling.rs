@@ -441,6 +441,12 @@ impl RunnerRegistry {
             else {
                 return Err(format!("unknown shell client: {}", body.client_id));
             };
+            if inner.pending_by_id.get(&request_id).is_some_and(|p|p.request.kind=="file_apply_text_edits") {
+                let partition = super::receipts::edit_receipt_partition(&inner.runners[&body.client_id]);
+                // Never expose an unrecorded scoped request. A storage error
+                // leaves the pin unresolved; do not retry its execution.
+                self.inner.mark_edit_dispatch(&request_id,&body.client_id,&body.runner_instance_id,&partition)?;
+            }
             let Some((request, operation, job_id, queue_wait)) =
                 inner.pending_by_id.get_mut(&request_id).map(|pending| {
                     pending.dispatched = true;
@@ -530,7 +536,17 @@ impl RunnerRegistry {
                 runner.last_seen = now_ts();
             }
         }
+        // A scoped Edit can be reconciled even if its original waiter or
+        // entire Registry disappeared. Only the authenticated current Runner
+        // instance and persisted request binding can supply evidence.
+        let maybe_edit = inner.pending_by_id.get(&body.request_id)
+            .is_none_or(|p|p.request.kind=="file_apply_text_edits" && p.dispatched);
+        let recorded_edit = if maybe_edit {
+            let partition = super::receipts::edit_receipt_partition(&inner.runners[&body.client_id]);
+            self.inner.record_edit_result(&payload,&partition)?
+        } else { false };
         let Some(pending) = inner.pending_by_id.get(&body.request_id) else {
+            if recorded_edit { return Ok(()); }
             return Err(format!(
                 "unknown or expired shell request: {}",
                 body.request_id

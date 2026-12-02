@@ -15,6 +15,7 @@ mod patch_result;
 mod preflight;
 mod text_edits;
 mod text_edits_result;
+pub(crate) use text_edits_result::{durable_edit_expectation,validate_durable_edit_receipt};
 mod write;
 
 #[cfg(test)]

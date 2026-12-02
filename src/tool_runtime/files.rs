@@ -41,6 +41,7 @@ use crate::runner_protocol::{
 mod artifacts;
 mod inspection;
 mod mutations;
+pub(crate) use mutations::validate_durable_edit_receipt;
 mod search;
 mod spreadsheet;
 

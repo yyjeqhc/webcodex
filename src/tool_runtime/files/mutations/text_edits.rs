@@ -660,23 +660,25 @@ impl ToolRuntime {
             create_dirs: false,
             wait_timeout_secs: wait_timeout,
         };
-        let operation_pin = match scope {
-            Some(scope) => match scope.reserve_edit(&resolved.resolved_id) {
-                Ok(pin) => Some(pin),
-                Err(error) => return structured_edit_not_started_result("edit_project_files", error),
-            },
-            None => None,
+        let expected = if scope.is_some() {
+            match super::durable_edit_expectation(&changes,expected_dry_run) {
+                Ok(value)=>value,
+                Err(_)=>return structured_edit_not_started_result("edit_project_files","Cannot encode scoped edit expectation"),
+            }
+        } else {String::new()};
+        let mut operation_pin = None;
+        let mut reserve = |request_id:&str,client_id:&str,runner_instance_id:&str,partition:&str|->Result<(),String>{
+            let scope=scope.ok_or("Attempt scope unavailable")?;
+            operation_pin=Some(scope.reserve_edit(&resolved.resolved_id,webcodex_store::AgentTaskEditRequest {
+                request_id,client_id,runner_instance_id,partition,expected_json:&expected,
+            })?);
+            Ok(())
         };
-        let enqueue_result = self
-            .runner_registry
-            .enqueue_project_file_mutation(
-                request,
-                runner_project_id,
-                &resolved.config.path,
-                &runner.runner_instance_id,
-                "tool_runtime".to_string(),
-            )
-            .await;
+        let admission=scope.map(|_|&mut reserve as &mut(dyn FnMut(&str,&str,&str,&str)->Result<(),String>+Send));
+        let enqueue_result = self.runner_registry.enqueue_project_file_mutation_with_admission(
+                request,runner_project_id,&resolved.config.path,&runner.runner_instance_id,
+                "tool_runtime".to_string(),admission,
+            ).await;
         // The canonical file queue returns Err only before dispatch.
         if enqueue_result.is_err() {
             if let (Some(scope), Some(pin)) = (scope, operation_pin.as_ref()) {
@@ -798,11 +800,8 @@ impl ToolRuntime {
             &resolved.resolved_id,
             &changes,
         );
-        if crate::tool_runtime::project_attempt_admission::edit_effect_is_settled(&result) {
-            if let (Some(scope), Some(pin)) = (scope, operation_pin.as_ref()) {
-                scope.settle_edit(pin);
-            }
-        }
+        // Dispatched result settlement is owned by the durable receipt
+        // ingress, not this potentially abandoned waiter.
         if !result.success {
             return result;
         }

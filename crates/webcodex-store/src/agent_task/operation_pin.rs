@@ -33,6 +33,14 @@ pub struct AgentTaskOperationJob<'a> {
     pub kind: &'a str,
 }
 
+pub struct AgentTaskEditRequest<'a> {
+    pub request_id: &'a str,
+    pub client_id: &'a str,
+    pub runner_instance_id: &'a str,
+    pub partition: &'a str,
+    pub expected_json: &'a str,
+}
+
 fn unresolved_error() -> CommunicationStoreError {
     CommunicationStoreError::new(
         "agent_task_operation_unresolved",
@@ -98,16 +106,35 @@ impl Database {
             attempt_ref_index,
             authorized_project_id,
             None,
-            false,
+            None,
         )
     }
 
     /// Direct transactional edits require an already enrolled Project.
     /// A synchronous reply can settle the pin; a lost reply cannot.
     pub fn reserve_agent_task_edit_operation(
-        &self, principal: &CommunicationPrincipal, selector: u64, project: &str,
+        &self,
+        principal: &CommunicationPrincipal,
+        selector: u64,
+        project: &str,
+        request: AgentTaskEditRequest<'_>,
     ) -> Result<AgentTaskOperationPin, CommunicationStoreError> {
-        self.reserve_agent_task_operation_inner(principal, selector, project, None, true)
+        if request.expected_json.len() > 1024 * 1024
+            || request.partition.len() > 1024
+            || [
+                request.request_id,
+                request.client_id,
+                request.runner_instance_id,
+            ]
+            .iter()
+            .any(|s| s.is_empty() || s.len() > 128 || s.contains('\0'))
+        {
+            return Err(CommunicationStoreError::new(
+                "invalid_edit_receipt_binding",
+                "Invalid edit request binding",
+            ));
+        }
+        self.reserve_agent_task_operation_inner(principal, selector, project, None, Some(request))
     }
 
     /// The exact Job identity and pin are committed in the same transaction
@@ -140,7 +167,7 @@ impl Database {
             attempt_ref_index,
             authorized_project_id,
             Some(job),
-            false,
+            None,
         )
     }
 
@@ -150,7 +177,7 @@ impl Database {
         attempt_ref_index: u64,
         authorized_project_id: &str,
         job: Option<AgentTaskOperationJob<'_>>,
-        require_enrollment: bool,
+        edit: Option<AgentTaskEditRequest<'_>>,
     ) -> Result<AgentTaskOperationPin, CommunicationStoreError> {
         // The immutable reference cannot retarget between lookup and validation.
         let record = self
@@ -210,10 +237,11 @@ impl Database {
                 "Project is enrolled to a different nonterminal Task",
             ));
         }
-        if require_enrollment && enrollment.as_deref() != Some(record.task_id.as_str()) {
+        if edit.is_some() && enrollment.as_deref() != Some(record.task_id.as_str()) {
             return Err(CommunicationStoreError::new(
                 "agent_task_project_scope_required",
-                "Direct scoped Edit requires prior receipt-backed Job enrollment"));
+                "Direct scoped Edit requires prior receipt-backed Job enrollment",
+            ));
         }
         let occupied = transaction
             .query_row(
@@ -269,6 +297,31 @@ impl Database {
                 )
                 .map_err(store_error)?;
         }
+        if let Some(edit) = edit {
+            transaction
+                .execute(
+                    "DELETE FROM wc_agent_task_edit_receipts WHERE pin_id IS NULL
+                AND (received_at_ms IS NULL OR received_at_ms < ?1)",
+                    [now.saturating_sub(86_400_000)],
+                )
+                .map_err(store_error)?;
+            transaction
+                .execute(
+                    "INSERT INTO wc_agent_task_edit_receipts
+                (request_id,pin_id,project_id,client_id,runner_instance_id,partition,expected_json)
+                VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                    params![
+                        edit.request_id,
+                        pin_id,
+                        authorized_project_id,
+                        edit.client_id,
+                        edit.runner_instance_id,
+                        edit.partition,
+                        edit.expected_json
+                    ],
+                )
+                .map_err(store_error)?;
+        }
         transaction.commit().map_err(store_error)?;
         Ok(AgentTaskOperationPin {
             task_id: record.task_id,
@@ -296,5 +349,86 @@ impl Database {
             )
             .map_err(store_error)?;
         Ok(changed == 1)
+    }
+}
+
+impl Database {
+    /// Mark delivery intent before the registry hands the request to transport.
+    /// This is not proof of actual execution.
+    pub fn mark_agent_task_edit_dispatch(
+        &self,
+        request_id: &str,
+        client_id: &str,
+        instance: &str,
+        partition: &str,
+    ) -> anyhow::Result<()> {
+        let conn = self.lock_connection(crate::StoreDomain::AgentTask);
+        let row: Option<(Option<String>, String, String, String, i64)> = conn
+            .query_row(
+                "SELECT pin_id,client_id,runner_instance_id,partition,dispatch_intent
+             FROM wc_agent_task_edit_receipts WHERE request_id=?1",
+                [request_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+        if let Some((pin, c, i, p, intent)) = row {
+            anyhow::ensure!(
+                pin.is_some() && c == client_id && i == instance && p == partition && intent == 0,
+                "Scoped Edit dispatch binding is stale"
+            );
+            conn.execute(
+                "UPDATE wc_agent_task_edit_receipts SET dispatch_intent=1 WHERE request_id=?1",
+                [request_id],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Accept a receipt only for the exact admitted request and authenticated
+    /// active Runner partition. The trusted adapter supplies the existing edit
+    /// result validator; it is not model-controlled.
+    pub fn reconcile_agent_task_edit_result(
+        &self,
+        payload: &webcodex_core::runner_protocol::RunnerResultPayload,
+        partition: &str,
+        validate: impl FnOnce(&str, &str) -> bool,
+    ) -> anyhow::Result<bool> {
+        let body = &payload.result;
+        let mut conn = self.lock_connection(crate::StoreDomain::AgentTask);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row: Option<(Option<String>,String,String,String,String,String,i64,Option<String>)> = tx.query_row(
+            "SELECT pin_id,project_id,client_id,runner_instance_id,partition,expected_json,dispatch_intent,result_digest
+             FROM wc_agent_task_edit_receipts WHERE request_id=?1",[&body.request_id],
+            |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?)),
+        ).optional()?;
+        let Some((pin, project, c, i, p, expected, dispatched, previous)) = row else {
+            return Ok(false);
+        };
+        anyhow::ensure!(
+            c == body.client_id
+                && i == body.runner_instance_id
+                && p == partition
+                && dispatched == 1,
+            "Scoped Edit result binding mismatch"
+        );
+        let digest = crate::store_primitives::digest_json("scoped-edit-result-v1", payload)?;
+        if let Some(previous) = previous {
+            anyhow::ensure!(previous == digest, "Conflicting scoped Edit receipt replay");
+            return Ok(true);
+        }
+        let Some(pin) = pin else {
+            anyhow::bail!("Scoped Edit reservation retired without a receipt");
+        };
+        let conclusive = validate(&project, &expected);
+        tx.execute("UPDATE wc_agent_task_edit_receipts SET result_digest=?2,conclusive=?3,received_at_ms=?4,
+            expected_json='' WHERE request_id=?1",params![body.request_id,digest,conclusive,now_unix_ms()])?;
+        if conclusive {
+            tx.execute(
+                "DELETE FROM wc_agent_task_operation_pins WHERE pin_id=?1",
+                [pin],
+            )?;
+        }
+        tx.commit()?;
+        Ok(true)
     }
 }

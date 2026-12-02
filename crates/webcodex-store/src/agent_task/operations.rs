@@ -129,6 +129,20 @@ impl Database {
                 kind TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS wc_agent_task_edit_receipts (
+                request_id TEXT PRIMARY KEY,
+                pin_id TEXT UNIQUE REFERENCES wc_agent_task_operation_pins(pin_id) ON DELETE SET NULL,
+                project_id TEXT NOT NULL,
+                client_id TEXT NOT NULL,
+                runner_instance_id TEXT NOT NULL,
+                partition TEXT NOT NULL,
+                expected_json TEXT NOT NULL,
+                dispatch_intent INTEGER NOT NULL DEFAULT 0,
+                result_digest TEXT,
+                conclusive INTEGER,
+                received_at_ms INTEGER
+            );
+
             CREATE UNIQUE INDEX IF NOT EXISTS idx_wc_agent_task_attempts_one_active
                 ON wc_agent_task_attempts(task_id) WHERE state = 'active';
             CREATE INDEX IF NOT EXISTS idx_wc_agent_task_attempts_task_number

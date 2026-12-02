@@ -81,7 +81,7 @@ regression is not evidence that the production Host keeps the View mounted.
 The c37c6810 production run observed three completed real turns (Attempts
 10–12), then an unconsumed dispatch and automatic successor Endpoint and
 Attempts. Nine uninterrupted rounds and failure-to-consume recovery are
-not established. Treat the v29 change as a candidate, not a proven fix.
+not established. The v30 candidate also rearms the bounded restart-rebind budget only after a separately verified healthy heartbeat, and resets the per-binding attempt budget when process-local binding is lost. Repeated restart tests are not proof of Host turn creation; treat v30 as a candidate until actual consumption.
 If an old finish acknowledgement keeps failing, only acquisition of an exact
 distinct successor releases the local pending finish; a read projection or
 empty acquisition is insufficient. An optional closed `host_issue` observation accompanies `delivery_unknown` finish requests (not accepted dispatches); it survives finish retries and is available to the existing typed audit projection and authorized Server warning logs. No raw Host error, message, or token is sent for diagnosis. It does not authorize redispatch or prove new-turn creation; legacy carriers may omit the field. Trigger test

@@ -1197,6 +1197,15 @@ fn goal_workflow_attention_reopen_preserves_task_fact_and_exact_wake_carrier() {
 
 #[test]
 fn stale_unknown_attention_cannot_hold_a_fresh_agent_task_or_reuse_its_token() {
+    assert_stale_unconsumed_attention_yields(false);
+}
+
+#[test]
+fn stale_accepted_attention_cannot_hold_a_fresh_agent_task_or_reuse_its_token() {
+    assert_stale_unconsumed_attention_yields(true);
+}
+
+fn assert_stale_unconsumed_attention_yields(accepted: bool) {
     let temp = tempfile::tempdir().unwrap();
     let db = Database::open(&temp.path().join("stale-attention-fence.db")).unwrap();
     let owner = principal('d');
@@ -1262,7 +1271,13 @@ fn stale_unknown_attention_cannot_hold_a_fresh_agent_task_or_reuse_its_token() {
         &old.consume_token,
     )
     .unwrap();
-    db.mark_agent_wake_delivery_unknown(
+    let finish = if accepted {
+        Database::complete_agent_wake_delivery
+    } else {
+        Database::mark_agent_wake_delivery_unknown
+    };
+    finish(
+        &db,
         &owner,
         &controller,
         &endpoint.endpoint_id,
@@ -1376,13 +1391,15 @@ fn stale_unknown_attention_cannot_hold_a_fresh_agent_task_or_reuse_its_token() {
             params![old_wake_id, expired_at],
         )
         .unwrap();
-    db.conn_for_tests()
-        .execute(
-            "UPDATE wc_agent_wake_attempts
-             SET delivery_unknown_at_unix_ms = ?2 WHERE wake_id = ?1",
-            params![old_wake_id, expired_at],
-        )
-        .unwrap();
+    if !accepted {
+        db.conn_for_tests()
+            .execute(
+                "UPDATE wc_agent_wake_attempts
+                 SET delivery_unknown_at_unix_ms = ?2 WHERE wake_id = ?1",
+                params![old_wake_id, expired_at],
+            )
+            .unwrap();
+    }
 
     // The Model-facing bootstrap is read-only but must not keep a cached
     // MCP App controller pinned to an abandoned exact notification. The

@@ -555,9 +555,9 @@ impl Database {
         }
         release_expired_claims_for_agent(&transaction, agent_id, now)?;
         retire_stale_agent_task_wakes_for_agent(&transaction, agent_id, now)?;
-        retire_stale_unknown_attention_wakes_for_agent(&transaction, agent_id, now)?;
+        retire_stale_unconsumed_attention_wakes_for_agent(&transaction, agent_id, now)?;
         retire_stale_unconsumed_task_wakes_for_agent(&transaction, agent_id, now)?;
-        retire_stale_unknown_inbox_wakes_for_agent(&transaction, agent_id, now)?;
+        retire_stale_unconsumed_inbox_wakes_for_agent(&transaction, agent_id, now)?;
         let blocked: bool = transaction
             .query_row(
                 "SELECT EXISTS(
@@ -1499,7 +1499,7 @@ impl Database {
                     <= observed_at.saturating_sub(STALE_TASK_DELIVERY_UNKNOWN_MS)
                 && agent_task_wake_source_terminal(&conn, &wake, observed_at)?;
             let stale_inbox = wake.trigger_kind == WAKE_TRIGGER_INBOX_CHANGED
-                && wake.state == AgentWakeState::DeliveryUnknown
+                && matches!(wake.state, AgentWakeState::Delivered | AgentWakeState::DeliveryUnknown)
                 && wake.updated_at_unix_ms
                     <= observed_at.saturating_sub(STALE_INBOX_DELIVERY_UNKNOWN_MS)
                 && conn
@@ -1511,7 +1511,7 @@ impl Database {
                     )
                     .map_err(store_error)?;
             let stale_attention = wake.trigger_kind == WAKE_TRIGGER_ATTENTION_EVENT
-                && wake.state == AgentWakeState::DeliveryUnknown
+                && matches!(wake.state, AgentWakeState::Delivered | AgentWakeState::DeliveryUnknown)
                 && wake.updated_at_unix_ms
                     <= observed_at.saturating_sub(STALE_ATTENTION_DELIVERY_UNKNOWN_MS);
             (!matches!(
@@ -1527,9 +1527,9 @@ impl Database {
                     "SELECT wake_id FROM wc_agent_wakes
                      WHERE target_agent_id = ?1 AND state NOT IN ('consumed', 'retired')
                        AND NOT (trigger_kind = 'attention_event'
-                           AND state = 'delivery_unknown' AND updated_at_unix_ms <= ?2)
+                           AND state IN ('delivered', 'delivery_unknown') AND updated_at_unix_ms <= ?2)
                        AND NOT (trigger_kind = 'inbox_changed'
-                           AND state = 'delivery_unknown' AND updated_at_unix_ms <= ?5
+                           AND state IN ('delivered', 'delivery_unknown') AND updated_at_unix_ms <= ?5
                            AND EXISTS (
                                SELECT 1 FROM wc_agent_wakes successor
                                WHERE successor.target_agent_id = wc_agent_wakes.target_agent_id
@@ -2100,7 +2100,7 @@ fn materialize_agent_task_wake_expiry(
 /// Only after Host scheduling grace and only with a distinct pending successor
 /// may the old dispatch fence be retired. No old Host message is resent and no
 /// queued Inbox Delivery is consumed; a late old token is revoked atomically.
-fn retire_stale_unknown_inbox_wakes_for_agent(
+fn retire_stale_unconsumed_inbox_wakes_for_agent(
     transaction: &Transaction<'_>,
     agent_id: &str,
     now: i64,
@@ -2110,10 +2110,10 @@ fn retire_stale_unknown_inbox_wakes_for_agent(
         .execute(
             "UPDATE wc_agent_wake_attempts
              SET state = 'revoked', revoked_at_unix_ms = COALESCE(revoked_at_unix_ms, ?3)
-             WHERE state = 'delivery_unknown' AND wake_id IN (
+             WHERE state IN ('delivered', 'delivery_unknown') AND wake_id IN (
                  SELECT old.wake_id FROM wc_agent_wakes old
                  WHERE old.target_agent_id = ?1 AND old.trigger_kind = 'inbox_changed'
-                   AND old.state = 'delivery_unknown' AND old.updated_at_unix_ms <= ?2
+                   AND old.state IN ('delivered', 'delivery_unknown') AND old.updated_at_unix_ms <= ?2
                    AND EXISTS (
                        SELECT 1 FROM wc_agent_wakes successor
                        WHERE successor.target_agent_id = old.target_agent_id
@@ -2131,7 +2131,7 @@ fn retire_stale_unknown_inbox_wakes_for_agent(
                  claimed_attempt_id = NULL, claimed_endpoint_id = NULL,
                  claimed_controller_generation = NULL, claim_lease_expires_at_unix_ms = NULL
              WHERE target_agent_id = ?1 AND trigger_kind = 'inbox_changed'
-               AND state = 'delivery_unknown' AND updated_at_unix_ms <= ?2
+               AND state IN ('delivered', 'delivery_unknown') AND updated_at_unix_ms <= ?2
                AND EXISTS (
                    SELECT 1 FROM wc_agent_wakes successor
                    WHERE successor.target_agent_id = wc_agent_wakes.target_agent_id
@@ -2144,11 +2144,12 @@ fn retire_stale_unknown_inbox_wakes_for_agent(
     Ok(())
 }
 
-/// Resolve only old, outcome-unknown *attention notifications*. This never
+/// Resolve only old, unconsumed *attention notifications*. Host acceptance
+/// is not proof of a resumed turn. This never
 /// resends a Host message or touches pending inbox, AgentWait, or executable
 /// AgentTask wakes. The SQLite transaction serializes a racing exact consume:
 /// consumed wins unchanged, or retirement wins and late consume fails closed.
-fn retire_stale_unknown_attention_wakes_for_agent(
+fn retire_stale_unconsumed_attention_wakes_for_agent(
     transaction: &Transaction<'_>,
     agent_id: &str,
     now: i64,
@@ -2158,10 +2159,10 @@ fn retire_stale_unknown_attention_wakes_for_agent(
         .execute(
             "UPDATE wc_agent_wake_attempts
              SET state = 'revoked', revoked_at_unix_ms = COALESCE(revoked_at_unix_ms, ?3)
-             WHERE state = 'delivery_unknown' AND wake_id IN (
+             WHERE state IN ('delivered', 'delivery_unknown') AND wake_id IN (
                  SELECT wake_id FROM wc_agent_wakes
                  WHERE target_agent_id = ?1 AND trigger_kind = 'attention_event'
-                   AND state = 'delivery_unknown' AND updated_at_unix_ms <= ?2
+                   AND state IN ('delivered', 'delivery_unknown') AND updated_at_unix_ms <= ?2
              )",
             params![agent_id, cutoff, now],
         )
@@ -2174,7 +2175,7 @@ fn retire_stale_unknown_attention_wakes_for_agent(
                  claimed_attempt_id = NULL, claimed_endpoint_id = NULL,
                  claimed_controller_generation = NULL, claim_lease_expires_at_unix_ms = NULL
              WHERE target_agent_id = ?1 AND trigger_kind = 'attention_event'
-               AND state = 'delivery_unknown' AND updated_at_unix_ms <= ?2",
+               AND state IN ('delivered', 'delivery_unknown') AND updated_at_unix_ms <= ?2",
             params![agent_id, cutoff, now],
         )
         .map_err(store_error)?;

@@ -272,6 +272,15 @@ fn inbox_wake_consume_does_not_modify_task_attempt_lease() {
 
 #[test]
 fn stale_unknown_inbox_wake_yields_to_new_durable_work_without_resending_old_host_message() {
+    assert_stale_unconsumed_inbox_yields(false);
+}
+
+#[test]
+fn stale_accepted_inbox_wake_yields_to_new_durable_work_without_resending_old_host_message() {
+    assert_stale_unconsumed_inbox_yields(true);
+}
+
+fn assert_stale_unconsumed_inbox_yields(accepted: bool) {
     let temp = tempfile::tempdir().unwrap();
     let db = Database::open(&temp.path().join("inbox-host-wake-recovery.db")).unwrap();
     let fixture = create_fixture(&db, '8');
@@ -303,7 +312,13 @@ fn stale_unknown_inbox_wake_yields_to_new_durable_work_without_resending_old_hos
         &old.consume_token,
     )
     .unwrap();
-    db.mark_agent_wake_delivery_unknown(
+    let finish = if accepted {
+        Database::complete_agent_wake_delivery
+    } else {
+        Database::mark_agent_wake_delivery_unknown
+    };
+    finish(
+        &db,
         &fixture.owner,
         &fixture.receiver_agent_id,
         &endpoint.endpoint_id,
@@ -322,7 +337,7 @@ fn stale_unknown_inbox_wake_yields_to_new_durable_work_without_resending_old_hos
     );
     assert_eq!(
         db.agent_wake(&old.wake.wake_id).unwrap().unwrap().state,
-        AgentWakeState::DeliveryUnknown
+        if accepted { AgentWakeState::Delivered } else { AgentWakeState::DeliveryUnknown }
     );
 
     let current = now_unix_ms();

@@ -74,6 +74,9 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
     transport: "Host transport error",
   });
   const CALL_TIMEOUT_MS = 10000;
+  // Host message admission may outlast ordinary tools/call. Keep the single
+  // request alive within the Endpoint and dispatch grace; never resend it.
+  const HOST_MESSAGE_TIMEOUT_MS = 60000;
   const MAX_BIND_ATTEMPTS = 3;
   const MAX_RECOVERY_REBINDS = 1;
   const MAX_ENDPOINT_RECOVERY_ATTEMPTS = 2;
@@ -772,7 +775,7 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
       const hostMessageResult = await request("ui/message", {
         role: "user",
         content: [{ type: "text", text: automaticMessage }],
-      });
+      }, HOST_MESSAGE_TIMEOUT_MS);
       // A Host can resolve ui/message with isError:true instead of rejecting.
       // Acceptance is not a new model turn and never licenses a blind retry.
       if (hostMessageResult && typeof hostMessageResult === "object" && !Array.isArray(hostMessageResult)
@@ -896,12 +899,20 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
         try { await refreshWaitState(); } catch (_) {}
         renderWaitStatus(projection);
       }
-      // Acquiring a successor retires the old Server-side claim. Reconcile its
-      // pending ACK first while still renewing the Endpoint on every poll.
-      if (pendingFinish) return;
+      // Retry the old ACK first. If the Server projects a different Wake,
+      // acquire is the authoritative reconciliation: it returns the old
+      // unresolved claim or a distinct, fenced successor. Never discard the
+      // pending ACK based only on the read projection or a null acquisition.
+      if (pendingFinish && (!projection.wake
+          || projection.wake.wake_id === pendingFinish.wake.wake_id)) return;
       if (!projection.wake || projection.dispatch_observation === "continuation_consumed") return;
       const wake = await acquire();
       if (!wake || tornDown) return;
+      if (pendingFinish) {
+        if (wake.wake_id === pendingFinish.wake.wake_id
+            || wake.attempt_id === pendingFinish.wake.attempt_id) return;
+        pendingFinish = null;
+      }
       if (wake.dispatch_observation === "dispatch_accepted" || wake.dispatch_observation === "dispatch_unknown") return;
       if (wake.dispatch_observation === "dispatch_prepared") {
         // A prepared Attempt without this View's pre-call marker is never resent.

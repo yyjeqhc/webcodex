@@ -999,6 +999,10 @@ restart returns that same successor; it cannot slide the reservation or spawn
 another. The successor receives the existing bounded 21-minute queue reservation
 even without a blocking dispatch, not an active-turn lease. The next exact Wake
 claim and consumption use the existing fences and scheduling/takeover rules.
+A successor of a voluntary handoff remains pending during a 30-second dispatch
+grace derived from the durable predecessor termination time; this reduces the
+race with the predecessor's still-finishing Host turn, without claiming the
+Host is idle or allocating a second dispatch timer.
 A queued or unconsumed Attempt, stale fence, terminal Task, pinned carrier or
 CodingAgentRun is not eligible. The old model must stop issuing external work
 after handoff; ordinary Job authorization is separate and this is not a general

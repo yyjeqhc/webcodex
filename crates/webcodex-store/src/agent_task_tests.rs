@@ -3790,6 +3790,29 @@ fn consumed_endpoint_attempt_handoff_is_atomic_replayable_and_repeatable_after_r
         attempt.lease_expires_at_unix_ms
     );
 
+    // Reopened store still preserves the grace; repeated polling cannot claim
+    // the successor while the predecessor may be finishing its model turn.
+    for _ in 0..3 {
+        assert!(db.claim_next_agent_wake(
+            &owner,
+            &fixture.assignee,
+            &fixture.endpoint_id,
+            fixture.endpoint_controller_generation,
+            "handoff_grace_test",
+        ).unwrap().is_none());
+    }
+    assert_eq!(
+        attempt_lease_expires_at(&db, &next.execution.attempt_id),
+        attempt.lease_expires_at_unix_ms,
+    );
+    // Advance only the test predecessor's authoritative termination clock.
+    db.conn_for_tests().execute(
+        "UPDATE wc_agent_task_attempts SET terminal_at_unix_ms = ?2 WHERE attempt_id = ?1",
+        rusqlite::params![
+            fixture.task_attempt_id,
+            wall_now_ms() - super::agent_wake::VOLUNTARY_HANDOFF_DISPATCH_GRACE_MS - 1
+        ],
+    ).unwrap();
     let (_, consumed_wake_id, _) = dispatch_and_consume_next_wake(
         &db,
         &owner,

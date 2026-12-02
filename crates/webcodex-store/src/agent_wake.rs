@@ -32,6 +32,10 @@ pub(crate) const AGENT_WAKE_CLAIM_FENCE_PREFIX: &str = "wc_wake_claim_";
 pub const AGENT_WAKE_CONSUME_TOKEN_PREFIX: &str = "wc_wake_consume_";
 
 const DEFAULT_WAKE_CLAIM_LEASE_MS: i64 = 30_000;
+// Voluntary handoff is called by the still-running predecessor model turn.
+// Give the Host a bounded opportunity to finish that turn before crossing
+// the next dispatch fence. This is a scheduling grace, NOT a Host-idle proof.
+pub(crate) const VOLUNTARY_HANDOFF_DISPATCH_GRACE_MS: i64 = 30_000;
 // A Host dispatch with no outcome must never be blindly retried. However,
 // an abandoned *notification* cannot fence unrelated future AgentTask work
 // forever. Once the bounded Host scheduling grace has elapsed, retire that
@@ -592,6 +596,32 @@ impl Database {
             CommunicationStoreError::new("wake_not_found", "Selected Agent Wake disappeared")
         })?;
         if selected_wake.trigger_kind == WAKE_TRIGGER_AGENT_TASK_ATTEMPT {
+            // Derive readiness from the authoritative predecessor termination
+            // already persisted by handoff. No new timer, queue or state.
+            // Leave the selected Wake pending (and preserve its priority)
+            // rather than acquiring it and spending its dispatch lease early.
+            let handoff_grace_active: bool = transaction
+                .query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM wc_agent_task_attempts successor
+                        JOIN wc_agent_task_attempts predecessor
+                          ON predecessor.task_id = successor.task_id
+                         AND predecessor.attempt_number = successor.attempt_number - 1
+                        WHERE successor.attempt_id = ?1
+                          AND predecessor.terminal_reason = 'voluntary_handoff'
+                          AND predecessor.terminal_at_unix_ms > ?2
+                    )",
+                    params![
+                        selected_wake.source_task_attempt_id,
+                        now.saturating_sub(VOLUNTARY_HANDOFF_DISPATCH_GRACE_MS)
+                    ],
+                    |row| row.get(0),
+                )
+                .map_err(store_error)?;
+            if handoff_grace_active {
+                transaction.commit().map_err(store_error)?;
+                return Ok(None);
+            }
             bind_agent_task_wake_carrier(
                 &transaction,
                 principal,

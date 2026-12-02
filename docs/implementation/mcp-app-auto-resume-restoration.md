@@ -66,7 +66,15 @@ Do not create a Task Attempt and call `start_agent_task_endpoint_continuation`
 in the still-streaming setup turn: the App can prepare and issue `ui/message`
 before the Host is ready to accept a new chat turn, producing an inconclusive
 post-fence `delivery_unknown`. This is a suspected Host scheduling race, not
-proof of the particular cause without a redacted Host result. Trigger test
+proof of the particular cause without a redacted Host result. Voluntary Task
+handoff now has a durable 30-second claim grace derived from the predecessor's
+terminal timestamp. It neither proves Host idleness nor resends an ambiguous
+dispatch. Measure it against actual consecutive consumed Wakes before declaring
+live recovery complete. The Agent card waits at most 60 seconds for the single
+`ui/message` response (ordinary tool calls retain their 10-second timeout).
+If an old finish acknowledgement keeps failing, only acquisition of an exact
+distinct successor releases the local pending finish; a read projection or
+empty acquisition is insufficient. Trigger test
 work from a genuinely delayed, independent event, never a self-sent in-turn
 message. Do not click or send another user message to manufacture the next
 turn. Leave the conversation visible for foreground cases; switch away for

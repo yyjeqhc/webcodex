@@ -970,7 +970,7 @@ test("teardown before a prepare response never dispatches a Host message", async
 for (const { label, mode, outcome, duration } of [
   { label: "accepted", mode: "accept", outcome: "dispatch_accepted", duration: 37 },
   { label: "rejected", mode: "reject", outcome: "delivery_unknown", duration: 37 },
-  { label: "timed out", mode: "timeout", outcome: "delivery_unknown", duration: 10000 },
+  { label: "timed out", mode: "timeout", outcome: "delivery_unknown", duration: 60000 },
 ]) {
   test(`opt-in Host dispatch timing reports ${label} without disclosing the message or changing delivery`, async () => {
     const view = await boundView();
@@ -988,7 +988,7 @@ for (const { label, mode, outcome, duration } of [
     assert.equal(starts.length, 1);
     assert.deepEqual(Object.keys(starts[0]).sort(), ["at_ms", "event", "hidden"]);
     if (mode === "timeout") {
-      await view.fireTimers(10000);
+      await view.fireTimers(60000);
     } else {
       view.advanceTime(duration);
       if (mode === "reject") {
@@ -1094,13 +1094,27 @@ test("Host acceptance and uncertain delivery are distinct, without duplicate fol
   assert.equal(hostMessages(view).length, 1);
 });
 
+test("slow Host acknowledgement beyond ordinary tool timeout still settles the original dispatch", async () => {
+  const view = await boundView();
+  await view.reply(view.calls("get_agent_continuation_state").at(-1), toolResult({ agent_continuation: projection }));
+  await view.reply(view.calls("acquire_agent_continuation_wake").at(-1), toolResult({ wake }));
+  await view.reply(view.calls("prepare_agent_continuation_wake").at(-1), prepared());
+  const message = hostMessages(view)[0];
+  await view.fireTimers(10000);
+  assert.equal(view.calls("finish_agent_continuation_wake").length, 0);
+  view.advanceTime(20000);
+  await view.reply(message, {});
+  assert.equal(view.calls("finish_agent_continuation_wake").at(-1).params.arguments.outcome, "dispatch_accepted");
+  assert.equal(hostMessages(view).length, 1);
+});
+
 test("Host dispatch timeout is finished as unknown and the same Attempt is never resent", async () => {
   const view = await boundView();
   await view.reply(view.calls("get_agent_continuation_state").at(-1), toolResult({ agent_continuation: projection }));
   await view.reply(view.calls("acquire_agent_continuation_wake").at(-1), toolResult({ wake }));
   await view.reply(view.calls("prepare_agent_continuation_wake").at(-1), prepared());
   assert.equal(hostMessages(view).length, 1);
-  await view.fireTimers(10000);
+  await view.fireTimers(60000);
   const finish = view.calls("finish_agent_continuation_wake").at(-1);
   assert.equal(finish.params.arguments.outcome, "delivery_unknown");
   await view.reply(finish, toolResult({}));
@@ -1114,7 +1128,7 @@ test("Host dispatch timeout is finished as unknown and the same Attempt is never
   assert.equal(hostMessages(view).length, 1);
 });
 
-test("finish failure keeps the old claim until its ACK is reconciled before acquiring a successor", async () => {
+test("finish failure reconciles exact Server claim and resumes watchdog successor without replay", async () => {
   const view = await boundView();
   await view.reply(view.calls("get_agent_continuation_state").at(-1), toolResult({ agent_continuation: projection }));
   await view.reply(view.calls("acquire_agent_continuation_wake").at(-1), toolResult({ wake }));
@@ -1126,15 +1140,26 @@ test("finish failure keeps the old claim until its ACK is reconciled before acqu
   await view.reply(view.calls("finish_agent_continuation_wake").at(-1), rejected);
   const successor = { ...projection, wake: { ...projection.wake, wake_id: `wc_wake_ZmZmZmZmZmZmZmZm` } };
   await view.reply(view.calls("get_agent_continuation_state").at(-1), toolResult({ agent_continuation: successor }));
-  assert.equal(view.calls("acquire_agent_continuation_wake").length, 1);
+  assert.equal(view.calls("acquire_agent_continuation_wake").length, 2);
+  // Projection alone is insufficient: Server still returns the old claim.
+  await view.reply(view.calls("acquire_agent_continuation_wake").at(-1), toolResult({ wake: {
+    ...wake, dispatch_observation: "dispatch_accepted",
+  } }));
   await view.fireTimers(3000);
   const retry = view.calls("finish_agent_continuation_wake").at(-1);
   assert.equal(retry.params.arguments.attempt_id, wake.attempt_id);
   assert.equal(retry.params.arguments.outcome, "dispatch_accepted");
-  await view.reply(retry, toolResult({}));
+  await view.reply(retry, rejected);
   await view.reply(view.calls("get_agent_continuation_state").at(-1), toolResult({ agent_continuation: successor }));
-  assert.equal(view.calls("acquire_agent_continuation_wake").length, 2);
-  assert.equal(hostMessages(view).length, 1);
+  assert.equal(view.calls("acquire_agent_continuation_wake").length, 3);
+  // Watchdog retires the old durable Wake. A distinct acquired successor
+  // proves the old claim no longer owns the single-flight dispatch slot.
+  const next = { ...wake, wake_id: successor.wake.wake_id, attempt_id: "wc_wake_attempt_ZmZmZmZmZmZmZmZm" };
+  await view.reply(view.calls("acquire_agent_continuation_wake").at(-1), toolResult({ wake: next }));
+  await view.reply(view.calls("prepare_agent_continuation_wake").at(-1), prepared(next));
+  assert.equal(hostMessages(view).length, 2);
+  await view.reply(hostMessages(view).at(-1), {});
+  assert.equal(view.calls("finish_agent_continuation_wake").at(-1).params.arguments.attempt_id, next.attempt_id);
 });
 
 test("all App coordination survives stripped ToolResult metadata through successor Wakes", async () => {
@@ -1716,7 +1741,7 @@ for (const result of ["accepted", "error", "cancelled", "timeout", "teardown"]) 
     assert.equal(timingEvents(view).filter(event => event.event === "host_dispatch_start").length, 1);
     await view.visibility(true);
     await view.visibility(false);
-    if (result === "timeout") await view.fireTimers(10_000);
+    if (result === "timeout") await view.fireTimers(60_000);
     else {
       view.advanceTime(2_300);
       if (result === "accepted") await view.reply(hostCall, {});
@@ -1725,7 +1750,7 @@ for (const result of ["accepted", "error", "cancelled", "timeout", "teardown"]) 
     }
     const finished = timingEvents(view).filter(event => ["host_dispatch_complete", "host_dispatch_error"].includes(event.event));
     assert.equal(finished.length, 1);
-    assert.equal(finished[0].duration_ms, result === "timeout" ? 10_000 : 2_300);
+    assert.equal(finished[0].duration_ms, result === "timeout" ? 60_000 : 2_300);
     assert.equal(finished[0].outcome, result === "accepted" ? "dispatch_accepted" : "delivery_unknown");
     assert.equal(finished[0].event, result === "accepted" ? "host_dispatch_complete" : "host_dispatch_error");
     if (result !== "accepted") assert.equal(finished[0].failure_kind,

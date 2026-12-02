@@ -143,3 +143,118 @@ async fn unavailable_initial_status_still_blocks_profile_launch() {
     assert!(!state.tunnel_ready && !state.local_mcp_ready);
     assert_eq!(state.shutdown_outcome, None);
 }
+
+#[test]
+fn initial_timeout_retry_requires_clean_shutdown_and_no_successful_poll() {
+    assert!(retryable_initial_timeout(
+        &ProfileExit::StartupTimeout,
+        true,
+        None,
+        false
+    ));
+    assert!(!retryable_initial_timeout(
+        &ProfileExit::StartupTimeout,
+        false,
+        None,
+        false
+    ));
+    assert!(!retryable_initial_timeout(
+        &ProfileExit::StartupTimeout,
+        true,
+        Some(0),
+        false
+    ));
+    assert!(!retryable_initial_timeout(
+        &ProfileExit::StartupTimeout,
+        true,
+        None,
+        true
+    ));
+    for code in [
+        "tunnel_auth_rejected",
+        "tunnel_protocol_failed",
+        "tunnel_restart_uncertain",
+        "tunnel_protected_history_binding_changed",
+    ] {
+        assert!(!retryable_initial_timeout(
+            &ProfileExit::Failed(code.into()),
+            true,
+            None,
+            false
+        ));
+    }
+    assert!(!retryable_initial_timeout(
+        &ProfileExit::Stopped,
+        true,
+        None,
+        false
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn network_can_recover_after_more_than_one_startup_deadline() {
+    let (_stop, rx) = watch::channel(false);
+    let attempts = std::cell::Cell::new(0);
+    let start = Instant::now();
+    let cancelled = retry_startup_attempts("primary", rx, || async {
+        let number = attempts.get() + 1;
+        attempts.set(number);
+        if number <= 2 {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            ProfileAttempt::RetryableStartupTimeout
+        } else {
+            // The third owned attempt observes the recovered network.
+            ProfileAttempt::Finished
+        }
+    })
+    .await;
+    assert!(!cancelled);
+    assert_eq!(attempts.get(), 3);
+    assert_eq!(start.elapsed(), Duration::from_secs(140));
+}
+
+#[tokio::test(start_paused = true)]
+async fn startup_retry_budget_is_bounded() {
+    let (_stop, rx) = watch::channel(false);
+    let attempts = std::cell::Cell::new(0);
+    let start = Instant::now();
+    let cancelled = retry_startup_attempts("primary", rx, || async {
+        attempts.set(attempts.get() + 1);
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        ProfileAttempt::RetryableStartupTimeout
+    })
+    .await;
+    assert!(!cancelled);
+    assert_eq!(attempts.get(), 4);
+    assert_eq!(start.elapsed(), Duration::from_secs(290));
+}
+
+#[tokio::test(start_paused = true)]
+async fn stopping_during_backoff_does_not_launch_another_attempt() {
+    let (stop, rx) = watch::channel(false);
+    let attempts = std::cell::Cell::new(0);
+    let supervisor = retry_startup_attempts("primary", rx, || {
+        attempts.set(attempts.get() + 1);
+        std::future::ready(ProfileAttempt::RetryableStartupTimeout)
+    });
+    let shutdown = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        stop.send(true).unwrap();
+    };
+    let (cancelled, ()) = tokio::join!(supervisor, shutdown);
+    assert!(cancelled);
+    assert_eq!(attempts.get(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn non_retryable_attempt_does_not_restart() {
+    let (_stop, rx) = watch::channel(false);
+    let attempts = std::cell::Cell::new(0);
+    let cancelled = retry_startup_attempts("primary", rx, || {
+        attempts.set(attempts.get() + 1);
+        std::future::ready(ProfileAttempt::Finished)
+    })
+    .await;
+    assert!(!cancelled);
+    assert_eq!(attempts.get(), 1);
+}

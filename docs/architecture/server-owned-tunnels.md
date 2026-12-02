@@ -95,9 +95,15 @@ HTTP and the Tunnel supervisor are polled together. Each embedded profile with
 `autostart=true` first proves its authenticated local MCP endpoint ready and then
 starts its owned Tunnel task. Profiles with `autostart=false` remain in the startup
 catalog with stopped status; the supervisor does not launch them.
-Startup is bounded at 60 seconds. The supervisor observes task completion for its
-entire lifetime; dropping it aborts every retained task instead of detaching it.
-It does not automatically restart a failed or uncertain task.
+Each startup attempt is bounded at 60 seconds. The supervisor observes task
+completion for its entire lifetime; dropping it aborts every retained task
+instead of detaching it. Only a startup timeout before the first successful
+remote poll is eligible for up to three further attempts, after cancellable
+delays of 5, 15 and 30 seconds. Each retry requires the exact previous owner to
+have stopped cleanly, with no uncertain work, and reacquires the same durable
+admission/receipt fence. Other failures, any successful poll before the timeout,
+uncertain shutdown and binding/authorization failures do not authorize a retry.
+The Server and unrelated profiles are not restarted.
 
 Runtime information reports safe profile names, host mode, lifecycle state,
 `tunnel_ready`, `local_mcp_ready`, shutdown outcome and a static diagnostic code.
@@ -114,7 +120,8 @@ at a later normal two-second health tick. Only failure/recovery transitions are
 logged. A missed write does not refresh the saved observation: readers still
 reject it after seven seconds. The writer retains the precreated file, its private
 ACL and its nonblocking lock; it never replaces the file or bypasses validation.
-Task failure, startup deadlines, shutdown and restart-fence semantics are unchanged.
+The heartbeat publication path does not change task failure, per-attempt
+startup deadlines, shutdown or restart-fence semantics.
 
 Server termination runs these phases in order:
 

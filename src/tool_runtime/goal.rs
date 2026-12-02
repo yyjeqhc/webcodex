@@ -777,10 +777,13 @@ impl ToolRuntime {
         if !self.exact_project_visible_to_auth(auth, project).await {
             return ToolResult::err("Final checkpoint requires Project authorization");
         }
-        let jobs = self.runner_registry.count_watchdog_active_project_jobs(&[project]).await;
-        let jobs_quiescent = jobs.get(project).copied() == Some(0);
-        match db.checkpoint_goal_and_handoff(&principal, &goal_id, expected_revision,
-            checkpoint, &idempotency_key, &reference, jobs_quiescent) {
+        let access = crate::runner_http::runner_access_from_auth(Some(auth));
+        let mutation = self.runner_registry.with_goal_project_quiescence(
+            access.as_ref(), project, |quiescent| {
+                db.checkpoint_goal_and_handoff(&principal, &goal_id, expected_revision,
+                    checkpoint, &idempotency_key, &reference, quiescent)
+            }).await;
+        match mutation {
             Ok(result) => {
                 if let Some(controller) = self.agent_continuations.as_ref() {
                     controller.schedule_agent(&reference.assignee_agent_id);

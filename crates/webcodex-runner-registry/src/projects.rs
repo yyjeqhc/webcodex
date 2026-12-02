@@ -167,6 +167,50 @@ impl RunnerRegistry {
         Some(decide(&identity, busy))
     }
 
+    /// Serialize a short, synchronous Goal transition with Runner admission.
+    /// The callback must not enqueue work or await the registry. A false
+    /// observation can still resolve an exact durable replay, but must not
+    /// authorize a new handoff/recovery. This is a quiescence fence, NOT proof
+    /// that a model turn ended or that historical effects were reconciled.
+    pub async fn with_goal_project_quiescence<R>(
+        &self,
+        access: Option<&crate::RunnerAccess>,
+        runtime_project: &str,
+        decide: impl FnOnce(bool) -> R,
+    ) -> R {
+        let Some((client, project)) = runtime_project.strip_prefix("agent:").and_then(|id| id.split_once(':')) else {
+            return decide(false);
+        };
+        let mut inner = self.inner.lock().await;
+        let now = crate::now_ts();
+        let live = inner.runners.get(client).is_some_and(|runner| {
+            self.runner_visible_for_snapshot(access, &inner, runner, now)
+                && (access.is_none() || assert_runner_access(access, runner).is_ok())
+                && now.saturating_sub(runner.last_seen) <= crate::RUNNER_ONLINE_WINDOW_SECS
+                && runner.project_inventory.status.sync_state == "complete"
+                && !inner.unregistering_projects.contains_key(runtime_project)
+                && runner.projects.iter().any(|registered| {
+                    registered.id == project && !registered.disabled
+                        && (registered.deferred_root_path.is_none() || registered.root_fingerprint.is_some())
+                })
+        });
+        // Requests have mixed target representations. Unknown target on this
+        // Runner is not evidence of an idle Project. Include hidden Jobs and
+        // recovering Jobs; do not turn a missed recovery deadline into safety.
+        let busy = inner.pending_by_id.values().any(|pending| pending.request.client_id == client)
+            || inner.jobs_by_id.active_ids().into_iter().any(|id| {
+                inner.jobs_by_id.get(&id).is_some_and(|job| {
+                    job.lifecycle.is_active() && job.client_id == client
+                        && (job.project_id.is_none() || job.project_id.as_deref() == Some(runtime_project))
+                })
+            });
+        // Keep the registry guard until after the SQLite transition returns:
+        // new pending requests/Jobs cannot enter during check + commit.
+        let result = decide(live && !busy);
+        drop(inner);
+        result
+    }
+
     /// Authorize historical data against the current credential partition and
     /// Runner owner. A disabled Project remains hidden. A removed Project
     /// does not invalidate an owned Session.

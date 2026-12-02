@@ -859,11 +859,14 @@ explicitly allow remote shared-key auth."
                         if state == webcodex_store::ExecutionProgressState::AttemptExpired
                             && row.wake_consumed_at_ms.is_none() && row.project_id.is_some()
                         {
-                            let recovery_db=progress_db.clone();
-                            let candidate=row.clone();
-                            match tokio::task::spawn_blocking(move || recovery_db.recover_unconsumed_goal_attempt(
-                                &candidate,chrono::Utc::now().timestamp_millis())).await {
-                                Ok(Ok(Some(agent))) => {
+                            let recovery = progress_registry.with_goal_project_quiescence(
+                                None, row.project_id.as_deref().expect("checked project"), |quiescent| {
+                                    if !quiescent { return Ok(None); }
+                                    progress_db.recover_unconsumed_goal_attempt(
+                                        &row, chrono::Utc::now().timestamp_millis())
+                                }).await;
+                            match recovery {
+                                Ok(Some(agent)) => {
                                     tracing::info!(goal_id=%row.goal_id,task_id=%row.task_id,
                                         "Execution watchdog requeued expired Goal Attempt");
                                     if let Some(controller)=progress_continuations.as_ref(){
@@ -871,9 +874,8 @@ explicitly allow remote shared-key auth."
                                     }
                                     continue;
                                 }
-                                Ok(Ok(None)) => {}
-                                Ok(Err(error)) => tracing::warn!("Goal Wake recovery rejected: {error}"),
-                                Err(error) => tracing::warn!("Goal Wake recovery worker failed: {error}"),
+                                Ok(None) => {}
+                                Err(error) => tracing::warn!("Goal Wake recovery rejected: {error}"),
                             }
                         }
                         if seen.len() >= 1024 { seen.clear(); }

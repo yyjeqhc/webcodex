@@ -816,6 +816,58 @@ explicitly allow remote shared-key auth."
             runner_http::recovery_timeout_sweep(&sweep_registry).await;
         }
     });
+    // Observe durable Goal execution independently of any MCP App View.
+    // This is deliberately diagnostic-only until Job and Attempt fencing
+    // share an authoritative execution admission boundary.
+    let progress_db = db.clone();
+    let progress_registry = runner_registry.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(
+            webcodex_store::EXECUTION_PROGRESS_SWEEP_INTERVAL_SECS,
+        ));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut cursor: Option<(String, String)> = None;
+        let mut seen = std::collections::HashMap::new();
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            let scan_db = progress_db.clone();
+            let scan_cursor = cursor.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                scan_db.execution_progress_page(
+                    chrono::Utc::now().timestamp_millis(),
+                    scan_cursor.as_ref().map(|(g, t)| (g.as_str(), t.as_str())),
+                )
+            }).await;
+            match result {
+                Ok(Ok(page)) => {
+                    cursor = page.next_cursor;
+                    let projects: Vec<&str> = page.observations.iter()
+                        .filter_map(|row| row.project_id.as_deref()).collect();
+                    let active_jobs = progress_registry.count_active_jobs_for_projects(None, &projects).await;
+                    for row in page.observations {
+                        let state = row.state_with_active_project_jobs(row.project_id.as_ref()
+                            .and_then(|project| active_jobs.get(project)).copied().unwrap_or(0));
+                        if seen.len() >= 1024 { seen.clear(); }
+                        let key = (row.goal_id.clone(), row.attempt_id.clone(), row.attempt_controller_generation);
+                        if seen.insert(key, state) == Some(state) { continue; }
+                        use webcodex_store::ExecutionProgressState::*;
+                        match state {
+                            NoObservedStart | NoRecentExecutionEvidence | CheckpointOverdue => {
+                                tracing::warn!(goal_id = %row.goal_id, task_id = %row.task_id,
+                                    attempt_id = %row.attempt_id, state = ?state,
+                                    "Execution progress watchdog: correlated evidence overdue; recovery authority not established");
+                            }
+                            _ => tracing::debug!(goal_id = %row.goal_id, attempt_id = %row.attempt_id,
+                                state = ?state, "Execution progress watchdog observation"),
+                        }
+                    }
+                }
+                Ok(Err(error)) => tracing::warn!("execution progress scan failed: {error}"),
+                Err(error) => tracing::warn!("execution progress scan worker failed: {error}"),
+            }
+        }
+    });
     // Low-frequency bounded cleanup of expired/revoked/used authentication
     // material (same predicates as the startup purge in `Database::open`).
     // Long-running Servers accumulate dead rows between restarts; each sweep

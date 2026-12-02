@@ -41,6 +41,8 @@ mod goal_plan;
 #[cfg(test)]
 mod goal_plan_tests;
 mod goal_stall;
+mod execution_progress;
+pub use execution_progress::{ExecutionProgressObservation, ExecutionProgressPage, ExecutionProgressState, EXECUTION_PROGRESS_SWEEP_INTERVAL_SECS};
 mod job_receipts;
 mod job_terminal_wait;
 #[cfg(test)]

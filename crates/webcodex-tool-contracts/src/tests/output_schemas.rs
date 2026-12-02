@@ -1002,6 +1002,12 @@ fn goal_plan_observability_schema_is_bounded_soft_and_payload_free() {
         continuity["properties"]["fresh_turn"]["enum"],
         json!(["not_confirmed", "confirmed", "not_applicable"])
     );
+    assert_eq!(plan["properties"]["execution_progress"]["enum"], json!([
+        "awaiting_evidence", "no_observed_start", "recent_execution_evidence",
+        "no_recent_execution_evidence", "checkpoint_overdue", "evidence_coverage_unknown",
+        "active_project_jobs"
+    ]));
+    assert!(!plan["required"].as_array().unwrap().iter().any(|field| field == "execution_progress"));
     let plan_properties = plan["properties"].as_object().unwrap();
     let continuity_properties = continuity["properties"].as_object().unwrap();
     for forbidden in [

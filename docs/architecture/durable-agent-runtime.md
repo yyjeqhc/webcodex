@@ -329,7 +329,7 @@ coding tools, and no Goal lifecycle is inferred from Session closeout.
 
 The sole current Goal Plan resource is declared by
 [`MCP_GOAL_PLAN_UI_RESOURCE_URI`](../../src/mcp/app_registry/builtin.rs)
-(`ui://webcodex/goal-plan/v11` at this revision); its current wire version is **3**.
+(`ui://webcodex/goal-plan/v12` at this revision); its current wire version is **3**.
 [Registry tests](../../src/mcp/app_registry/tests.rs) reject retired aliases.
 Goal Plan deliberately advances its canonical resource URI whenever its shipped View
 or App-tool wire changes: production Hosts may retain a same-URI View across Server
@@ -933,6 +933,36 @@ pre-fence Task Wake when still possible, the old Attempt remains stale, and the 
 Task retry/Ready semantics require an explicit new Attempt. A post-fence
 `delivery_unknown` observation remains exactly consumable and is never blindly
 re-dispatched.
+
+### Execution progress observation (server watchdog)
+
+The Server independently scans bounded pages of currently leased, consumed
+Task-origin Endpoint Wakes every 15 seconds. It uses the durable Goal/Task/Attempt
+joins and the existing Workflow Session ActionAudit links rather than the
+MCP App heartbeat. The scan is read-only and can reconstruct its observation
+after Server restart. It does not create another lifecycle or a mutable
+progress counter. A consumed Wake alone never proves that engineering started.
+
+The initial diagnostic thresholds are 90 seconds without a correlated execution
+call, 180 seconds since the last observed execution call, and 10 minutes without
+a newer Goal checkpoint. Diagnostics, heartbeats, discovery and checkpoints
+do not count as execution calls. A successful shell/build/edit/validation call
+is correlated activity, not proof of a changed file, completed Job or productive
+progress. A bounded incomplete scan reports unknown when evidence is absent.
+Any observed active Project Job suppresses idle warnings; Project correlation
+is not Attempt-specific proof, and missing Jobs cannot establish quiescence.
+Goal Plan v12 presents only the optional diagnostic state after independent
+Goal, Session and Project authorization. No raw attempt identities or proofs
+are exposed to the card.
+
+The Server logs changes of observed diagnostic state with bounded in-memory
+deduplication; no persistent recovery decision or Wake is fabricated. This
+stage intentionally does **not** revoke a live lease or force a successor:
+ordinary project mutations and Job admission are not yet fenced by the exact
+AgentTask Attempt. Automatic recovery requires a shared write/Job admission
+fence, verified quiescence or cancellation, and atomic successor creation.
+A suspended ChatGPT View still requires an independently scheduled Host turn;
+the Server has no model or guaranteed Host turn creation API.
 
 An explicit model-turn handoff uses the existing
 `start_agent_task_endpoint_continuation` with `handoff=true` and the exact

@@ -217,7 +217,8 @@ fn goal_plan_schema() -> Value {
             "agent_task_count": {"type": "integer", "minimum": 0, "maximum": 64, "description": "Count of explicit AgentTask correlations; no target-domain state or authority is projected."},
             "workflow_session_count": {"type": "integer", "minimum": 0, "maximum": 64, "description": "Count of explicit Workflow Session correlations; no Session ledger, Project state, or authority is projected."},
             "activity": goal_activity_schema(),
-            "continuity": goal_continuity_schema()
+            "continuity": goal_continuity_schema(),
+            "execution_progress": {"type": "string", "enum": ["awaiting_evidence", "no_observed_start", "recent_execution_evidence", "no_recent_execution_evidence", "checkpoint_overdue", "evidence_coverage_unknown", "active_project_jobs"], "description": "Optional, independently authorized diagnostic observation of one consumed Task Attempt. Correlated activity is not proof of productive work or recovery authority."}
         },
         "required": [
             "version", "goal_id", "title", "total_step_count", "completed_step_count", "current_step_id", "steps", "progress_summary", "checkpoint_at_unix_ms", "controller_agent_id", "lifecycle", "revision",

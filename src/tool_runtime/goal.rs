@@ -217,12 +217,15 @@ pub(crate) struct GoalPlanProjection {
     pub workflow_session_count: i64,
     pub activity: GoalActivityObservation,
     pub continuity: GoalContinuityObservation,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution_progress: Option<webcodex_store::ExecutionProgressState>,
 }
 
 fn goal_plan_projection(
     goal: GoalDetail,
     activity: GoalActivityObservation,
     continuity: GoalContinuityObservation,
+    execution_progress: Option<webcodex_store::ExecutionProgressState>,
 ) -> GoalPlanProjection {
     GoalPlanProjection {
         version: 3,
@@ -243,6 +246,7 @@ fn goal_plan_projection(
         workflow_session_count: goal.summary.workflow_session_count,
         activity,
         continuity,
+        execution_progress,
     }
 }
 
@@ -1304,8 +1308,30 @@ impl ToolRuntime {
             Ok(goal) => {
                 let activity = self.goal_activity_observation_at(auth, &goal, now_ms).await;
                 let continuity = goal_continuity_observation(self, &principal, &goal, &activity);
+                let mut execution_progress = None;
+                // Goal correlation alone is not Project or Workflow Session authority.
+                if activity.available && !activity.coverage_partial && goal.summary.workflow_session_count == 1 {
+                    if let (Some(auth), Ok(Some(row))) =
+                        (auth, db.goal_execution_progress(&principal, &goal_id, now_ms))
+                    {
+                        if let (Some(project), Some(session)) = (
+                            row.project_id.as_deref(),
+                            goal.correlations.iter().find(|c| c.kind == GoalCorrelationKind::WorkflowSession),
+                        ) {
+                            if let Ok(Some(resolved)) = self.authorize_session_target(
+                                &session.reference_id, "goal_activity_observation", Some(auth),
+                            ).await {
+                                if resolved.resolved_id == project && self.exact_project_visible_to_auth(auth, project).await {
+                                    let access = crate::runner_http::runner_access_from_auth(Some(auth));
+                                    let jobs = self.runner_registry.count_active_jobs_for_project(access.as_ref(), project).await;
+                                    execution_progress = Some(row.state_with_active_project_jobs(jobs));
+                                }
+                            }
+                        }
+                    }
+                }
                 serialized_goal_success(json!({
-                    "goal_plan": goal_plan_projection(goal, activity, continuity),
+                    "goal_plan": goal_plan_projection(goal, activity, continuity, execution_progress),
                 }))
             }
             Err(error) => goal_error(error, RecoveryKind::Reobserve),

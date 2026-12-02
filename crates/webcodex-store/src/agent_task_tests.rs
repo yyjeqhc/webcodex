@@ -5760,3 +5760,73 @@ fn queued_task_attempt_survives_older_uncertain_task_wake_then_consumes_once() {
         attempt_lease_expires_at(&db, &started.attempt.attempt_id) > wall_now_ms() + 29 * 60_000
     );
 }
+
+#[test]
+fn execution_progress_real_consumed_wake_and_diagnostics() {
+    use crate::ExecutionProgressState::*;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("execution-progress.db");
+    let db = Database::open(&path).unwrap();
+    let owner = principal('1');
+    let fixture = dispatched_endpoint_takeover_fixture(&db, &owner, "progress-watchdog", wall_now_ms());
+    let goal_id = db.create_goal(
+        &owner,
+        NewGoal {
+            completion_conditions: vec![],
+            steps: vec![],
+            title: "Execution progress".into(),
+            objective: "Observe a real consumed attempt without changing execution authority.".into(),
+            controller_agent_id: Some(fixture.assignee.clone()),
+            idempotency_key: "progress-goal".into(),
+        },
+    ).unwrap().goal.summary.goal_id;
+    db.associate_goal_agent_task(&owner, &goal_id, &fixture.task_id, "progress-task").unwrap();
+    let session = "wc_sess_1234567890abcdef";
+    db.associate_goal_workflow_session(&owner, &goal_id, session, "progress-session").unwrap();
+    assert!(db.execution_progress_page(wall_now_ms(), None).unwrap().observations.is_empty());
+    db.consume_agent_wake(
+        &owner, &fixture.assignee, &fixture.endpoint_id,
+        fixture.endpoint_controller_generation, &fixture.wake_id, &fixture.consume_token,
+    ).unwrap();
+    let now = wall_now_ms();
+    let initial = db.execution_progress_page(now, None).unwrap().observations.pop().unwrap();
+    assert_eq!(initial.state, AwaitingEvidence);
+    assert_eq!(initial.attempt_id, fixture.task_attempt_id);
+    assert!(db.goal_execution_progress(&principal('2'), &goal_id, now).unwrap().is_none());
+    assert_eq!(db.goal_execution_progress(&owner, &goal_id, now).unwrap(), Some(initial.clone()));
+    assert_eq!(initial.state_with_active_project_jobs(1), ActiveProjectJobs);
+    let consumed = initial.wake_consumed_at_ms;
+    assert_eq!(db.execution_progress_page(consumed + 90_000, None).unwrap().observations[0].state, NoObservedStart);
+    {
+        let conn = db.lock_connection(crate::StoreDomain::Audit);
+        conn.execute("INSERT INTO action_sessions (session_id,status,created_at,updated_at) VALUES ('progress-audit','active',0,0)", []).unwrap();
+        for (id, op, at) in [
+            ("status", "get_runtime_status", consumed + 90_000),
+            ("heartbeat", "heartbeat_agent_task_attempt", consumed + 91_000),
+        ] {
+            conn.execute("INSERT INTO action_events (event_id,session_id,started_at,ended_at,duration_ms,endpoint,operation,action_name,project,status,changed_files_json,ids_json,summary_json,window_ended_at_ms,window_meaningful)
+                VALUES (?1,'progress-audit',0,0,0,'/mcp',?2,'toolsCall','agent:special:reference-only','success','[]','{}','{}',?3,1)", params![id,op,at]).unwrap();
+            conn.execute("INSERT INTO action_event_workflow_links (event_id,workflow_session_id,workflow_session_relation,project,linked_at_ms)
+                VALUES (?1,?2,'recording','agent:special:reference-only',?3)", params![id,session,at]).unwrap();
+        }
+    }
+    assert_eq!(db.execution_progress_page(consumed + 92_000, None).unwrap().observations[0].state, NoObservedStart);
+    {
+        let conn = db.lock_connection(crate::StoreDomain::Audit);
+        let at = consumed + 93_000;
+        conn.execute("INSERT INTO action_events (event_id,session_id,started_at,ended_at,duration_ms,endpoint,operation,action_name,project,status,changed_files_json,ids_json,summary_json,window_ended_at_ms,window_meaningful)
+            VALUES ('work','progress-audit',0,0,0,'/mcp','edit_project_files','toolsCall','agent:special:reference-only','success','[]','{}','{}',?1,1)", params![at]).unwrap();
+        conn.execute("INSERT INTO action_event_workflow_links (event_id,workflow_session_id,workflow_session_relation,project,linked_at_ms)
+            VALUES ('work',?1,'recording','agent:special:reference-only',?2)", params![session,at]).unwrap();
+    }
+    let recent = db.execution_progress_page(consumed + 94_000, None).unwrap().observations.pop().unwrap();
+    assert_eq!(recent.state, RecentExecutionEvidence);
+    assert_eq!(recent.last_correlated_execution_at_ms, Some(consumed + 93_000));
+    assert_eq!(db.execution_progress_page(consumed + 273_000, None).unwrap().observations[0].state, NoRecentExecutionEvidence);
+    assert_eq!(db.execution_progress_page(consumed + 600_000, None).unwrap().observations[0].state, CheckpointOverdue);
+    assert_eq!(attempt_lease_expires_at(&db, &fixture.task_attempt_id), initial.lease_expires_at_ms);
+    drop(db);
+    let db = Database::open(&path).unwrap();
+    assert_eq!(db.execution_progress_page(consumed + 94_000, None).unwrap().observations[0], recent);
+    assert!(db.execution_progress_page(initial.lease_expires_at_ms, None).unwrap().observations.is_empty());
+}

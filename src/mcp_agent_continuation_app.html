@@ -82,6 +82,7 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
   const MAX_AUTOMATIC_MESSAGE_CHARS = 1536;
   const VISIBLE_POLL_MS = 3000;
   const HIDDEN_HEARTBEAT_MS = 15000;
+  const DEFERRED_EXPIRY_PROBE_MS = 125000;
   const DISPATCH_STATES = new Set(["dispatch_prepared", "dispatch_accepted", "dispatch_unknown", "continuation_consumed"]);
   const WAIT_STATES = new Set(["waiting", "triggered", "resumed", "cancelled"]);
   let nextAppCallSequence = 1;
@@ -92,6 +93,8 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
   let initialResultUnavailable = false;
   let identityEpoch = 0;
   let endpointRecoveryProbeEpoch = -1;
+  let deferredExpiryEpoch = -1;
+  let deferredExpiryTimer = null;
   let bindingId = null;
   let timer = null;
   let coordinationInFlight = false;
@@ -808,6 +811,23 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
     prepareUncertain = null;
   }
 
+  function deferInitialExpiryProbe(stale, projection) {
+    // An initial bind can fail before the Server's 120s lease expires.
+    // One delayed authoritative probe per generation, independent of the
+    // heartbeat timer, permits natural expiry without restarting bind retries.
+    if (tornDown || bindingId || deferredExpiryEpoch === stale.epoch
+      || !Number.isSafeInteger(projection.endpoint_lease_expires_at_unix_ms)
+      || projection.endpoint_lease_expires_at_unix_ms <= 0) return;
+    deferredExpiryEpoch = stale.epoch;
+    if (deferredExpiryTimer !== null) clearTimeout(deferredExpiryTimer);
+    deferredExpiryTimer = setTimeout(async () => {
+      deferredExpiryTimer = null;
+      if (tornDown || bindingId || !snapshotIsCurrent(stale)) return;
+      endpointRecoveryProbeEpoch = -1;
+      if (await recoverExpiredEndpoint()) void maybeStartBinding();
+    }, DEFERRED_EXPIRY_PROBE_MS);
+  }
+
   async function recoverExpiredEndpoint() {
     let stale = identitySnapshot();
     if (!stale || !viewBindingId || endpointRecoveryProbeEpoch === stale.epoch) return false;
@@ -838,6 +858,7 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
             // Do not restart exhausted initial binds or retry rejected/malformed
             // recovery envelopes. The Server remains the replacement authority.
             if (bindingId) endpointRecoveryProbeEpoch = -1;
+            else deferInitialExpiryProbe(stale, projection);
             return false;
           }
           accepted = acceptReplacementIdentity(response, stale);
@@ -1018,6 +1039,8 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
     tornDown = true;
     if (timer !== null) clearTimeout(timer);
     timer = null;
+    if (deferredExpiryTimer !== null) clearTimeout(deferredExpiryTimer);
+    deferredExpiryTimer = null;
     bridge.close();
   }
 

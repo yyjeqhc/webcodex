@@ -1529,6 +1529,32 @@ test("bind response-loss retries are bounded even with repeated bootstrap notifi
   assert.equal(view.calls("unbind_agent_continuation")[0].params.arguments.binding_id, bindingId(view));
 });
 
+test("exhausted initial bind checks natural expiry once after a live lease", async () => {
+  const view = app("mcp_agent_continuation_app.html");
+  await view.initialize();
+  view.toolInput(input);
+  for (let round = 0; round < 3; round++) {
+    await view.fireTimers(10000);
+    await view.fireTimers(3000);
+  }
+  const first = view.calls("recover_agent_continuation_endpoint")[0];
+  assert.ok(first);
+  const live = { ...projection, endpoint_lease_expires_at_unix_ms: Date.now() + 120000 };
+  const noOp = toolResult({ agent_continuation: live,
+    endpoint_recovery: { kind: "controller_live", replacement: null, successor_needs_recovery: false },
+    state_changed: false });
+  await view.reply(first, noOp);
+  await view.fireTimers(125000);
+  const next = view.calls("recover_agent_continuation_endpoint")[1];
+  assert.ok(next, "a live initial-bind failure must not permanently suppress natural expiry recovery");
+  assert.deepEqual(businessArgs(next), businessArgs(first));
+  assert.equal(view.calls("bind_agent_continuation").length, 3);
+  await view.reply(next, toolResult(replacementOutput()));
+  assert.equal(view.calls("bind_agent_continuation").length, 4);
+  assert.equal(view.calls("bind_agent_continuation")[3].params.arguments.expected_controller_generation, 2);
+  assert.equal(hostMessages(view).length, 0);
+});
+
 for (const crypto of [undefined, {}, { getRandomValues() { throw new Error("unavailable"); } }]) {
   test(`secure random unavailable fails closed (${typeof crypto?.getRandomValues})`, async () => {
     const view = app("mcp_agent_continuation_app.html", { crypto: crypto ?? null });

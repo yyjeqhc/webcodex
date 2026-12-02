@@ -32,6 +32,8 @@ impl AppState {
             supervisor,
             connections,
             operations: OperationController::new(activity.clone()),
+            refresh_lock: tokio::sync::Mutex::new(()),
+            runner_settings_reader: Arc::new(Mutex::new(())),
             activity,
             shutdown_signal: CancellationSignal::new(),
             shutdown_started: AtomicBool::new(false),
@@ -42,6 +44,14 @@ impl AppState {
     }
 
     pub fn get_state(&self) -> DesktopStateSnapshot {
+        let mut snapshot = self.runtime_state();
+        snapshot.environment_setup = environment_invitation::setup_snapshot(&snapshot);
+        snapshot.powershell_runtime = crate::platform::powershell_runtime_snapshot();
+        snapshot
+    }
+
+    /// Runtime state for native observers. The full UI refreshes setup and shell details.
+    pub(crate) fn runtime_state(&self) -> DesktopStateSnapshot {
         let mut snapshot = self
             .published
             .read()
@@ -77,8 +87,16 @@ impl AppState {
             self.connections
                 .project(&mut snapshot.connections, snapshot.readiness.runtime_ready);
         }
-        snapshot.current_operation = self.operations.current();
-        snapshot.environment_setup = environment_invitation::setup_snapshot(&snapshot);
+        match self.operations.observe() {
+            Ok(current) => snapshot.current_operation = current,
+            Err(error) => {
+                snapshot.current_operation = None;
+                snapshot
+                    .component_errors
+                    .insert(error.component(), error.clone());
+                snapshot.runtime_error = Some(error);
+            }
+        }
         snapshot.activity_sequence = self.activity.latest_sequence();
         if snapshot.persistent_environment.is_none()
             && snapshot.openai_tunnel_config.source
@@ -88,7 +106,6 @@ impl AppState {
             snapshot.openai_tunnel_configured = snapshot.openai_tunnel_config.is_configured();
         }
         snapshot.regular_tunnel_available = true;
-        snapshot.powershell_runtime = crate::platform::powershell_runtime_snapshot();
         snapshot
     }
 
@@ -119,8 +136,10 @@ impl AppState {
                     "Choose an existing directory that this account can access.",
                 )
             })?;
-            let canonical_roots =
-                webcodex_runner_config::paths::canonicalize_usable_allowed_roots(&effective_roots);
+            let canonical_roots = webcodex_runner_config::paths::canonicalize_usable_allowed_roots(
+                &effective_roots,
+                &canonical_project,
+            );
             Ok::<_, DesktopError>(
                 webcodex_runner_config::paths::validate_project_path_policy(
                     &canonical_project,
@@ -141,12 +160,255 @@ impl AppState {
     }
 
     pub async fn refresh_runtime_status(&self) -> DesktopResult<DesktopStateSnapshot> {
-        let (operation, cancellation, mut core, baseline) = self
-            .begin_operation(DesktopOperationKind::RuntimeRefresh, true)
-            .await?;
-        let result = core.refresh_runtime_status(&cancellation).await;
-        self.finish_operation(operation, cancellation, core, baseline, result)
-            .await
+        if self.shutdown_signal.is_cancelled() {
+            return Err(cancelled_error());
+        }
+        if let Some(current) = self.operations.observe()? {
+            return Err(crate::operation::busy_error(&current));
+        }
+        if self.get_state().configuration_issue.is_some() {
+            return Err(DesktopError::new(
+                "configuration_migration_failed",
+                "Configuration could not be migrated",
+                "Open Diagnostics or explicitly restore the previous known-good configuration.",
+            ));
+        }
+
+        let before_generation = self.get_state().state_generation;
+        let _refresh_guard = self.refresh_lock.lock().await;
+        if self.shutdown_signal.is_cancelled() {
+            return Err(cancelled_error());
+        }
+        if let Some(current) = self.operations.observe()? {
+            return Err(crate::operation::busy_error(&current));
+        }
+        // Coalesce overlapping background refreshes: if another refresh already
+        // published a fresher snapshot while we waited, return it directly.
+        if self.get_state().state_generation != before_generation {
+            return Ok(self.get_state());
+        }
+
+        let cancellation =
+            CancellationContext::new(CancellationSignal::new(), self.shutdown_signal.clone());
+        let start_op_generation = self.operations.generation();
+
+        enum RefreshPlan {
+            Persistent {
+                environment_id: String,
+            },
+            QuickShare,
+            Unconfigured,
+            NonPersistent {
+                adapter: WebCodexAdapter,
+                identity: RunnerRuntimeIdentity,
+                server_env_file: Option<PathBuf>,
+                project_identity: Option<ProjectRuntimeIdentity>,
+                has_project: bool,
+                autostart: bool,
+            },
+        }
+
+        let plan = {
+            let slot = self.core.lock().await;
+            let Some(core) = slot.as_ref() else {
+                return Err(self.operations.missing_core_error());
+            };
+            if let Some(environment_id) = core.config.persistent_environment.clone() {
+                RefreshPlan::Persistent { environment_id }
+            } else if core.snapshot.quick_share.is_some() {
+                RefreshPlan::QuickShare
+            } else if let Some(identity) = runner_identity_from_config(&core.config) {
+                RefreshPlan::NonPersistent {
+                    adapter: core.adapter.clone(),
+                    identity,
+                    server_env_file: core
+                        .config
+                        .runtime
+                        .as_ref()
+                        .and_then(|runtime| runtime.server_env_file.clone()),
+                    project_identity: identity_from_config(&core.config),
+                    has_project: core.config.project.is_some(),
+                    autostart: runtime_autostart(&core.config),
+                }
+            } else {
+                RefreshPlan::Unconfigured
+            }
+        };
+
+        match plan {
+            RefreshPlan::QuickShare | RefreshPlan::Unconfigured => {
+                let mut slot = self.core.lock().await;
+                let Some(core) = slot.as_mut() else {
+                    return Ok(self.get_state());
+                };
+                if self.operations.current().is_some()
+                    || self.operations.generation() != start_op_generation
+                {
+                    return Ok(self.get_state());
+                }
+                core.refresh_runtime_status(&cancellation).await?;
+                if operation_completion::reconcile_runtime_errors_after_observation(
+                    &mut core.snapshot,
+                ) {
+                    core.publish_snapshot();
+                }
+                Ok(self.get_state())
+            }
+            RefreshPlan::Persistent { environment_id } => {
+                let store = environment::store()?;
+                let mut native = webcodex_environment::NativeEnvironment::new()
+                    .map_err(environment::desktop_error)?;
+                let (observed, profiles) =
+                    native.status_with_tunnels(&store).await.map_err(|error| {
+                        environment::desktop_error(error).with_operation_context(
+                            None,
+                            Some(before_generation),
+                            Some(&environment_id),
+                            Some(self.activity.latest_sequence()),
+                        )
+                    })?;
+                cancellation.check()?;
+                let mut slot = self.core.lock().await;
+                let Some(core) = slot.as_mut() else {
+                    return Ok(self.get_state());
+                };
+                if self.operations.current().is_some()
+                    || self.operations.generation() != start_op_generation
+                    || observed.environment.environment_id != environment_id
+                    || core.config.persistent_environment.as_deref()
+                        != Some(environment_id.as_str())
+                {
+                    return Ok(self.get_state());
+                }
+                core.apply_environment_record(&store, &observed.environment, &observed.observation)
+                    .await?;
+                core.snapshot.connections = connections::observed_connections(
+                    &core.tunnel_config,
+                    profiles.map_err(environment::desktop_error),
+                );
+                operation_completion::reconcile_runtime_errors_after_observation(
+                    &mut core.snapshot,
+                );
+                core.publish_projected_snapshot();
+                Ok(self.get_state())
+            }
+            RefreshPlan::NonPersistent {
+                mut adapter,
+                identity,
+                server_env_file,
+                project_identity,
+                has_project,
+                autostart,
+            } => {
+                adapter.ensure_binaries(&cancellation).await.ok();
+                cancellation.check()?;
+                let resolved_binaries = adapter.binaries().ok().cloned();
+                let server = match adapter
+                    .server_status(
+                        Some(&identity.server_url),
+                        server_env_file.as_deref(),
+                        Some(&identity.user_token_file),
+                        &cancellation,
+                    )
+                    .await
+                {
+                    Ok(status) if status.http_reachable => ServerReadiness::Ready,
+                    Ok(_) => ServerReadiness::Error,
+                    Err(_) => ServerReadiness::Unknown,
+                };
+                cancellation.check()?;
+                let (readiness, chatgpt_activity) = if !autostart
+                    && server != ServerReadiness::Ready
+                {
+                    (
+                        aggregate_readiness(
+                            ServerReadiness::Stopped,
+                            RunnerReadiness::Stopped,
+                            ExposureReadiness::Disabled,
+                            ProjectReadiness::Configured,
+                        ),
+                        None,
+                    )
+                } else {
+                    let runner = match adapter.runner_ready(&identity, &cancellation).await {
+                        Ok(true) => RunnerReadiness::Ready,
+                        Ok(false) => RunnerReadiness::Connecting,
+                        Err(_) => RunnerReadiness::Unknown,
+                    };
+                    cancellation.check()?;
+                    let project = if let Some(project_identity) = project_identity.as_ref() {
+                        match adapter.project_ready(project_identity, &cancellation).await {
+                            Ok(true) => ProjectReadiness::Ready,
+                            Ok(false) => ProjectReadiness::ReloadRequired,
+                            Err(_) => ProjectReadiness::Unknown,
+                        }
+                    } else if has_project {
+                        ProjectReadiness::Configured
+                    } else {
+                        ProjectReadiness::None
+                    };
+                    cancellation.check()?;
+                    let chatgpt_activity = if server == ServerReadiness::Ready
+                        && project == ProjectReadiness::Ready
+                    {
+                        match adapter
+                            .chatgpt_activity(
+                                project_identity.as_ref().expect("ready project"),
+                                &cancellation,
+                            )
+                            .await
+                        {
+                            Ok(last_meaningful_activity_at_ms) => Some(ChatGptActivitySnapshot {
+                                observed: last_meaningful_activity_at_ms.is_some(),
+                                last_meaningful_activity_at_ms,
+                            }),
+                            Err(_) => None,
+                        }
+                    } else {
+                        None
+                    };
+                    cancellation.check()?;
+                    (
+                        aggregate_readiness(server, runner, ExposureReadiness::Disabled, project),
+                        chatgpt_activity,
+                    )
+                };
+
+                let mut slot = self.core.lock().await;
+                let Some(core) = slot.as_mut() else {
+                    return Ok(self.get_state());
+                };
+                if self.operations.current().is_some()
+                    || self.operations.generation() != start_op_generation
+                    || core.config.persistent_environment.is_some()
+                    || runner_identity_from_config(&core.config).as_ref() != Some(&identity)
+                {
+                    return Ok(self.get_state());
+                }
+                if let Some(binaries) = resolved_binaries {
+                    core.snapshot.binaries = Some(binaries.info());
+                }
+                core.snapshot.chatgpt_activity = chatgpt_activity;
+                let exposure = if !autostart && readiness.server == ServerReadiness::Stopped {
+                    ExposureReadiness::Disabled
+                } else {
+                    exposure_readiness(core.config.topology.as_ref())
+                };
+                core.snapshot.readiness = aggregate_readiness(
+                    readiness.server,
+                    readiness.runner,
+                    exposure,
+                    readiness.project,
+                );
+                core.snapshot.topology = core.config.topology.clone();
+                core.snapshot.project = project_snapshot(&core.config);
+                operation_completion::reconcile_runtime_errors_after_observation(
+                    &mut core.snapshot,
+                );
+                core.publish_snapshot();
+                Ok(self.get_state())
+            }
+        }
     }
 
     pub async fn observe_chatgpt_activity(&self) -> DesktopResult<DesktopStateSnapshot> {
@@ -158,7 +420,8 @@ impl AppState {
         }
         let cancellation =
             CancellationContext::new(CancellationSignal::new(), self.shutdown_signal.clone());
-        let probe = {
+        let start_op_generation = self.operations.generation();
+        let mut probe = {
             let slot = self.core.lock().await;
             let Some(core) = slot.as_ref() else {
                 return Ok(self.get_state());
@@ -168,24 +431,21 @@ impl AppState {
             };
             probe
         };
-        let observation = WebCodexAdapter::chatgpt_activity_with_binary(
-            &probe.webcodex,
-            &probe.identity,
-            &cancellation,
-        )
-        .await;
+        let observation = probe
+            .adapter
+            .chatgpt_activity(&probe.identity, &cancellation)
+            .await;
         cancellation.check()?;
-        let Ok(last_meaningful_activity_at_ms) = observation else {
-            return Ok(self.get_state());
-        };
-        if self.operations.current().is_some() {
-            return Ok(self.get_state());
-        }
         let mut slot = self.core.lock().await;
         let Some(core) = slot.as_mut() else {
             return Ok(self.get_state());
         };
-        core.apply_chatgpt_activity_observation(&probe.identity, last_meaningful_activity_at_ms)
+        if self.operations.current().is_some()
+            || self.operations.generation() != start_op_generation
+        {
+            return Ok(self.get_state());
+        }
+        core.apply_chatgpt_activity_observation(&probe, observation)
     }
 
     pub async fn resume_saved_runtime(&self) -> DesktopResult<DesktopStateSnapshot> {
@@ -308,6 +568,7 @@ impl AppState {
         project_path: &str,
     ) -> DesktopResult<DesktopStateSnapshot> {
         self.configure_environment(crate::models::EnvironmentInput {
+            expected_local_target: None,
             runner_display_name: None,
             service_scope: None,
             mode: "join".into(),
@@ -403,11 +664,9 @@ impl AppState {
             // observer can arrive concurrently. Neither may announce exit
             // while the first owner is still draining the child leases.
             if let Some(deadline) = deadline {
-                let _ = tokio::time::timeout_at(
-                    deadline.instant(),
-                    self.shutdown_complete.cancelled(),
-                )
-                .await;
+                let _ =
+                    tokio::time::timeout_at(deadline.instant(), self.shutdown_complete.cancelled())
+                        .await;
             } else {
                 self.shutdown_complete.cancelled().await;
             }
@@ -443,7 +702,7 @@ impl AppState {
         kind: DesktopOperationKind,
         cancellable: bool,
     ) -> DesktopResult<(
-        OperationAdmission,
+        OperationAdmission<'_>,
         CancellationContext,
         DesktopCore,
         ProcessBaseline,
@@ -460,30 +719,41 @@ impl AppState {
                 "Open Diagnostics or explicitly restore the previous known-good configuration.",
             ));
         }
-        let operation = self.operations.admit(kind, cancellable)?;
-        let cancellation =
-            CancellationContext::new(operation.cancellation.clone(), self.shutdown_signal.clone());
-        let baseline = self.capture_process_baseline().await;
-        let core = {
+        let mut operation = self.operations.admit(kind, cancellable)?;
+        let cancellation = operation.cancellation_context(self.shutdown_signal.clone());
+        // Both waits precede dispatch. Cancelling either wait cannot lose the
+        // core, leave a queued write, or skip cleanup of an external effect.
+        let start_deadline = Deadline::after(OPERATION_SLOT_TIMEOUT);
+        let prepare = async {
+            let baseline = self.capture_process_baseline().await;
             let mut slot = self.core.lock().await;
-            slot.take()
+            cancellation.check()?;
+            if start_deadline.is_elapsed() {
+                return Err(operation_start_timeout());
+            }
+            let core = slot.take().ok_or_else(crate::operation::core_unavailable)?;
+            Ok((core, baseline))
         };
-        let Some(core) = core else {
-            let error = DesktopError::new(
-                "desktop_operation_busy",
-                "Desktop mutation state is already in use",
-                "Wait for the current operation to finish.",
-            );
-            let result: DesktopResult<()> = Err(error.clone());
-            self.operations.finish(&operation.id, &result);
-            return Err(error);
+        let prepared = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => Err(cancelled_error()),
+            _ = tokio::time::sleep_until(start_deadline.instant()) => Err(operation_start_timeout()),
+            result = prepare => result,
         };
+        let (core, baseline) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                operation.finish(&Err::<(), _>(error.clone()));
+                return Err(error);
+            }
+        };
+        operation.mark_dispatched();
         Ok((operation, cancellation, core, baseline))
     }
 
     async fn finish_operation(
         &self,
-        operation: OperationAdmission,
+        operation: OperationAdmission<'_>,
         cancellation: CancellationContext,
         mut core: DesktopCore,
         baseline: ProcessBaseline,
@@ -491,6 +761,15 @@ impl AppState {
     ) -> DesktopResult<DesktopStateSnapshot> {
         if result.is_ok() && cancellation.is_cancelled() {
             result = Err(cancelled_error());
+        }
+        if let Err(error) = result.as_mut() {
+            let enriched = error.clone().with_operation_context(
+                Some(&operation.id),
+                Some(core.snapshot.state_generation),
+                core.config.persistent_environment.as_deref(),
+                Some(self.activity.latest_sequence()),
+            );
+            *error = enriched;
         }
         let completion =
             operation_completion::OperationCompletion::new(operation.kind, result.as_ref().err());
@@ -505,11 +784,8 @@ impl AppState {
         if completion.apply_runtime_error(&mut core.snapshot, core.runtime_last_switch.as_ref()) {
             core.publish_snapshot();
         }
-        {
-            let mut slot = self.core.lock().await;
-            *slot = Some(core);
-        }
-        self.operations.finish(&operation.id, &result);
+        *self.core.lock().await = Some(core);
+        operation.finish(&result);
         match result {
             Ok(_) => Ok(self.get_state()),
             Err(error) => Err(error),
@@ -632,6 +908,14 @@ impl ProcessCleanup {
             ProcessKey::RegularTunnel(_) => self.regular_tunnel = true,
         }
     }
+}
+
+fn operation_start_timeout() -> DesktopError {
+    DesktopError::new(
+        "desktop_operation_start_timeout",
+        "Desktop timed out waiting to start the operation",
+        "Check Activity and try again. The operation did not start.",
+    )
 }
 
 fn project_not_loaded_error() -> DesktopError {

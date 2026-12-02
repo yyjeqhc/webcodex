@@ -32,7 +32,7 @@ ChatGPT Dot 目前是 best-effort，取决于 ChatGPT 为该 Dot 提供的插件
 
 ## ChatGPT：临时 `share`
 
-显式 `share` 支持 Linux、macOS 与 Windows，并由当前前台进程持有临时单项目环境。Windows x64 可直接使用 managed 默认 Cloudflare Quick Tunnel；固定版本 Cloudflare 没有官方 Windows ARM64 artifact，因此 ARM64 需要受信任的显式/`PATH` `cloudflared`。原生 OpenAI Tunnel 支持 Windows x64/arm64。
+显式 `share` 支持 Linux、macOS 与 Windows，并由当前前台进程持有临时单项目环境。Windows x64 可直接使用 managed 默认 Cloudflare Quick Tunnel；Windows ARM64 在系统确认支持 x64 用户程序时使用相同的已验证 x64 组件。其他 ARM64 系统需要受信任的兼容 `cloudflared`。原生 OpenAI Tunnel 支持 Windows x64/arm64。
 
 默认临时公网路径会复用显式指定/`PATH` 中的 `cloudflared`，否则由 WebCodex 自动下载并校验固定的 managed 副本，然后执行：
 
@@ -270,6 +270,32 @@ http_headers = { "X-WebCodex-MCP-Surface" = "cli", "X-WebCodex-MCP-Profile" = "d
 本地 shell/文件系统属于客户端机器，不一定是该 Project 所在的机器。
 ```
 
+## Gemini 网页端
+
+常规自托管 Server 有公网 HTTPS 地址后，管理员可以启用 [OAuth 动态客户端注册](DEPLOYMENT.zh-CN.md#动态客户端注册)。在 Gemini 打开 **设置 → Gemini Apps Developer Mode → Create new**，输入公网 `https://your-domain.example/mcp`，将高级设置中的客户端 ID 和密钥留空。跳转到 WebCodex 登录页后，在该页输入指定用户的 PAT，核对回调地址和申请的权限，再确认授权。Gemini 会在 **Available actions** 中显示发现的工具。[Google 自定义应用接入说明](https://developers.google.com/connected-apps/mcp/dev-mode/usage)
+
+### Desktop Cloudflare 配置
+
+在 Desktop 使用 **连接 → 连接 Gemini** 可自动准备 Quick 连接，也可选择固定地址。普通用户请按[桌面连接步骤](desktop-guide.zh-CN.md#连接-gemini-网页版)完成 Gemini 首次授权。以下 CLI 步骤供隔离环境诊断。
+
+在独立测试环境中准备 Desktop 持久化 Environment，启用私有 Server 认证，连接属于托管用户的 Runner，并创建 Cloudflare Quick 或 Named Profile。新建时可在本地 `webcodex environment configure-tunnel` 命令中加上 `--oauth-dcr true`。若已通过 Desktop 保存 Profile，请使用其实际 ID 和当前修订号。将 `TEST_ENVIRONMENT` 设为测试 Environment 目录，以下命令中的 `trial` 替换为实际 Profile ID，`N` 替换为 `configured_revision` 或首次保存返回的修订号。
+
+```sh
+webcodex environment cloudflare-status trial --environment-dir "$TEST_ENVIRONMENT" --json
+webcodex environment configure-tunnel trial --environment-dir "$TEST_ENVIRONMENT" \
+  --expected-revision N --oauth-dcr true --json
+```
+
+按配置结果启动或重启对应组件。未启用自动启动的嵌入式 Profile，使用**新的**修订号执行 `webcodex environment cloudflare-start trial --environment-dir "$TEST_ENVIRONMENT" --expected-revision N --json`。Named 还需在 Cloudflare 将远端主机名转发到专用的本地入口。等 `cloudflare-status` 显示正在运行及 HTTPS `public_origin`，访问该来源的 `/.well-known/oauth-authorization-server`，确认 `registration_endpoint` 指向其自身的 `/oauth/register`。入口提供 Owner 和 Issuer。普通 Server 的 `WEBCODEX_OAUTH2_DCR_OWNER_USER_ID` 仅对其自身监听器生效。[Cloudflare Profile 和转发配置](CLOUDFLARE_CONNECTIONS.md#configure-and-connect)
+
+在 Gemini Developer Mode 输入当前公网来源加 `/mcp`。如提示选择认证方式，选 **Dynamic Client Registration**。在 WebCodex 来源下的登录页输入 Profile 所有者的用户 PAT，核对回调地址、申请的权限，确认授权。在 **Available actions** 核对工具，发起一次 Runtime 状态查询，在 Gemini **Event Log** 查看成功调用。注册只签发客户端凭据。调用 MCP 需要经过授权和 S256 PKCE 换取 Access Token。也可在 Desktop 的连接编辑器中设置开关。原生 `save_tunnel_profile` 请求接受可选的 `oauth_dynamic_registration_enabled` 和已有的 `expected_revision`。编辑时省略开关会沿用已有值，Profile 快照缺少该字段表示关闭。[Google Developer Mode 说明](https://developers.google.com/connected-apps/mcp/dev-mode/usage)
+
+Quick 每次重建都要重新注册并授权，主机名变化时还需更新 MCP URL。Named 在 Owner 和 Origin 相同时可跨正常重启保留注册和有效授权。更换其中任意一项，或删除后重建 Profile，旧授权都会失效。需要立即关闭访问时可停止 Profile。要退役该入口所有动态客户端，保存 `--oauth-dcr false` 并应用配置。撤销单个客户端可使用经过认证的私有 `/api/oauth/clients/revoke` 接口。各监听器只接受自身绑定的授权。可委托的工具权限同时受本地用户权限配置和 Owner 授权范围限制。
+
+注册请求上限为 16 KiB，每个入口在**当前授权 epoch** 内最多有 16 个动态客户端，全库跨 epoch 最多保留 128 个。Quick 重连会轮换 epoch，释放新连接的入口配额，但旧注册和 Token 不会重新生效；历史注册仍占用全库配额。满额时可回收已撤销或已满 24 小时、且相关授权记录已清理的注册，否则返回 HTTP 429 和 `temporarily_unavailable`。匿名调用方共享入口配额，单个调用方可能占满该入口的名额。转发 IP 请求头不影响配额。
+
+手动 Cloudflare OAuth 与临时 OAuth Project Share 仍可在 Gemini **Additional settings** 中填写已配置的客户端凭据。OpenAI Secure MCP Tunnel 客户端沿用专用连接上的受保护本地凭据注入。Cloudflare Tunnel Token 供 cloudflared 使用。在 WebCodex 登录页仅输入 Owner 的用户 PAT。WebCodex 会轮换刷新令牌，Google 的可选 Persistent Linking 模式要求复用同一刷新令牌。[Google OAuth 指南](https://developers.google.com/connected-apps/mcp/oauth)
+
 ## Claude 与其他 MCP client
 
 使用同一份输出的 `/mcp` URL 与认证值。Claude 中添加 custom connector 并粘贴 MCP URL；
@@ -444,7 +470,9 @@ schema 详略，`WEBCODEX_MCP_APPS_ENABLED` 独立控制 App 准入，两者都�
 
 普通 client 保持标准 MCP `isError` 语义。对于 `_meta["io.modelcontextprotocol/clientInfo"].name` 精确等于 `openai-mcp`（不限版本）的请求，MCP adapter 会对 WebCodex-owned canonical `ToolResult` failure 应用 **OpenAI structured-failure compatibility projection**：presentation 使用 `isError=false`，但 `structuredContent.success=false` 仍是业务结果的 authoritative truth，完整 output/error 也继续保留。当前 OpenAI Host 会把 `isError=true` 提升成异常而不暴露 `structuredContent`；该兼容层用于保留 machine-actionable failure/recovery data，Host 行为修复后即可移除。JSON-RPC/protocol error 仍然是真错误，第三方 MCP/Plugin passthrough result 也继续保留 provider 自己的语义。
 
-部分 MCP host 不会把 `structuredContent` 暴露给模型；Claude Custom Connector 已观察到这种情况，即使 WebCodex 已成功执行工具并返回完整结构化结果。为这类 host 提供服务的 operator 可以显式设置 `WEBCODEX_MCP_TEXT_JSON_COMPAT=true`。开启后，普通 runtime tool result 仍以 `structuredContent` 为 canonical，同时把同一 JSON 值序列化到 `content[0].text`。该选项默认关闭，因为重复表示会增加 response/model-context 大小；protocol-native image/resource framing 与现有 App-only compatibility path 不受影响。
+Gemini 可能只向模型展示工具结果中的文本。在默认 Adaptive surface 上，当次 `tools/call` 请求的 HTTP 头为 `User-Agent: Google` 时，普通 WebCodex 工具会将完整的 `structuredContent` JSON 同时写入 `content[0].text`。即使请求没有 `_meta`，适配器也能按当次请求选择格式。该请求头仅用于文本呈现。ChatGPT、其他客户端及未发送 User-Agent 的请求默认收到简短文本。
+
+将 `WEBCODEX_MCP_TEXT_JSON_COMPAT` 留空（未设置）或设为 `false` 即可启用自动选择。设为 `true` 会强制为所有客户端的普通工具结果附加 JSON 文本副本，适用于隐藏结构化结果的 Claude Custom Connector 等场景。原生图片、资源链接、App 专用内容和第三方透传使用各自的封装。
 
 Result 中的 recovery 字段只描述下一次**显式**调用的安全建议，不授予 authority，也不会触发 hidden retry。尤其是 uncertain outcome，必须先 reconcile，再决定是否重复 effect。
 

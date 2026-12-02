@@ -54,6 +54,7 @@ pub(crate) struct ToolCallCorrelation {
     /// Display only; never overrides raw success or execution authority.
     pub(crate) failure_expectation_result: Option<String>,
     pub(crate) resolved_project: Option<String>,
+    pub(crate) status_runner: Option<String>,
     /// Exact business Workflow Session selected by the typed ToolCall after
     /// canonical dispatch succeeds. Audit evidence only; never recorder or execution authority.
     pub(crate) business_session_id: Option<String>,

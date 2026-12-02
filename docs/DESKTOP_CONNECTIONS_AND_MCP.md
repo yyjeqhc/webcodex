@@ -181,10 +181,16 @@ environment variables**, not command arguments or names. Arguments and command
 metadata are ordinary configuration and are not secret storage.
 
 Save stages desired state and shows **Saved · Restart Runner to apply**. **Restart
-Runner** uses a fresh identity-checked target and restarts only the Desktop-owned
-Runner. It does not restart Server or any connection. There is deliberately no
-partial hot reload of new private environment references into an old process that
-cannot possess those values.
+Runner** checks the target identity and restarts the selected local Runner. Server
+and connections keep running. The new Runner process receives the staged private
+environment values at launch.
+
+On Windows, a persistent Environment’s user task loads the saved values when it
+launches the Runner. If you set `WEBCODEX_DESKTOP_DATA_DIR` only for the Desktop
+process, start or restart the Runner once from that Desktop after upgrading.
+This records the effective Desktop directory in the private Environment store.
+Subsequent scheduled starts use the same directory and verify that its saved
+Environment and Runner still match. Existing provider settings carry over.
 
 ### Storage and reconciliation
 

@@ -10,7 +10,16 @@ impl Fixture {
         Self(root)
     }
     fn app(&self) -> AppState {
-        AppState::new(self.0.clone(), self.0.join("resources")).unwrap()
+        let app = AppState::new(self.0.clone(), self.0.join("resources")).unwrap();
+        {
+            // Exercise the fixture's Desktop-owned processes even on a workstation
+            // where Desktop discovers a persistent Environment during startup.
+            let mut slot = app.core.try_lock().unwrap();
+            let core = slot.as_mut().unwrap();
+            core.config = load_config(&core.config_path, &core.activity).unwrap();
+            core.publish_snapshot();
+        }
+        app
     }
 }
 impl Drop for Fixture {
@@ -125,7 +134,11 @@ async fn explicit_disable_keeps_profile_and_removes_only_its_saved_runner_entry(
             runtime_project_id: None,
         });
         core.preflight_providers().unwrap();
-        core.reconcile_saved_providers().await.unwrap();
+        let environment = webcodex_environment::EnvironmentStore::open(
+            fixture.0.canonicalize().unwrap().join("environment"),
+        )
+        .unwrap();
+        core.reconcile_saved_providers(&environment).await.unwrap();
     }
     assert!(!std::fs::read_to_string(&runner)
         .unwrap()
@@ -173,7 +186,16 @@ async fn failed_resume_cannot_restore_a_stale_starting_baseline() {
         assert_eq!(state.readiness.runner, RunnerReadiness::Error);
         assert_eq!(state.readiness.exposure, ExposureReadiness::Error);
         assert!(!state.readiness.runtime_ready);
-        assert_eq!(state.runtime_error, Some(error));
+        // The operation now attaches bounded correlation metadata to the
+        // same failure. Compare the semantic error and assert the new context,
+        // rather than requiring byte equality with the unenriched source.
+        let actual = state.runtime_error.as_ref().expect("failed resume error");
+        assert_eq!(actual.code, error.code);
+        assert_eq!(actual.message, error.message);
+        assert_eq!(actual.next_action, error.next_action);
+        let diagnostic = actual.diagnostic_ref().expect("safe diagnostic");
+        assert!(diagnostic.operation_id.is_some());
+        assert!(diagnostic.generation.is_some());
         assert!(state.current_operation.is_none());
     }
 }
@@ -360,6 +382,8 @@ async fn tunnel_configuration_edit_does_not_change_runner_generation_or_mcp_desi
         .unwrap();
     let state = app
         .save_tunnel_profile(crate::tunnel_config::TunnelProfileRequest {
+            expected_target: None,
+            oauth_dynamic_registration_enabled: None,
             provider: webcodex_environment::TunnelProvider::Openai,
             cloudflare_token: None,
             id: None,
@@ -374,6 +398,8 @@ async fn tunnel_configuration_edit_does_not_change_runner_generation_or_mcp_desi
         .unwrap();
     let connection = &state.connections.profiles[0].config;
     app.save_tunnel_profile(crate::tunnel_config::TunnelProfileRequest {
+        expected_target: None,
+        oauth_dynamic_registration_enabled: None,
         provider: webcodex_environment::TunnelProvider::Openai,
         cloudflare_token: None,
         id: Some(connection.id.clone()),

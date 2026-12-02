@@ -315,6 +315,7 @@ pub(crate) fn runner_register_capabilities(cfg: &RunnerConfig) -> RunnerCapabili
     // Configured live roots and managed active Skills share one Runner-local runtime
     // boundary; managed lifecycle authority remains independently advertised.
     capabilities.set(RunnerCapabilityId::SkillRuntime, true);
+    capabilities.set(RunnerCapabilityId::SkillResourceMetadata, true);
     capabilities.set(RunnerCapabilityId::SkillResourceExecution, true);
     capabilities.set(RunnerCapabilityId::SkillManagement, true);
     // Native Tool Plugins are a separate Runner-local gateway capability. Keep
@@ -460,6 +461,7 @@ pub(crate) fn runner_register_capabilities(cfg: &RunnerConfig) -> RunnerCapabili
     capabilities.set(RunnerCapabilityId::ComputerLetterShortcuts, cfg!(windows));
     capabilities.set(RunnerCapabilityId::ComputerSelection, cfg!(windows));
     capabilities.set(RunnerCapabilityId::ComputerScroll, cfg!(windows));
+    capabilities.set(RunnerCapabilityId::ComputerMinimizedWindows, cfg!(windows));
     capabilities.set(RunnerCapabilityId::ComputerKeyChords, cfg!(windows));
     // Exact window activation is a separate effect/wire capability. It is
     // independently advertised by native macOS and Windows implementations.
@@ -693,8 +695,7 @@ pub(crate) fn register_policy_summary(
 ) -> RunnerPolicySummary {
     RunnerPolicySummary {
         allow_raw_shell: cfg.policy.allow_raw_shell,
-        allow_cwd_anywhere: cfg.policy.allow_cwd_anywhere,
-        allowed_roots: cfg.policy.allowed_roots.clone(),
+        file_access: cfg.file_access_policy(),
         max_timeout_secs: cfg.policy.max_timeout_secs,
         max_output_bytes: cfg.policy.max_output_bytes,
         shell_profiles: Some(build_shell_profiles_summary(

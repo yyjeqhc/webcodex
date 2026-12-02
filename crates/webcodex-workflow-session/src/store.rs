@@ -604,6 +604,20 @@ impl SessionStore {
                     }
                     return Err(CodingSessionError::UnknownResumeSession { session_id });
                 };
+                let stored_fingerprint = stored.owner_authority_fingerprint();
+                #[cfg(any(test, feature = "root-test-support"))]
+                let synthetic_test_fixture =
+                    stored_fingerprint == super::TEST_ONLY_PROJECT_SESSION_AUTHORITY_FINGERPRINT;
+                #[cfg(not(any(test, feature = "root-test-support")))]
+                let synthetic_test_fixture = false;
+                if !synthetic_test_fixture
+                    && stored_fingerprint != request.authority_fingerprint.as_str()
+                {
+                    return Err(CodingSessionError::ResumeAuthorityMismatch {
+                        session_id: session_id.to_string(),
+                    });
+                }
+
                 let lifecycle = stored.lifecycle();
                 if !lifecycle.allows_mutation() {
                     return Err(CodingSessionError::ResumeSessionNotActive {
@@ -618,33 +632,15 @@ impl SessionStore {
                         request_project: request.project.clone(),
                     });
                 }
-                if stored.project_identity() != request.project_identity.as_deref() {
+                if (!synthetic_test_fixture && stored.project_identity().is_none())
+                    || stored.project_identity() != request.project_identity.as_deref()
+                {
                     return Err(CodingSessionError::ResumeProjectIdentityChanged { session_id });
                 }
                 Some(session_id)
             } else {
                 None
             };
-
-            if let Some(session_id) = reusable_session_id.as_deref() {
-                let stored_fingerprint = inner
-                    .sessions
-                    .get(session_id)
-                    .expect("reusable session must exist")
-                    .owner_authority_fingerprint();
-                #[cfg(any(test, feature = "root-test-support"))]
-                let synthetic_test_fixture =
-                    stored_fingerprint == super::TEST_ONLY_PROJECT_SESSION_AUTHORITY_FINGERPRINT;
-                #[cfg(not(any(test, feature = "root-test-support")))]
-                let synthetic_test_fixture = false;
-                if !synthetic_test_fixture
-                    && stored_fingerprint != request.authority_fingerprint.as_str()
-                {
-                    return Err(CodingSessionError::ResumeAuthorityMismatch {
-                        session_id: session_id.to_string(),
-                    });
-                }
-            }
 
             if let Some(session_id) = reusable_session_id {
                 if !inner.prepare_record_mutation(&session_id) {
@@ -860,6 +856,56 @@ impl SessionStore {
         })
     }
 
+    /// Internal evidence at the exact closeout revision, independent of the
+    /// public summary limit. A complete call and terminal result must be in the
+    /// bounded recent ledger; the retained instruction identity may prove that
+    /// its entire suffix belongs to the current attempt even when older history
+    /// remains in SQLite. This does not claim complete attempt history.
+    pub fn retained_attempt_evidence_at(
+        &self,
+        session_id: &str,
+        revision: (u64, u64),
+    ) -> Option<RetainedAttemptEvidence> {
+        self.with_record_for_query(session_id, |record, cold| {
+            if (record.events_observed, record.message_observation_revision) != revision {
+                return None;
+            }
+            let summary = summarize_record_with_limit(
+                record,
+                record.events.len().min(DEFAULT_RECENT_EVENT_LIMIT),
+                cold,
+            );
+            let view = super::events::current_attempt_event_view(&summary);
+            let instruction = summary
+                .current_instruction
+                .as_ref()
+                .map(|event| event.event_id.as_str());
+            let attempt_start = if let Some(index) = view.boundary_event_index {
+                (Some(summary.events[index].event_id.as_str()) == instruction).then_some(index + 1)
+            } else if view.complete {
+                Some(view.attempt_start)
+            } else if let Some(instruction) = instruction {
+                // A sticky instruction alone does not prove retention. Resolve
+                // the exact instruction before the returned suffix from the
+                // same retained ledger, including the existing SQLite fallback.
+                (retained_instruction_at_record(record, summary.first_retained_sequence).as_deref()
+                    == Some(instruction))
+                .then_some(0)
+            } else if record.history_is_durable && !summary.retention_truncated {
+                // No instruction and no durable loss: the suffix belongs to the
+                // original Session attempt. Do not infer this for evicted history.
+                Some(0)
+            } else {
+                None
+            };
+            Some(RetainedAttemptEvidence {
+                summary,
+                attempt_start,
+            })
+        })
+        .flatten()
+    }
+
     /// Exact retained changed-path evidence for recovery attribution. Unlike
     /// `summary`, this scans the full bounded durable event ledger instead of the
     /// model-facing 200-event tail, so ordinary presentation truncation does not
@@ -903,34 +949,7 @@ impl SessionStore {
         through_events_total: usize,
     ) -> Option<String> {
         self.with_record_for_query(session_id, |record, _| {
-            let total = usize::try_from(record.events_observed).ok()?;
-            if through_events_total > total {
-                return None;
-            }
-            if through_events_total == total {
-                return record
-                    .current_instruction
-                    .as_ref()
-                    .map(|event| event.event_id.clone());
-            }
-            let first = total.saturating_sub(record.events.len());
-            let tail = record
-                .events
-                .iter()
-                .take(through_events_total.saturating_sub(first))
-                .rev()
-                .find(|event| event.kind == "task_instruction")
-                .map(|event| event.event_id.clone());
-            tail.or_else(|| {
-                record
-                    .durable
-                    .as_ref()?
-                    .database
-                    .as_ref()?
-                    .instruction_at(session_id, through_events_total)
-                    .ok()
-                    .flatten()
-            })
+            retained_instruction_at_record(record, through_events_total)
         })
         .flatten()
     }
@@ -943,11 +962,13 @@ impl SessionStore {
         &self,
         project: &str,
         owner_authority_fingerprint: &str,
+        project_identity: Option<&str>,
         lifecycle: Option<SessionLifecycle>,
         offset: usize,
         limit: usize,
     ) -> SessionDiscoveryPage {
         let limit = limit.clamp(1, 20);
+        let mut has_project_history = false;
         let mut candidates = {
             let inner = self.inner.lock().expect("session store mutex poisoned");
             inner
@@ -956,8 +977,10 @@ impl SessionStore {
                 .filter(|record| {
                     record.project() == Some(project)
                         && record.owner_authority_fingerprint() == owner_authority_fingerprint
-                        && lifecycle.is_none_or(|state| record.lifecycle() == state)
+                        && project_identity.is_none_or(|id| record.project_identity() == Some(id))
                 })
+                .inspect(|_| has_project_history = true)
+                .filter(|record| lifecycle.is_none_or(|state| record.lifecycle() == state))
                 .map(|record| (record.session_id().to_string(), record.updated_at()))
                 .collect::<Vec<_>>()
         };
@@ -972,6 +995,8 @@ impl SessionStore {
                 self.with_record_for_query(&session_id, |record, _| {
                     if record.project.as_deref() != Some(project)
                         || record.owner_authority_fingerprint != owner_authority_fingerprint
+                        || project_identity
+                            .is_some_and(|id| record.project_identity.as_deref() != Some(id))
                         || lifecycle.is_some_and(|state| record.lifecycle != state)
                     {
                         return None;
@@ -996,6 +1021,7 @@ impl SessionStore {
             })
             .collect();
         SessionDiscoveryPage {
+            has_project_history,
             total,
             offset,
             next_offset: (end < total).then_some(end),
@@ -1348,6 +1374,61 @@ impl SessionStore {
             .sessions
             .get(session_id)
             .map(|s| s.project_identity().map(str::to_string))
+    }
+
+    /// Called under the current Project registration fence. The caller awaits
+    /// flush before admitting live use, including concurrent first requests.
+    pub fn bind_legacy_project(
+        &self,
+        session_id: &str,
+        project: &str,
+        owner: &str,
+        identity: &str,
+        execution_busy: bool,
+    ) -> Result<(), crate::SessionBindingError> {
+        use crate::SessionBindingError as Error;
+        let mut inner = self.inner.lock().expect("Session store mutex poisoned");
+        let stored = inner
+            .sessions
+            .get(session_id)
+            .ok_or(Error::UnknownSession)?;
+        if stored.project() != Some(project) || stored.owner_authority_fingerprint() != owner {
+            return Err(Error::UnknownSession);
+        }
+        if !stored.lifecycle().allows_mutation() {
+            return Err(Error::Closed);
+        }
+        if !crate::persistence::is_lower_hex_sha256(identity) {
+            return Err(Error::DifferentRegistration);
+        }
+        // Compare staged state too: two first requests cannot overwrite each other.
+        let existing = match stored {
+            StoredSession::Hot(record) => &record.project_identity,
+            StoredSession::Cold(record) => &record.project_identity,
+        };
+        if let Some(bound) = existing {
+            return if bound == identity {
+                Ok(())
+            } else {
+                Err(Error::DifferentRegistration)
+            };
+        }
+        if execution_busy {
+            return Err(Error::ExecutionBusy);
+        }
+        if !inner.prepare_record_mutation(session_id) {
+            return Err(Error::StorageUnavailable);
+        }
+        let record = inner
+            .sessions
+            .get_mut(session_id)
+            .and_then(StoredSession::hot_mut)
+            .expect("prepared legacy Session");
+        record.project_identity = Some(identity.to_owned());
+        inner.touch(session_id);
+        drop(inner);
+        self.persist_after_mutation();
+        Ok(())
     }
 
     pub fn session_target_authority(&self, session_id: &str) -> Option<(Option<String>, String)> {
@@ -2203,6 +2284,15 @@ impl SessionStore {
             else {
                 return false;
             };
+            // Concurrent close requests can receive a lost result after another
+            // request already confirmed that this exact Shell was closed.
+            if event.persistent_shell.as_ref().is_some_and(|saved| {
+                saved.shell_id == evidence.shell_id
+                    && saved.shell_state.as_deref() == Some("closed")
+                    && saved.error_code.is_none()
+            }) {
+                return false;
+            }
             Arc::make_mut(event).persistent_shell = Some(evidence);
             record.pending_events.push_back(Arc::clone(event));
             record.updated_at = now_ts();
@@ -2571,14 +2661,82 @@ fn event_observes_repository_edit(event: &SessionEvent) -> bool {
         && runtime_tool_activity_semantics(&event.tool_name).kind == ToolActivityKind::Edit
 }
 
+/// Internal retained suffix plus an authoritative current-attempt index.
+/// A proven index does not mean the whole attempt is in memory. Consumers
+/// must prove their exact operation within the returned contiguous suffix.
+pub struct RetainedAttemptEvidence {
+    summary: SessionSummary,
+    attempt_start: Option<usize>,
+}
+
+impl RetainedAttemptEvidence {
+    pub fn summary(&self) -> &SessionSummary {
+        &self.summary
+    }
+
+    pub fn attempt_start(&self) -> Option<usize> {
+        self.attempt_start
+    }
+
+    /// Existing read-time source-state refresh only; not a ledger mutation.
+    pub fn events_mut(&mut self) -> &mut [SessionEvent] {
+        &mut self.summary.events
+    }
+}
+
+fn retained_instruction_at_record(
+    record: &SessionRecord,
+    through_events_total: usize,
+) -> Option<String> {
+    let total = usize::try_from(record.events_observed).ok()?;
+    if through_events_total > total {
+        return None;
+    }
+    if through_events_total == total {
+        return record
+            .current_instruction
+            .as_ref()
+            .map(|event| event.event_id.clone());
+    }
+    let first = total.saturating_sub(record.events.len());
+    let tail = record
+        .events
+        .iter()
+        .take(through_events_total.saturating_sub(first))
+        .rev()
+        .find(|event| event.kind == "task_instruction")
+        .map(|event| event.event_id.clone());
+    tail.or_else(|| {
+        record
+            .durable
+            .as_ref()?
+            .database
+            .as_ref()?
+            .instruction_at(&record.session_id, through_events_total)
+            .ok()
+            .flatten()
+    })
+}
+
 fn summarize_record(
     record: &SessionRecord,
     limit: Option<usize>,
     cold: Option<&ColdSessionRecord>,
 ) -> SessionSummary {
-    let limit = limit
-        .unwrap_or(DEFAULT_SUMMARY_LIMIT)
-        .clamp(0, MAX_SUMMARY_LIMIT);
+    summarize_record_with_limit(
+        record,
+        limit
+            .unwrap_or(DEFAULT_SUMMARY_LIMIT)
+            .clamp(0, MAX_SUMMARY_LIMIT),
+        cold,
+    )
+}
+
+fn summarize_record_with_limit(
+    record: &SessionRecord,
+    limit: usize,
+    cold: Option<&ColdSessionRecord>,
+) -> SessionSummary {
     let finished_events = super::events::canonical_tool_call_finished_event_refs(
         record.events.iter().map(Arc::as_ref),
     );

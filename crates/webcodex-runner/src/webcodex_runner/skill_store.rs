@@ -1,5 +1,6 @@
 use super::artifacts::validate_artifact_runner_path;
 use super::config::RunnerPolicy;
+use super::runner_skills::{executable_resource_text, SkillResource};
 use super::shell::cwd_allowed;
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
@@ -11,8 +12,8 @@ use std::io::{Cursor, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Instant, UNIX_EPOCH};
 use webcodex_core::runner_skill::{
-    RunnerSkillDescriptor, RunnerSkillExecutionRequest, RunnerSkillReadResponse, RunnerSkillSource,
-    RUNNER_SKILL_RESPONSE_FORMAT,
+    RunnerSkillDescriptor, RunnerSkillExecutionRequest, RunnerSkillSource,
+    MAX_RUNNER_SKILL_RESOURCE_BYTES,
 };
 use webcodex_core::skill_metadata::{
     parse_skill_metadata, SkillMetadata, MAX_SKILL_DEFINITION_BYTES,
@@ -23,13 +24,12 @@ use webcodex_core::skill_store::{
     SkillStoreRemoveResponse, SkillStoreVersionsResponse, MAX_OPERATOR_REVISIONS_PER_SKILL,
     MAX_OPERATOR_SKILLS, MAX_SKILL_STORE_ARCHIVE_BYTES, MAX_SKILL_STORE_FILE_BYTES,
     MAX_SKILL_STORE_FILE_COUNT, MAX_SKILL_STORE_IDEMPOTENCY_KEY_CHARS, MAX_SKILL_STORE_PATH_CHARS,
-    MAX_SKILL_STORE_PATH_DEPTH, MAX_SKILL_STORE_READ_LINES, MAX_SKILL_STORE_READ_TEXT_BYTES,
-    MAX_SKILL_STORE_REPLAY_RECORDS, MAX_SKILL_STORE_REPLAY_RECORD_BYTES,
-    MAX_SKILL_STORE_REPLAY_SCAN_ENTRIES, MAX_SKILL_STORE_TOTAL_BYTES,
-    MAX_SKILL_STORE_VERSIONS_LIMIT, SKILL_STORE_REPLAY_CLAIMED_RETENTION_SECS,
-    SKILL_STORE_REPLAY_EFFECT_RETENTION_SECS, SKILL_STORE_RESPONSE_FORMAT,
+    MAX_SKILL_STORE_PATH_DEPTH, MAX_SKILL_STORE_REPLAY_RECORDS,
+    MAX_SKILL_STORE_REPLAY_RECORD_BYTES, MAX_SKILL_STORE_REPLAY_SCAN_ENTRIES,
+    MAX_SKILL_STORE_TOTAL_BYTES, MAX_SKILL_STORE_VERSIONS_LIMIT,
+    SKILL_STORE_REPLAY_CLAIMED_RETENTION_SECS, SKILL_STORE_REPLAY_EFFECT_RETENTION_SECS,
+    SKILL_STORE_RESPONSE_FORMAT,
 };
-use webcodex_workspace::file_read_range;
 use zip::ZipArchive;
 
 const STORE_DIR: &str = "runner-skills-v1";
@@ -45,7 +45,6 @@ const STAGING_DIR: &str = "staging";
 const REPLAY_DIR: &str = "replay";
 const PACKAGE_DIR: &str = "package";
 const VERSION_METADATA_FILE: &str = "metadata.json";
-const DEFAULT_RESOURCE_MAX_BYTES: usize = 512 * 1024;
 
 #[derive(Debug, Clone)]
 pub(super) struct ManagedSkillCatalogSnapshot {
@@ -665,12 +664,7 @@ impl SkillStore {
         if sha256_hex(resource) != request.expected_resource_sha256 {
             return Err("skill_store_revision_modified".to_string());
         }
-        let script = std::str::from_utf8(resource)
-            .map_err(|_| "skill_resource_unsupported_encoding".to_string())?
-            .to_string();
-        if script.contains('\0') {
-            return Err("skill_resource_unsupported_encoding".to_string());
-        }
+        let script = executable_resource_text(resource)?.to_string();
         let after = self.read_state(&skill_key)?;
         if after.active_package_revision.as_deref() != Some(active.as_str()) {
             return Err("skill_package_changed".to_string());
@@ -689,19 +683,14 @@ impl SkillStore {
         Ok(PreparedManagedSkillExecution { snapshot, script })
     }
 
-    pub(super) fn read_resource(
+    pub(super) fn load_resource(
         &self,
         skill_id: &str,
         path: &str,
-        start_line: usize,
-        limit: usize,
         expected_package_revision: Option<&str>,
         expected_definition_revision: Option<&str>,
-    ) -> Result<RunnerSkillReadResponse, String> {
-        if !valid_runtime_skill_id(skill_id)
-            || !(1..=MAX_SKILL_STORE_READ_LINES).contains(&limit)
-            || start_line == 0
-        {
+    ) -> Result<SkillResource, String> {
+        if !valid_runtime_skill_id(skill_id) {
             return Err("skill_store_invalid_request".to_string());
         }
         let path = validate_resource_path(path)?;
@@ -737,7 +726,7 @@ impl SkillStore {
         let max_file_bytes = if path == "SKILL.md" {
             MAX_SKILL_DEFINITION_BYTES
         } else {
-            DEFAULT_RESOURCE_MAX_BYTES
+            MAX_RUNNER_SKILL_RESOURCE_BYTES
         };
         let file_bytes = target
             .metadata()
@@ -746,39 +735,20 @@ impl SkillStore {
         if file_bytes > max_file_bytes as u64 {
             return Err("skill_resource_too_large".to_string());
         }
-        let range = file_read_range::EffectiveRange::new(Some(start_line), Some(limit));
-        let read =
-            file_read_range::read_page_with_budget(&target, range, MAX_SKILL_STORE_READ_TEXT_BYTES)
-                .map_err(|error| match error.reason {
-                    file_read_range::ReadFileReason::InvalidUtf8 => {
-                        "skill_resource_unsupported_encoding".to_string()
-                    }
-                    file_read_range::ReadFileReason::NotFound => {
-                        "skill_resource_not_found".to_string()
-                    }
-                    file_read_range::ReadFileReason::RangeTooLarge => {
-                        "skill_read_result_too_large".to_string()
-                    }
-                    _ => "skill_resource_unavailable".to_string(),
-                })?;
-        // The package revision covers the full normalized package tree, not
-        // only SKILL.md. Revalidate the complete immutable tree after reading
-        // so an out-of-band regular-file edit cannot be returned under the old
-        // package_revision. The cheap definition check above still fails early
-        // for the common definition-tamper case.
-        let verified_files = self.verify_package_immutable(&skill_key, &metadata)?;
-        let verified_resource = verified_files
-            .get(&path)
+        // Read from the verified package tree so the bytes and package revision
+        // describe the same snapshot, including for metadata-only requests.
+        let mut files = self.verify_package_immutable(&skill_key, &metadata)?;
+        let bytes = files
+            .remove(&path)
             .ok_or_else(|| "skill_store_revision_modified".to_string())?;
-        if sha256_hex(verified_resource) != read.sha256 {
-            return Err("skill_store_revision_modified".to_string());
+        if bytes.len() > max_file_bytes {
+            return Err("skill_resource_too_large".to_string());
         }
         let after = self.read_state(&skill_key)?;
         if after.active_package_revision.as_deref() != Some(active.as_str()) {
             return Err("skill_package_changed".to_string());
         }
-        Ok(RunnerSkillReadResponse {
-            format: RUNNER_SKILL_RESPONSE_FORMAT.to_string(),
+        Ok(SkillResource {
             skill: RunnerSkillDescriptor::Managed {
                 skill_id: skill_id.to_string(),
                 skill_key,
@@ -788,13 +758,7 @@ impl SkillStore {
                 definition_revision: metadata.definition_revision,
             },
             path,
-            sha256: read.sha256,
-            text: read.content,
-            start_line: read.start_line,
-            end_line: read.end_line,
-            returned_lines: read.returned_lines,
-            has_more: read.has_more,
-            next_start_line: read.next_start_line,
+            bytes,
         })
     }
 
@@ -3293,26 +3257,24 @@ mod tests {
         assert_eq!(active_b.skills[0].skill_id(), stable_skill_id);
         assert_eq!(
             store
-                .read_resource(
+                .load_resource(
                     &stable_skill_id,
                     "references/guide.md",
-                    1,
-                    10,
                     Some(&first.package_revision),
-                    Some(&first.definition_revision),
+                    Some(&first.definition_revision)
                 )
+                .and_then(|resource| resource.page(1, 10))
                 .unwrap_err(),
             "skill_package_changed"
         );
         let read_b = store
-            .read_resource(
+            .load_resource(
                 &stable_skill_id,
                 "references/guide.md",
-                1,
-                10,
                 Some(&second.package_revision),
                 Some(&second.definition_revision),
             )
+            .and_then(|resource| resource.page(1, 10))
             .unwrap();
         assert_eq!(read_b.text, "two");
 
@@ -3430,14 +3392,13 @@ mod tests {
         symlink(external.path(), &references).unwrap();
         assert_eq!(
             store
-                .read_resource(
+                .load_resource(
                     &installed.skill_id,
                     "references/guide.md",
-                    1,
-                    10,
                     Some(&installed.package_revision),
-                    Some(&installed.definition_revision),
+                    Some(&installed.definition_revision)
                 )
+                .and_then(|resource| resource.page(1, 10))
                 .unwrap_err(),
             "skill_resource_path_invalid"
         );
@@ -3479,14 +3440,13 @@ mod tests {
         let mut lines = Vec::new();
         loop {
             let read = store
-                .read_resource(
+                .load_resource(
                     &installed.skill_id,
                     "references/guide.md",
-                    start,
-                    100,
                     Some(&installed.package_revision),
                     Some(&installed.definition_revision),
                 )
+                .and_then(|resource| resource.page(start, 100))
                 .unwrap();
             assert_eq!(read.sha256, sha256_hex(resource.as_bytes()));
             assert_eq!(
@@ -3498,7 +3458,9 @@ mod tests {
                 installed.definition_revision
             );
             assert!(read.returned_lines <= 100);
-            assert!(read.text.len() <= MAX_SKILL_STORE_READ_TEXT_BYTES);
+            assert!(
+                read.text.len() <= webcodex_core::runner_skill::MAX_RUNNER_SKILL_READ_TEXT_BYTES
+            );
             assert!(read.returned_lines > 0);
             lines.extend(read.text.split('\n').map(str::to_owned));
             if let Some(next) = read.next_start_line {
@@ -3565,14 +3527,13 @@ mod tests {
 
         assert_eq!(
             store
-                .read_resource(
+                .load_resource(
                     &installed.skill_id,
                     "references/guide.md",
-                    1,
-                    10,
                     Some(&installed.package_revision),
-                    Some(&installed.definition_revision),
+                    Some(&installed.definition_revision)
                 )
+                .and_then(|resource| resource.page(1, 10))
                 .unwrap_err(),
             "skill_store_revision_modified"
         );

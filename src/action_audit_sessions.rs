@@ -152,6 +152,11 @@ pub struct ActionAuditEventInput {
     pub workflow_links: Vec<ActionAuditWorkflowLinkInput>,
 }
 
+/// Compare exact successful Runner targets without storing raw inventory selectors.
+pub(crate) fn runner_digest(client_id: &str) -> String {
+    format!("{:x}", Sha256::digest(client_id.as_bytes()))
+}
+
 pub fn trim_and_truncate(value: &str, max_len: usize) -> String {
     let trimmed = value.trim();
     if trimmed.chars().count() <= max_len {

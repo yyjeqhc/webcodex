@@ -130,6 +130,15 @@ pub(super) const ROUTES: &[RouteSpec] = &[
         AuthMiddleware,
     ),
     route(
+        RuntimeConsoleChatgptCheck,
+        Post,
+        "/api/runtime-console/chatgpt-check",
+        Require(SCOPE_RUNTIME_READ),
+        RuntimeConsole,
+        Other,
+        AuthMiddleware,
+    ),
+    route(
         RuntimeConsoleWindows,
         Post,
         "/api/runtime-console/windows",

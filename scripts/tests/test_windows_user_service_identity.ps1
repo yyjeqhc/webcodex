@@ -10,10 +10,33 @@ $tokens = $null
 $parseErrors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($source, [ref]$tokens, [ref]$parseErrors)
 if ($parseErrors.Count) { throw 'service script contains parse errors' }
-foreach ($name in @('Resolve-AccountSid', 'Account-Sid', 'Owned-Task')) {
+foreach ($name in @('Read-Task', 'Resolve-AccountSid', 'Account-Sid', 'Owned-Task')) {
     $function = $ast.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $true)
     if ($null -eq $function) { throw "missing production function: $name" }
     . ([ScriptBlock]::Create($function.Extent.Text))
+}
+# A readable enumeration cannot establish absence after a denied/failed lookup.
+& {
+    $inputData = @{name='missing-fixture'}
+    $folder = [pscustomobject]@{ Code=-2147024894; Names=@(); Enumerations=0 }
+    $folder | Add-Member ScriptMethod GetTask { param($name) throw [Runtime.InteropServices.COMException]::new('fixture', $this.Code) }
+    $folder | Add-Member ScriptMethod GetTasks { param($flags)
+        if ($flags -ne 1) { throw 'expected hidden task enumeration' }
+        $this.Enumerations++
+        return ,$this.Names
+    }
+    if ($null -ne (Read-Task) -or $folder.Enumerations -ne 1) { throw 'missing task was not confirmed' }
+    foreach ($code in @(-2147024891, -2147023174)) {
+        $folder.Code = $code
+        $failed = $false
+        try { $null = Read-Task } catch { $failed = $true }
+        if (!$failed -or $folder.Enumerations -ne 1) { throw 'failed lookup was downgraded to absence' }
+    }
+    $folder.Code = -2147024894
+    $folder.Names = @([pscustomobject]@{Name='MISSING-FIXTURE'})
+    $failed = $false
+    try { $null = Read-Task } catch { $failed = $true }
+    if (!$failed) { throw 'enumerated task was misclassified as absent' }
 }
 function Collection($item) {
     $collection = [pscustomobject]@{ Count=1; Value=$item }
@@ -159,7 +182,7 @@ if ($NativeRoundtrip) {
         operation='install'; name=$name; sid=$identity.User.Value; description=$name
         program=(Join-Path $env:TEMP "$name\missing.exe"); arguments='--identity-fixture'; directory=$env:TEMP
     }
-    function Invoke-ServiceScript($operation) {
+    function Invoke-ServiceScript($operation, [switch]$ExpectFailure) {
         $request.operation=$operation
         $start=New-Object Diagnostics.ProcessStartInfo
         $start.FileName=Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
@@ -180,22 +203,37 @@ if ($NativeRoundtrip) {
                 $null=$process.WaitForExit(5000)
                 throw 'native service fixture timed out'
             }
-            if ($process.ExitCode -ne 0) { throw "native service fixture failed: $operation" }
-            return ($stdout.GetAwaiter().GetResult() | ConvertFrom-Json)
+            $result=$stdout.GetAwaiter().GetResult() | ConvertFrom-Json
+            if ($ExpectFailure) {
+                if ($process.ExitCode -eq 0 -or $result.error -cne 'native_task_operation_unconfirmed') {
+                    throw 'foreign mutation was not rejected'
+                }
+            } elseif ($process.ExitCode -ne 0) { throw "native service fixture failed: $operation" }
+            return $result
         } finally { $process.Dispose() }
     }
     $scheduler=New-Object -ComObject 'Schedule.Service'
     $scheduler.Connect()
     $folder=$scheduler.GetFolder('\')
     try {
-        foreach ($operation in @('install', 'inspect')) {
+        foreach ($operation in @('install', 'install', 'inspect')) {
             $observed=Invoke-ServiceScript $operation
             if ($observed.exists -ne $true -or $observed.owned -ne $true) { throw "registered task was not owned: $operation" }
         }
+        # Upgrade only this exact stopped legacy action. The fixture never starts.
+        $request.host=Join-Path $env:TEMP "$name\WebCodex.exe"
+        $request.host_arguments='--user-task fixture'
+        $observed=Invoke-ServiceScript 'install'
+        $updated=$folder.GetTask($name)
+        if (!$observed.owned -or $updated.Definition.Actions.Item(1).Path -cne $request.host -or
+            $updated.Definition.Actions.Item(1).Arguments -cne $request.host_arguments) { throw 'legacy action was not upgraded' }
+        $observed=Invoke-ServiceScript 'install'
+        if (!$observed.owned) { throw 'repeated install changed task ownership' }
         # A changed expected marker must not adopt the registered native task.
         $request.description='foreign'
         $observed=Invoke-ServiceScript 'inspect'
         if ($observed.exists -ne $true -or $observed.owned -ne $false) { throw 'native foreign task was accepted' }
+        $null=Invoke-ServiceScript 'install' -ExpectFailure
         $request.description=$name
         $observed=Invoke-ServiceScript 'uninstall'
         if ($observed.exists -ne $false) { throw 'native task uninstall was not confirmed' }
@@ -206,10 +244,10 @@ if ($NativeRoundtrip) {
             if ($candidate.Name -cne $name) { continue }
             if ($candidate.Definition.RegistrationInfo.Description -cne $name -or
                 $candidate.Definition.Actions.Count -ne 1 -or
-                $candidate.Definition.Actions.Item(1).Path -cne $request.program -or
+                $candidate.Definition.Actions.Item(1).Path -cnotin @($request.program, $request.host) -or
                 $candidate.State -notin @(1,3)) { throw 'fixture cleanup ownership unconfirmed' }
             $folder.DeleteTask($name, 0)
         }
     }
-    'PASS: native user Task Scheduler install/inspect/foreign/uninstall roundtrip'
+    'PASS: native user Task Scheduler install/idempotence/foreign/uninstall roundtrip'
 }

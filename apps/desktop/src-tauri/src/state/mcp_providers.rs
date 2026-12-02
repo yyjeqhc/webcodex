@@ -53,7 +53,12 @@ impl DesktopCore {
         )
     }
 
-    pub(super) async fn reconcile_saved_providers(&self) -> DesktopResult<()> {
+    pub(super) async fn reconcile_saved_providers(
+        &mut self,
+        environment: &webcodex_environment::EnvironmentStore,
+    ) -> DesktopResult<()> {
+        #[cfg(not(windows))]
+        let _ = environment;
         if let Some(runtime) = self
             .config
             .runtime
@@ -61,6 +66,8 @@ impl DesktopCore {
             .filter(|r| r.runner_config.is_some())
         {
             self.reconcile_providers(runtime).await?;
+            #[cfg(windows)]
+            self.bind_user_task_desktop(environment).await?;
         }
         Ok(())
     }

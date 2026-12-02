@@ -53,6 +53,14 @@ pub(crate) struct ToolFailureFacts {
 
 pub(crate) use webcodex_validation::{ValidationFacts, ValidationStatus};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RequiredValidationFact {
+    pub(crate) adapter: webcodex_core::project_validation::ProjectValidationAdapter,
+    pub(crate) action: webcodex_core::project_validation::ProjectValidationAction,
+    pub(crate) min_tests: Option<u64>,
+    pub(crate) status: webcodex_validation::RequiredValidationStatus,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct CloseoutFacts {
     pub(crate) workspace: Observation<WorkspaceFacts>,
@@ -62,6 +70,8 @@ pub(crate) struct CloseoutFacts {
     pub(crate) validation: ValidationFacts,
     pub(crate) failures: ToolFailureFacts,
     pub(crate) review_evidence_total: u64,
+    pub(crate) quality_policy_error: Option<&'static str>,
+    pub(crate) required_validation: Vec<RequiredValidationFact>,
 }
 
 impl CloseoutFacts {
@@ -348,6 +358,57 @@ pub(crate) fn evaluate_closeout(
             &mut actions,
             "cargo_test ran zero tests; verify the test filter or command",
         );
+    }
+    if let Some(reason) = facts.quality_policy_error {
+        push_unique(&mut blocking_reasons, reason);
+        push_action(
+            &mut actions,
+            match reason {
+                "required_validation_project_identity_unavailable" => {
+                    "verify the operator-configured Project root identity before closeout"
+                }
+                _ => "observe the exact Session and validation evidence again before closeout",
+            },
+        );
+    }
+    use webcodex_core::project_validation::{
+        ProjectValidationAction as Action, ProjectValidationAdapter as Adapter,
+    };
+    use webcodex_validation::RequiredValidationStatus as Required;
+    for check in &facts.required_validation {
+        let reason = match check.status {
+            Required::Satisfied => {
+                // Execution evidence may satisfy a requirement; source freshness is never proved.
+                push_unique(&mut warning_reasons, "required_validation_source_unproven");
+                push_action(&mut actions, UNPROVEN_SOURCE_REVIEW_ACTION);
+                continue;
+            }
+            Required::Missing => "required_validation_missing",
+            Required::Unavailable => "required_validation_evidence_unavailable",
+            Required::Stale => "required_validation_stale",
+            Required::UnknownFence => "required_validation_fence_unknown",
+            Required::Failed => "required_validation_failed",
+            Required::InsufficientTestCount => "required_validation_insufficient_tests",
+        };
+        push_unique(&mut blocking_reasons, reason);
+        let adapter = match check.adapter {
+            Adapter::Rust => "rust",
+            Adapter::Go => "go",
+            Adapter::Python => "python",
+            Adapter::Node => "node",
+            Adapter::Auto => "auto",
+        };
+        let action = match check.action {
+            Action::Check => "check",
+            Action::Test => "test",
+            Action::Lint => "lint",
+            Action::FormatCheck => "format_check",
+        };
+        let mut next = format!("satisfy configured project_validate(action={action}, adapter={adapter}, cwd=., default scope)");
+        if let Some(min_tests) = check.min_tests {
+            next.push_str(&format!(" with unfiltered test.min_tests={min_tests}"));
+        }
+        push_action(&mut actions, &next);
     }
     if actions.is_empty() {
         actions.push("proceed with handoff or closeout".to_string());

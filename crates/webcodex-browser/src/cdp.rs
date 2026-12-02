@@ -360,9 +360,20 @@ const LINUX_CHROMIUM_EXECUTABLES: &[&str] = &[
     "brave",
 ];
 
+#[cfg(target_os = "windows")]
+fn windows_explicit_browser_path(raw: &std::ffi::OsStr) -> Option<PathBuf> {
+    let path = PathBuf::from(raw);
+    (path.is_absolute() && path.is_file()).then_some(path)
+}
+
 pub fn discover_chromium_executable() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     {
+        // A pinned WebCodex override is deliberate; unrelated Playwright
+        // caches must not change an existing managed profile's browser.
+        if let Some(executable) = std::env::var_os("WEBCODEX_BROWSER_EXECUTABLE") {
+            return windows_explicit_browser_path(&executable);
+        }
         let bases = ["PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"]
             .into_iter()
             .filter_map(std::env::var_os)
@@ -502,6 +513,12 @@ impl CdpBackend {
         headless: bool,
     ) -> BrowserResult<Self> {
         let mut command = Command::new(executable);
+        #[cfg(target_os = "windows")]
+        if crate::profiles::runner_is_elevated()? {
+            // Only owned launches from elevated Runners need this workaround.
+            // This retains elevation; Chromium renderer sandboxing is separate.
+            command.arg("--disable-features=AutoDeElevate");
+        }
         if headless {
             command.arg("--headless=new");
         }
@@ -1758,18 +1775,60 @@ impl BrowserBackend for CdpBackend {
 
     fn close_page(&mut self, target_id: &str) -> BrowserResult<()> {
         let deadline = Instant::now() + REQUEST_TIMEOUT;
-        let result = self
-            .browser_call_until(
-                "Target.closeTarget",
-                json!({ "targetId": target_id }),
-                true,
-                deadline,
-            )
-            .map(|_| ());
-        if result.is_ok() {
-            self.collectors.remove(target_id);
+        self.browser_call_until(
+            "Target.closeTarget",
+            json!({ "targetId": target_id }),
+            true,
+            deadline,
+        )
+        .map_err(|mut error| {
+            // External leases can become stale after dispatch; retain their
+            // bridge-specific recovery instead of observing a revoked lease.
+            if matches!(&self.owner, CdpOwner::Owned { .. })
+                && error.execution_state == crate::types::ExecutionState::OutcomeUnknown
+            {
+                error.recovery_action = Some("pages");
+            }
+            error
+        })?;
+
+        // Chromium can acknowledge Target.closeTarget before the exact target
+        // disappears from /json/list. Returning success early lets Supervisor
+        // discard the page identity and then mint a new one for the same tab.
+        // The external bridge already awaits chrome.tabs.remove; preserve that path.
+        if let CdpOwner::Owned {
+            child, endpoint, ..
+        } = &mut self.owner
+        {
+            let port = endpoint.port().unwrap_or_default();
+            confirm_closed_target(deadline, |deadline| {
+                let exited = |child: &mut ManagedChild| {
+                    child
+                        .try_wait()
+                        .map(|status| status.is_some())
+                        .map_err(|error| {
+                            BrowserError::observed(
+                                "cdp_process_check_failed",
+                                format!(
+                                    "Could not verify the exact owned Browser process: {error}"
+                                ),
+                                None,
+                            )
+                        })
+                };
+                // Closing the last tab can end the exact owned process.
+                if exited(child)? {
+                    return Ok(true);
+                }
+                let observed = fetch_page_descriptors(port, deadline);
+                if exited(child)? {
+                    return Ok(true);
+                }
+                target_absent(&observed?, target_id)
+            })?;
         }
-        result
+        self.collectors.remove(target_id);
+        Ok(())
     }
 
     fn shutdown(&mut self, timeout: Duration) -> BrowserResult<()> {
@@ -1802,6 +1861,56 @@ impl BrowserBackend for CdpBackend {
         let _ = child.try_wait();
         Ok(())
     }
+}
+
+// Use the full bounded descriptor list, not the truncated page projection:
+// only an exact, valid target inventory can prove a target is absent.
+fn target_absent(descriptors: &[Value], target_id: &str) -> BrowserResult<bool> {
+    let mut present = false;
+    for descriptor in descriptors {
+        let id = descriptor
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| {
+                BrowserError::observed(
+                    "cdp_list_invalid",
+                    "CDP target inventory contained an invalid target identity",
+                    None,
+                )
+            })?;
+        present |= id == target_id;
+    }
+    Ok(!present)
+}
+
+fn confirm_closed_target(
+    deadline: Instant,
+    mut observe_absence: impl FnMut(Instant) -> BrowserResult<bool>,
+) -> BrowserResult<()> {
+    while Instant::now() < deadline {
+        let absent = observe_absence(deadline).map_err(|error| {
+            BrowserError::uncertain(
+                "page_close_unconfirmed",
+                format!(
+                    "Close was dispatched but target absence could not be confirmed: {}",
+                    error.message
+                ),
+                "pages",
+            )
+        })?;
+        if absent && Instant::now() < deadline {
+            return Ok(());
+        }
+        std::thread::sleep(
+            Duration::from_millis(10).min(deadline.saturating_duration_since(Instant::now())),
+        );
+    }
+    Err(BrowserError::uncertain(
+        "page_close_unconfirmed",
+        "Close was dispatched but target absence was not confirmed within the shared CDP deadline",
+        "pages",
+    ))
 }
 
 fn pre_dispatch_error(mut error: BrowserError) -> BrowserError {
@@ -5045,6 +5154,23 @@ Connection: close
         );
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn explicit_browser_selection_requires_absolute_existing_file() {
+        use std::ffi::OsStr;
+        let fixture = tempfile::tempdir().unwrap();
+        let browser = fixture.path().join("chrome.exe");
+        std::fs::write(&browser, b"").unwrap();
+        assert_eq!(
+            windows_explicit_browser_path(browser.as_os_str()),
+            Some(browser)
+        );
+        assert!(windows_explicit_browser_path(OsStr::new("chrome.exe")).is_none());
+        assert!(
+            windows_explicit_browser_path(fixture.path().join("missing.exe").as_os_str()).is_none()
+        );
+    }
+
     #[test]
     fn brave_is_appended_to_existing_discovery_order() {
         let first = PathBuf::from("first");
@@ -5693,6 +5819,10 @@ Connection: close
         handle.join().unwrap();
     }
 }
+
+#[cfg(all(test, windows))]
+#[path = "cdp/tests/launch.rs"]
+mod launch_tests;
 
 #[cfg(test)]
 #[path = "cdp/tests/transport.rs"]

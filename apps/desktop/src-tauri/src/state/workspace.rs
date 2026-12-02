@@ -13,7 +13,11 @@ impl AppState {
             &request,
             crate::workspace::WorkspaceRequest::RunnerDetails {}
         );
-        let runtime = {
+        let chatgpt_check = matches!(
+            &request,
+            crate::workspace::WorkspaceRequest::ChatgptCheck {}
+        );
+        let (runtime, runner, topology) = {
             let slot = self.core.lock().await;
             let core = slot.as_ref().ok_or_else(crate::workspace::unavailable)?;
             let runtime = core
@@ -21,16 +25,41 @@ impl AppState {
                 .runtime
                 .clone()
                 .ok_or_else(crate::workspace::unavailable)?;
-            runtime
+            let runner = if chatgpt_check {
+                if !core.snapshot.readiness.runtime_ready {
+                    return Err(crate::workspace::unavailable());
+                }
+                Some(
+                    runner_identity_from_config(&core.config)
+                        .ok_or_else(crate::workspace::unavailable)?,
+                )
+            } else {
+                None
+            };
+            (runtime, runner, core.config.topology.clone())
         };
         // Never keep the state mutex across an HTTP request.
-        let value = crate::workspace::query(&runtime, request).await?;
+        let value = if let Some(identity) = &runner {
+            // A remote setup never reads the operator file, even for a loopback URL.
+            let owned_local = topology.as_ref().is_some_and(|t| {
+                t.experience == Experience::Full
+                    && t.server == ServerTopology::Local
+                    && t.runner == RunnerTopology::Local
+            });
+            crate::workspace::chatgpt_check(&runtime, &identity.client_id, owned_local).await?
+        } else {
+            crate::workspace::query(&runtime, request).await?
+        };
         let mut slot = self.core.lock().await;
         let core = slot.as_mut().ok_or_else(crate::workspace::unavailable)?;
         if self.shutdown_signal.is_cancelled()
             || self.operations.current().is_some()
             || self.operations.generation() != generation
             || core.config.runtime.as_ref() != Some(&runtime)
+            || (chatgpt_check
+                && (!core.snapshot.readiness.runtime_ready
+                    || runner_identity_from_config(&core.config) != runner
+                    || core.config.topology != topology))
         {
             return Err(crate::workspace::unavailable());
         }
@@ -116,7 +145,7 @@ impl AppState {
             let observations = crate::project_inventory::observe_many(&runtime, &ids).await?;
             for (item, observed) in request.items.iter().zip(observations.iter()) {
                 if observed.expected_revision != item.expected_revision {
-                    return Err(crate::workspace::unavailable());
+                    return Err(crate::project_inventory::revision_changed());
                 }
             }
             let items =
@@ -178,14 +207,8 @@ impl AppState {
                 crate::webcodex::settings::verify_target(&runtime, &request.target)?;
                 let observed =
                     crate::project_inventory::observe(&runtime, &request.project).await?;
-                if observed.expected_revision != request.expected_revision
-                    || observed.path.is_empty()
-                {
-                    return Err(DesktopError::new(
-                        "project_revision_changed",
-                        "The project changed since confirmation",
-                        "Review the current project again before removing it.",
-                    ));
+                if observed.expected_revision != request.expected_revision {
+                    return Err(crate::project_inventory::revision_changed());
                 }
                 let store = super::environment::store()?;
                 let mut native = webcodex_environment::NativeEnvironment::new()

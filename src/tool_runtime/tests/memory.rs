@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 fn resolved(id: &str, client: &str, root: &str) -> ResolvedProject {
     ResolvedProject {
+        root_probe_deferred: false,
         input: id.to_string(),
         resolved_id: id.to_string(),
         config: ProjectConfig {
@@ -24,6 +25,8 @@ fn resolved(id: &str, client: &str, root: &str) -> ResolvedProject {
             allow_patch: true,
         },
         root_fingerprint: None,
+        runner_instance_id: "inst".into(),
+        runner_connected: true,
         registration_incarnation: None,
         knowledge_association: None,
     }

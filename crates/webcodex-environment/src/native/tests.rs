@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 struct HttpRequest {
     method: String,
     path: String,
+    query: Option<String>,
     authorization: Option<String>,
     body: Value,
 }
@@ -95,7 +96,12 @@ fn read_request(stream: &mut TcpStream) -> HttpRequest {
     let mut lines = headers.split("\r\n");
     let mut first = lines.next().unwrap().split_whitespace();
     let method = first.next().unwrap().to_owned();
-    let path = first.next().unwrap().to_owned();
+    let target = first.next().unwrap();
+    let (path, query) = target
+        .split_once('?')
+        .map_or((target, None), |(path, query)| {
+            (path, Some(query.to_owned()))
+        });
     let mut length = 0;
     let mut authorization = None;
     for line in lines {
@@ -121,7 +127,8 @@ fn read_request(stream: &mut TcpStream) -> HttpRequest {
     };
     HttpRequest {
         method,
-        path,
+        path: path.to_owned(),
+        query,
         authorization,
         body,
     }
@@ -552,6 +559,73 @@ async fn service_control_rejects_changed_environment_before_native_service_acces
         .await
         .unwrap_err();
     assert_eq!(error.code, "environment_changed");
+}
+
+#[tokio::test]
+async fn local_fleet_observation_omits_sessions_without_changing_authentication() {
+    let (url, requests, server) = fixture(4, |request| {
+        // Historic Servers only matched the URL path and denied unknown JSON fields.
+        assert_eq!(request.path, "/api/runtime-console/overview");
+        assert_eq!(request.body, json!({}));
+        if request.authorization.as_deref() == Some("Bearer fixture-denied") {
+            return (403, vec![], json!({}));
+        }
+        (
+            200,
+            vec![],
+            json!({
+                "service": "webcodex", "authenticated_user": "alice",
+                "projects_available": true, "projects_truncated": true,
+                "runners": [{"client_id":"r","connected":true}],
+                "projects": [{"id":"p","client_id":"r","connected":true}]
+            }),
+        )
+    });
+    let temp = crate::test_tempdir().unwrap();
+    let store = EnvironmentStore::open(temp.path().join("environment")).unwrap();
+    let token = store.root().join("webcodex-user-token");
+    atomic_private_write(&token, b"fixture-user").unwrap();
+    let local = record(
+        url.clone(),
+        None,
+        EnvironmentMode::Create {
+            listen: "127.0.0.1:18880".into(),
+        },
+    );
+    let remote = record(url, None, EnvironmentMode::Join);
+    let mut native = NativeEnvironment::new().unwrap();
+    native.authenticated(&local, "fixture-user").await.unwrap();
+    let local_fleet = native.observe(&store, &local).await.unwrap().fleet.unwrap();
+    let remote_fleet = native
+        .observe(&store, &remote)
+        .await
+        .unwrap()
+        .fleet
+        .unwrap();
+    assert_eq!(local_fleet.runners, remote_fleet.runners);
+    assert_eq!(local_fleet.projects, remote_fleet.projects);
+    assert!(local_fleet.projects_available && local_fleet.projects_truncated);
+    assert_eq!(local_fleet.projects.len(), 1);
+
+    atomic_private_write(&token, b"fixture-denied").unwrap();
+    let denied = native.observe(&store, &local).await.unwrap();
+    assert!(!denied.authenticated);
+    assert!(denied.fleet.is_none());
+    assert_eq!(denied.diagnostics[0].code, "permission_denied");
+    assert_eq!(
+        denied.diagnostics[0].stage.as_deref(),
+        Some("user_authentication")
+    );
+    server.join().unwrap();
+    let captured = requests.lock().unwrap();
+    let hint = Some("include_sessions=false");
+    assert_eq!(
+        captured
+            .iter()
+            .map(|request| request.query.as_deref())
+            .collect::<Vec<_>>(),
+        [None, hint, None, hint]
+    );
 }
 
 #[tokio::test]
@@ -1021,6 +1095,51 @@ fn project_authority_check_reuses_parent_root_and_expands_only_outside_it() {
     ))
     .unwrap();
     assert!(!project_requires_authority(&anywhere, &ordinary).unwrap());
+}
+
+#[tokio::test]
+async fn confirmed_live_project_removal_accepts_a_registration_outside_setup_history() {
+    let temp = crate::test_tempdir().unwrap();
+    let selected = temp.path().join("external-registration");
+    let (url, requests, server) = fixture(4, move |request| match request.path.as_str() {
+        "/api/tools/call" if request.body["tool"] == "list_projects" => (
+            200,
+            vec![],
+            json!({"success":true,"output":{"projects":[{"id":"agent:alice-client:external","revision":"rev-1","path":selected}]}}),
+        ),
+        "/api/tools/call" if request.body["tool"] == "unregister_project" => (
+            200,
+            vec![],
+            json!({"success":true,"output":{"project":"agent:alice-client:external","outcome":"unregistered"}}),
+        ),
+        "/api/runtime-console/overview" => (
+            200,
+            vec![],
+            json!({"authenticated_user":"alice","service":"webcodex"}),
+        ),
+        "/api/runtime-console/runner" => (200, vec![], json!({"connected":true,"projects":[]})),
+        other => panic!("unexpected removal route: {other}"),
+    });
+    let store = EnvironmentStore::open(temp.path().join("environment")).unwrap();
+    atomic_private_write(
+        &store.root().join("webcodex-user-token"),
+        b"test-credential",
+    )
+    .unwrap();
+    let mut environment = record(url, None, EnvironmentMode::Join);
+    environment.username = Some("alice".into());
+    environment.runner_client_id = Some("alice-client".into());
+    store.save_environment(&environment).unwrap();
+    let mut backend = NativeEnvironment::new().unwrap();
+    backend
+        .remove_project(&store, "agent:alice-client:external", Some("rev-1"))
+        .await
+        .unwrap();
+    server.join().unwrap();
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests[1].body["params"]["expected_revision"], "rev-1");
+    assert!(!store.root().join("remove-project.json").exists());
+    assert!(!store.root().join("removed-projects.json").exists());
 }
 
 #[tokio::test]

@@ -1242,11 +1242,30 @@ impl ToolRuntime {
             match tokio::time::timeout(Duration::from_secs(PROJECT_OP_WAIT_SECS), rx).await {
                 Ok(Ok(response)) => response,
                 Ok(Err(_)) | Err(_) => {
-                    self.runner_registry.cancel_request(&request_id).await;
+                    if self
+                        .runner_registry
+                        .cancel_request_dispatch_state(&request_id)
+                        .await
+                        == Some(false)
+                    {
+                        return ToolResult::err_with_output(
+                            "project_operation_not_started",
+                            json!({
+                                "error_code": "project_operation_not_started",
+                                "execution_state": "not_started",
+                                "state_changed": false,
+                            }),
+                        );
+                    }
                     return ToolResult::err_with_output(
                         "operation_indeterminate",
-                        json!({"error_code":"operation_indeterminate"}),
-                    );
+                        json!({
+                            "error_code": "operation_indeterminate",
+                            "execution_state": "outcome_unknown",
+                            "state_changed": null,
+                        }),
+                    )
+                    .with_recovery(RecoveryKind::Reobserve);
                 }
             };
 
@@ -1565,6 +1584,7 @@ fn parse_project_summary_from_result(
         Some(value) => Some(serde_json::from_value(value.clone()).ok()?),
     };
     Some(RunnerProjectSummary {
+        deferred_root_path: None,
         registration_incarnation: result
             .get("registration_incarnation")
             .and_then(Value::as_str)
@@ -1614,6 +1634,7 @@ mod tests {
     #[test]
     fn legacy_managed_temporary_kind_is_projected_as_ordinary_registration() {
         let project = RunnerProjectSummary {
+            deferred_root_path: None,
             registration_incarnation: None,
             id: "legacy".to_string(),
             name: Some("Legacy".to_string()),
@@ -1639,6 +1660,7 @@ mod tests {
     #[test]
     fn old_runner_auto_registered_kind_is_compatibility_fallback() {
         let mut project = RunnerProjectSummary {
+            deferred_root_path: None,
             registration_incarnation: None,
             id: "legacy-auto".to_string(),
             name: Some("Legacy Auto".to_string()),

@@ -1,5 +1,18 @@
 use super::*;
 
+fn read_resource(
+    config: &SkillsConfig,
+    id: &str,
+    path: &str,
+    start_line: usize,
+    limit: usize,
+    revision: Option<&str>,
+) -> Result<webcodex_core::runner_skill::RunnerSkillReadResponse, String> {
+    load_resource(config, id, path, revision)?
+        .1
+        .page(start_line, limit)
+}
+
 fn write_skill(root: &Path, package: &str, name: &str, body: &str) {
     let package = root.join(package);
     fs::create_dir_all(package.join("references")).unwrap();
@@ -302,7 +315,7 @@ fn resource_reads_enforce_actual_byte_bound_and_preserve_range_metadata() {
     let skill = discover(&config).unwrap().skills.remove(0);
     let resource = temp.path().join("demo/references/guide.md");
     // Selecting a tiny range must still reject an oversized complete file.
-    let mut bytes = vec![b'\n'; MAX_CONFIGURED_SKILL_RESOURCE_FILE_BYTES];
+    let mut bytes = vec![b'\n'; MAX_RUNNER_SKILL_RESOURCE_BYTES];
     fs::write(&resource, &bytes).unwrap();
     let read = read_resource(
         &config,

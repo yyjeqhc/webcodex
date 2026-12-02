@@ -3966,6 +3966,13 @@ fn observe_browser_surface_geometry_is_not_capped_by_screenshot_dimensions() {
     });
     admit(surface.clone())
         .expect("observe_browser surface width is native window geometry and must accept 5120");
+    let mut minimized_surface = surface.clone();
+    minimized_surface["minimized"] = json!(true);
+    minimized_surface["focused"] = json!(false);
+    minimized_surface["active"] = json!(false);
+    admit(minimized_surface.clone()).expect("minimized native window metadata is accepted");
+    minimized_surface["minimized"] = json!("yes");
+    assert!(admit(minimized_surface).is_err());
     let mut tall_surface = surface.clone();
     tall_surface["width"] = json!(1440);
     tall_surface["height"] = json!(4320);

@@ -1,7 +1,9 @@
 //! Complete admission-time identities for requests that must not retarget at dequeue.
 use super::state::RunnerRecord;
 use super::RunnerFeature;
-use webcodex_core::runner_operation::{RunnerFileOperation, RunnerOperation};
+use webcodex_core::runner_operation::{
+    RunnerFileOperation, RunnerOperation, RunnerProjectOperationKind,
+};
 
 #[derive(Debug, Clone)]
 pub(super) struct ProjectDispatchFence {
@@ -20,6 +22,16 @@ pub(super) struct McpGatewayDispatchFence {
     pub(super) provider_instance_id: String,
 }
 
+/// Process and registration which own an in-memory Shell. All later Shell
+/// operations, including cleanup after Session close, reuse the open-time pin.
+#[derive(Debug, Clone)]
+pub struct PersistentShellTarget {
+    pub client_id: String,
+    pub runner_instance_id: String,
+    pub project_identity: String,
+    pub access: Option<crate::RunnerAccess>,
+}
+
 /// One request has one applicable identity constraint. A provider or project
 /// fence cannot be partially filled, or combined with an unrelated fence.
 /// Admission validates it against the existing canonical RunnerOperation before
@@ -28,6 +40,15 @@ pub(super) struct McpGatewayDispatchFence {
 pub(super) enum PendingDispatchFence {
     Unfenced,
     Project(ProjectDispatchFence),
+    ProjectIdentity {
+        runner_instance_id: String,
+        project_id: String,
+        path: String,
+        revision: String,
+        incarnation: String,
+        access: Option<crate::RunnerAccess>,
+    },
+    PersistentShell(PersistentShellTarget),
     McpGateway(McpGatewayDispatchFence),
     RunnerInstruction {
         runner_instance_id: String,
@@ -53,14 +74,44 @@ impl PendingDispatchFence {
         operation: &RunnerOperation,
     ) -> Result<(), &'static str> {
         let valid = match (self, operation) {
+            (Self::Unfenced, RunnerOperation::Project(op))
+                if op.kind == RunnerProjectOperationKind::ProbeIdentity =>
+            {
+                false
+            }
+            (
+                Self::ProjectIdentity {
+                    project_id,
+                    path,
+                    revision,
+                    incarnation,
+                    ..
+                },
+                RunnerOperation::Project(op),
+            ) => {
+                op.kind == RunnerProjectOperationKind::ProbeIdentity
+                    && serde_json::from_str::<serde_json::Value>(&op.payload).is_ok_and(|v| {
+                        v == serde_json::json!({"project_id":project_id,
+                            "path":path,"revision":revision,"incarnation":incarnation})
+                    })
+            }
             (Self::Unfenced, operation) => !matches!(
                 operation,
                 RunnerOperation::McpGateway(_)
+                    | RunnerOperation::PersistentShell(_)
                     | RunnerOperation::RunnerInstruction(_)
                     | RunnerOperation::RunnerConfig(_)
                     | RunnerOperation::SshResource(_)
                     | RunnerOperation::Skill(_)
             ),
+            (Self::PersistentShell(target), RunnerOperation::PersistentShell(shell)) => {
+                !target.runner_instance_id.is_empty()
+                    && !target.project_identity.is_empty()
+                    && shell
+                        .request
+                        .runtime_project_id
+                        .starts_with(&format!("agent:{}:", target.client_id))
+            }
             (Self::Project(fence), RunnerOperation::File(_)) => {
                 !fence.project_id.is_empty()
                     && !fence.cwd.is_empty()
@@ -128,6 +179,36 @@ impl PendingDispatchFence {
         }
         match self {
             Self::Unfenced | Self::McpGateway(_) => None,
+            Self::ProjectIdentity {
+                runner_instance_id,
+                project_id,
+                path,
+                revision,
+                incarnation,
+                access,
+            } => {
+                let valid = runner.is_some_and(|runner| {
+                    runner.runner_instance_id == *runner_instance_id
+                        && runner.disconnected_at.is_none()
+                        && crate::now_ts().saturating_sub(runner.last_seen)
+                            <= crate::RUNNER_ONLINE_WINDOW_SECS
+                        && runner.project_inventory.status.sync_state == "complete"
+                        && runner.supports(RunnerFeature::ProjectPathRegistration)
+                        && access.as_ref().is_none_or(|a| {
+                            super::access_control::assert_runner_access(Some(a), runner).is_ok()
+                        })
+                        && runner.projects.iter().any(|p| {
+                            p.id == *project_id
+                                && p.deferred_root_path.as_ref() == Some(path)
+                                && p.revision.as_ref() == Some(revision)
+                                && p.registration_incarnation.as_ref() == Some(incarnation)
+                        })
+                });
+                (!valid).then(|| {
+                    "stale_project: Project identity observation target changed before dispatch"
+                        .into()
+                })
+            }
             Self::Computer {
                 runner_instance_id,
                 access,
@@ -220,6 +301,37 @@ impl PendingDispatchFence {
                 (!runner.supports(feature) || (needs_observation && !runner.supports(RunnerFeature::ComputerAccessibilityObserve)))
                     .then(|| "capability_unavailable: Computer action or post-observation is unavailable before dispatch".into())
             }
+            Self::PersistentShell(target) => {
+                let RunnerOperation::PersistentShell(shell) = operation else {
+                    unreachable!()
+                };
+                let valid = runner.is_some_and(|runner| {
+                    runner.client_id == target.client_id
+                        && runner.runner_instance_id == target.runner_instance_id
+                        && crate::now_ts().saturating_sub(runner.last_seen)
+                            <= crate::RUNNER_ONLINE_WINDOW_SECS
+                        && runner.project_inventory.status.sync_state == "complete"
+                        && target.access.as_ref().is_none_or(|access| {
+                            super::access_control::assert_runner_access(Some(access), runner)
+                                .is_ok()
+                        })
+                        && runner.projects.iter().any(|project| {
+                            !project.disabled
+                                && (project.deferred_root_path.is_none()
+                                    || project.root_fingerprint.is_some())
+                                && shell.request.runtime_project_id
+                                    == format!("agent:{}:{}", runner.client_id, project.id)
+                                && webcodex_core::runner_protocol::workflow_project_identity(
+                                    project.root_fingerprint.as_deref(),
+                                    &project.path,
+                                    project.registration_incarnation.as_deref(),
+                                )
+                                .as_ref()
+                                    == Some(&target.project_identity)
+                        })
+                });
+                (!valid).then(|| "persistent_shell_target_unavailable: original Runner or Project registration unavailable".into())
+            }
             Self::Project(fence) => fence.rejection(operation, runner),
             Self::Skill { runner_instance_id } => {
                 let Some(runner) = runner else {
@@ -233,11 +345,7 @@ impl PendingDispatchFence {
                     );
                 }
                 let required = match operation {
-                    RunnerOperation::Skill(operation)
-                        if operation.requires_management_capability() =>
-                    {
-                        RunnerFeature::SkillManagement
-                    }
+                    RunnerOperation::Skill(operation) => operation.required_capability(),
                     _ => RunnerFeature::SkillRuntime,
                 };
                 (!runner.runner_features.supports(required)).then(|| format!(

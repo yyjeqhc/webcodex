@@ -68,8 +68,19 @@ impl ToolRuntime {
             | ToolCall::RunDetachedProcess { .. }
             | ToolCall::RunScript { .. }
             | ToolCall::RunShell { .. }) => {
-                self.dispatch_shell_tool(call, ssh_resource, validation_assertion_name, auth)
-                    .await
+                let target = match project_resolution {
+                    Some(Ok(target)) => target,
+                    Some(Err(error)) => return error.into_tool_result(),
+                    None => return ToolResult::err("execution requires a resolved Project"),
+                };
+                self.dispatch_shell_tool(
+                    call,
+                    target,
+                    ssh_resource,
+                    validation_assertion_name,
+                    auth,
+                )
+                .await
             }
 
             ToolCall::ProjectFormat {
@@ -129,7 +140,13 @@ impl ToolRuntime {
             | ToolCall::SessionShellExec { .. }
             | ToolCall::SessionShellStatus { .. }
             | ToolCall::CloseSessionShell { .. }) => {
-                self.dispatch_session_shell_tool(call, ssh_resource).await
+                let resolved = match project_resolution {
+                    Some(Ok(project)) => project,
+                    Some(Err(error)) => return error.into_tool_result(),
+                    None => return ToolResult::err("persistent shell requires a resolved Project"),
+                };
+                self.dispatch_session_shell_tool(call, ssh_resource, resolved, auth)
+                    .await
             }
 
             call @ (ToolCall::ApplyPatch { .. } | ToolCall::ApplyUnifiedDiff { .. }) => {

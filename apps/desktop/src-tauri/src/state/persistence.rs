@@ -74,10 +74,17 @@ fn read_stored_config(path: &Path) -> DesktopResult<StoredConfigFile> {
     if !metadata.is_file() || metadata.len() > DESKTOP_STATE_MAX_BYTES {
         return Ok(StoredConfigFile::Corrupt);
     }
-    let bytes = std::fs::read(path).map_err(|error| {
-        desktop_state_unavailable("Desktop could not read its saved state")
-            .with_details(serde_json::json!({ "io_kind": format!("{:?}", error.kind()) }))
-    })?;
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(DESKTOP_STATE_MAX_BYTES + 1).read_to_end(&mut bytes))
+        .map_err(|error| {
+            desktop_state_unavailable("Desktop could not read its saved state")
+                .with_details(serde_json::json!({ "io_kind": format!("{:?}", error.kind()) }))
+        })?;
+    if bytes.len() as u64 > DESKTOP_STATE_MAX_BYTES {
+        return Ok(StoredConfigFile::Corrupt);
+    }
     match serde_json::from_slice::<StoredDesktopConfig>(&bytes) {
         Ok(config) if config.schema_version == 1 => Ok(StoredConfigFile::Valid { config, bytes }),
         Ok(_) => Ok(StoredConfigFile::Unsupported),
@@ -302,6 +309,27 @@ fn read_desktop_server_env(env_file: &Path) -> DesktopResult<String> {
             "Restore the Desktop-owned local Server configuration and retry.",
         )
     })
+}
+
+/// Resolve the operator credential and exact loopback listener from the same saved file.
+pub(crate) async fn read_local_operator_token(runtime: &StoredRuntime) -> DesktopResult<String> {
+    if !crate::runner_capability_grant::can_authorize(runtime) {
+        return Err(crate::runner_capability_grant::unavailable());
+    }
+    let env_file = runtime
+        .server_env_file
+        .clone()
+        .ok_or_else(crate::runner_capability_grant::unavailable)?;
+    let expected_url = runtime.server_url.clone();
+    tokio::task::spawn_blocking(move || {
+        let content = read_desktop_server_env(&env_file)?;
+        if format!("http://{}", desktop_server_listen_from_content(&content)?) != expected_url {
+            return Err(crate::runner_capability_grant::unavailable());
+        }
+        crate::runner_capability_grant::operator_token(&content)
+    })
+    .await
+    .map_err(|_| crate::runner_capability_grant::unavailable())?
 }
 
 fn desktop_server_listen_from_env(env_file: &Path) -> DesktopResult<String> {

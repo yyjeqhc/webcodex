@@ -110,6 +110,53 @@ cargo test --locked -p webcodex --lib regular_tunnel_real_process_parent_eof_dur
 这些测试覆盖原生通知与清理边界，不代表实际系统重启验收；真实 Windows 重启时
 仍须单独验证已安装的自动启动行为。
 
+## Windows 服务状态观察
+
+Windows 用户服务的周期性状态读取使用 Task Scheduler COM 和只读进程句柄，
+不会启动 PowerShell、查询 WMI，也不会在原生读取失败后回退到 shell。
+一次本地快照通过同一个 scheduler connection 批量查询 Server、Runner 和 Tunnel；
+完全相同的已保存 service specification 复用同一结果。嵌入式 Tunnel 继续共享其
+Server owner。每批最多 18 个 probe，即 Server、Runner 和 16 个 profile。
+
+Desktop 的 UI 和托盘刷新重叠时可以共享本轮发布的快照。下一轮重新读取 HTTP 和
+服务状态，连续认证失败或 Runner 查询失败也会重新读取。同一轮内，连接列表复用
+本地状态中相同服务的观察结果，包括单项错误。每个 Tunnel 仍单独核对自己的健康
+文件、PID 和配置版本。Desktop 目录最多容纳 64 个配置，本地状态报告覆盖前 16 个；
+其余配置涉及的新服务另行查询。
+
+每个进程使用一个原生观察 worker，最多排队八批。调用者的 55 秒期限包括排队时间。
+每项 probe 完成后按顺序交付结果，到期时仅未完成项标记为未知。正在执行的 RPC
+超期后，后续读取立即返回未知，直到该 RPC 结束。过期排队请求和迟到结果会被丢弃。
+如果 RPC 永久阻塞，需重启进程才能恢复观察。
+
+启动、停止、重启、安装和卸载通过既有的有时限 PowerShell 子进程独立完成实时预检
+和控制。任务身份核对保存的账户 / SID、任务定义、action、参数和工作目录。验证
+运行 PID 时还会核对实例 GUID、进程创建时间和直接父子关系。原生路径通过
+`NtQueryInformationProcess` 查询命令行；接口不可用时，PID 保持未确认。
+
+除前面的 frontend 检查外，Windows 聚焦验证命令为：
+Desktop 测试构造 `AppState` 时仍可能自动读取默认 Environment；只给 Desktop state
+传入临时目录并不能隔离它。下面在独立子进程中把 `APPDATA` / `LOCALAPPDATA` 指向
+新的测试目录，不改当前 shell 或系统的环境变量，也不读取已安装的 Environment。
+
+```powershell
+cargo test --locked --profile dogfood -p webcodex-environment --lib service::windows_user
+cargo test --locked --profile dogfood -p webcodex-environment --lib local_status::tests
+powershell -NoLogo -NoProfile -NonInteractive -Command {
+  $testProfile = Join-Path $env:TEMP ('webcodex-observer-' + [guid]::NewGuid())
+  $env:APPDATA = Join-Path $testProfile 'Roaming'
+  $env:LOCALAPPDATA = Join-Path $testProfile 'Local'
+  New-Item -ItemType Directory -Path $env:APPDATA, $env:LOCALAPPDATA | Out-Null
+  cargo test --locked --profile dogfood --manifest-path apps/desktop/src-tauri/Cargo.toml --lib persistent_display
+  exit $LASTEXITCODE
+}
+if ($LASTEXITCODE -ne 0) { throw 'Desktop observation tests failed' }
+```
+
+Dogfood 时，在可比的空闲时间段对照 PowerShell 启动次数和事件日志记录增长，
+再验证显式刷新和真实服务状态变化。进程 I/O 写入计数还包含非磁盘 I/O，不能直接
+视为 SSD 的实际写入量。这项改动不会关闭 Windows Event Log、审计或 PowerShell 日志。
+
 ## 构建本地 WebCodex runtime
 
 Desktop debug build 默认会到当前仓库的 `target/dogfood` 找三个 binary。因此要从同一个

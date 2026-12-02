@@ -13,7 +13,7 @@ async fn real_control_plane_metadata_is_filtered_without_rejecting_the_request()
     // Field names observed during Linux dogfood; all values are synthetic.
     cmd["headers"] = json!({
         "x-openai-subject":["subject-context"], "x-openai-session":["window-context"],
-        "x-request-id":["ingress-request"], "accept":["text/event-stream"],
+        "x-webcodex-openai-tunnel":["1"], "x-request-id":["ingress-request"], "accept":["text/event-stream"],
         "mcp-protocol-version":["2026-07-28"], "mcp-method":["tools/call"], "mcp-name":["effect"],
         "x-origin-ingress-name":["ingress"], "x-forwarded-client-cert":["untrusted-proxy-identity"],
         "x-openai-pod-uid":["pod"], "x-datadog-trace-id":["trace"], "x-datadog-parent-id":["parent"],
@@ -45,6 +45,7 @@ async fn real_control_plane_metadata_is_filtered_without_rejecting_the_request()
         assert_eq!(request.headers[header], expected);
     }
     for ignored in [
+        "x-webcodex-openai-tunnel",
         "x-request-id",
         "x-origin-ingress-name",
         "x-forwarded-client-cert",

@@ -38,8 +38,25 @@ fn v043_database_opens_with_current_table_and_column_sets() {
         .unwrap()
         .execute_batch(include_str!("test_fixtures/database_v0_4_3.sql"))
         .unwrap();
+    rusqlite::Connection::open(&old)
+        .unwrap()
+        .execute_batch(
+            "
+        INSERT INTO users(id,username,created_at) VALUES('legacy-owner','owner',0);
+        INSERT INTO oauth_clients(id,client_id,client_secret_hash,name,owner_user_id,created_at)
+        VALUES('legacy-row','legacy-client','fixture','existing integration','legacy-owner',0);
+    ",
+        )
+        .unwrap();
     let before = columns(&old);
-    drop(Database::open(&old).unwrap());
+    let migrated = Database::open(&old).unwrap();
+    let client = migrated
+        .get_oauth_client_by_client_id("legacy-client")
+        .unwrap()
+        .unwrap();
+    assert!(client.dynamic_registration.is_none());
+    assert_eq!(client.owner_user_id.as_deref(), Some("legacy-owner"));
+    drop(migrated);
     drop(Database::open(&fresh).unwrap());
     let expected = columns(&fresh);
     assert_ne!(before, expected, "fixture must exercise schema migration");
@@ -429,6 +446,7 @@ fn purge_stale_auth_rows_removes_dead_material_keeps_live() {
     let client = OAuthClientRecord {
         id: "oc-1".to_string(),
         client_id: "wc_client_test".to_string(),
+        dynamic_registration: None,
         client_secret_hash: "secret-hash".to_string(),
         name: "test".to_string(),
         owner_user_id: Some("u-1".to_string()),
@@ -1082,6 +1100,7 @@ fn oauth_seed_client(db: &Database, user: &UserRecord, name: &str) -> (OAuthClie
     let record = OAuthClientRecord {
         id: uuid::Uuid::new_v4().to_string(),
         client_id,
+        dynamic_registration: None,
         client_secret_hash: oauth_fixture_hash(&plaintext_secret),
         name: name.to_string(),
         owner_user_id: Some(user.id.clone()),
@@ -1769,7 +1788,7 @@ fn consume_authorization_code_succeeds_once() {
 
     // First consume succeeds.
     let consumed = db
-        .consume_oauth_authorization_code_by_hash(&code_hash, now + 10)
+        .consume_oauth_authorization_code_by_hash(&code_hash, now + 10, None)
         .unwrap();
     let consumed = consumed.expect("first consume should succeed");
     assert_eq!(consumed.used_at, Some(now + 10));
@@ -1821,13 +1840,13 @@ fn consume_authorization_code_second_consume_returns_none() {
     let (_tmp, db, code_hash, _record, now) = seed_consumable_code();
 
     // First consume succeeds.
-    db.consume_oauth_authorization_code_by_hash(&code_hash, now + 10)
+    db.consume_oauth_authorization_code_by_hash(&code_hash, now + 10, None)
         .unwrap()
         .expect("first consume should succeed");
 
     // Second consume returns None.
     let result = db
-        .consume_oauth_authorization_code_by_hash(&code_hash, now + 20)
+        .consume_oauth_authorization_code_by_hash(&code_hash, now + 20, None)
         .unwrap();
     assert!(result.is_none(), "second consume should return None");
 }
@@ -1838,7 +1857,7 @@ fn consume_authorization_code_expired_returns_none() {
 
     // Consume after expiration returns None.
     let result = db
-        .consume_oauth_authorization_code_by_hash(&code_hash, now + 301)
+        .consume_oauth_authorization_code_by_hash(&code_hash, now + 301, None)
         .unwrap();
     assert!(result.is_none(), "expired code should return None");
 }
@@ -1851,7 +1870,7 @@ fn consume_authorization_code_revoked_returns_none() {
     db.revoke_oauth_authorization_code(&record.id, now + 5)
         .unwrap();
     let result = db
-        .consume_oauth_authorization_code_by_hash(&code_hash, now + 10)
+        .consume_oauth_authorization_code_by_hash(&code_hash, now + 10, None)
         .unwrap();
     assert!(result.is_none(), "revoked code should return None");
 }
@@ -1863,7 +1882,7 @@ fn consume_authorization_code_unknown_hash_returns_none() {
     let now = chrono::Utc::now().timestamp();
 
     let result = db
-        .consume_oauth_authorization_code_by_hash("nonexistent-hash", now)
+        .consume_oauth_authorization_code_by_hash("nonexistent-hash", now, None)
         .unwrap();
     assert!(result.is_none(), "unknown hash should return None");
 }
@@ -1933,7 +1952,7 @@ fn exchange_authorization_code_rejects_subject_mismatch_with_consumed_code() {
     };
 
     let err = db
-        .exchange_oauth_authorization_code_for_tokens(&code_hash, now + 10, &access, &refresh)
+        .exchange_oauth_authorization_code_for_tokens(None, &code_hash, now + 10, &access, &refresh)
         .expect_err("subject mismatch must abort exchange");
     assert!(err.to_string().contains("OAuth token subjects must match"));
     let conn = db.conn_for_tests();
@@ -2017,6 +2036,7 @@ fn rotate_refresh_token_rejects_subject_mismatch_with_old_refresh() {
 
     let err = db
         .rotate_oauth_refresh_token(
+            None,
             &old.token_hash,
             &client.client_id,
             now + 10,
@@ -2157,6 +2177,7 @@ fn last_used_at_updates_are_floored_to_one_write_per_window() {
     db.insert_oauth_client(&OAuthClientRecord {
         id: "oc-last".to_string(),
         client_id: "wc_client_last".to_string(),
+        dynamic_registration: None,
         client_secret_hash: "secret-hash".to_string(),
         name: "last".to_string(),
         owner_user_id: Some("u-last".to_string()),
@@ -2240,6 +2261,7 @@ fn batched_purge_is_bounded_per_table_and_never_touches_live_rows() {
     db.insert_oauth_client(&OAuthClientRecord {
         id: "oc-batch".to_string(),
         client_id: "wc_client_batch".to_string(),
+        dynamic_registration: None,
         client_secret_hash: "secret-hash".to_string(),
         name: "batch".to_string(),
         owner_user_id: Some("u-batch".to_string()),
@@ -2269,7 +2291,7 @@ fn batched_purge_is_bounded_per_table_and_never_touches_live_rows() {
             revoked_at,
             last_used_at: None,
         };
-    let api_key = |id: &str, hash: &str, revoked_at: Option<i64>| ApiKeyRecord {
+    let api_key = |id: &str, revoked_at: Option<i64>| ApiKeyRecord {
         id: id.to_string(),
         user_id: "u-batch".to_string(),
         name: id.to_string(),
@@ -2293,15 +2315,11 @@ fn batched_purge_is_bounded_per_table_and_never_touches_live_rows() {
         ))
         .unwrap();
     }
-    db.insert_api_key(&api_key("k-live", "hash-live", None), "hash-live")
+    db.insert_api_key(&api_key("k-live", None), "hash-live")
         .unwrap();
     for index in 0..2 {
         db.insert_api_key(
-            &api_key(
-                &format!("k-rev-{index}"),
-                &format!("hash-rev-{index}"),
-                Some(now - 1),
-            ),
+            &api_key(&format!("k-rev-{index}"), Some(now - 1)),
             &format!("hash-rev-{index}"),
         )
         .unwrap();

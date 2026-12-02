@@ -2718,6 +2718,15 @@ async fn observe_jobs_metrics_sum_utf8_bytes_of_returned_producer_output() {
 
 #[tokio::test]
 async fn attempt_scoped_shell_admits_and_settles_exact_public_job() {
+    attempt_scoped_execution_and_edit_receipts(false).await;
+}
+
+#[tokio::test]
+async fn attempt_scoped_edit_malformed_receipt_keeps_pin_across_reopen() {
+    attempt_scoped_execution_and_edit_receipts(true).await;
+}
+
+async fn attempt_scoped_execution_and_edit_receipts(unknown_edit: bool) {
     use crate::db::{NewAgentIdentity, NewAgentTask, NewAgentEndpoint};
     use crate::runner_protocol::ShellCommandExecutionState;
     use crate::tool_runtime::kernel::{ToolInvocationMetadata, ToolProtocolCapabilities};
@@ -2731,7 +2740,7 @@ async fn attempt_scoped_shell_admits_and_settles_exact_public_job() {
         shell: true, async_jobs: true, async_shell_jobs: true,
         structured_validation_argv: true, structured_process_argv: true,
         structured_script_payload: true, structured_script_python: true,
-        structured_execution_jobs: true, ..Default::default()
+        structured_execution_jobs: true, file_write: true, apply_file_write: true, ..Default::default()
     }).await;
     let auth = bootstrap_auth_context();
     let owner = super::super::communication::communication_principal(Some(&auth)).unwrap();
@@ -2787,6 +2796,12 @@ async fn attempt_scoped_shell_admits_and_settles_exact_public_job() {
             ToolInvocationMetadata::default(), ToolProtocolCapabilities::default(),
         )
     };
+    assert!(!db.project_requires_agent_task_scope(&project).unwrap());
+    let before_enrollment = scoped_call("edit_project_files",json!({
+        "project":project,"changes":[{"kind":"create","path":"early.txt","content":"early"}]
+    })).await.result.unwrap();
+    assert!(!before_enrollment.success,"{:?}",before_enrollment);
+    assert_eq!(before_enrollment.output["execution_state"],"not_started");
     assert!(!db.project_requires_agent_task_scope(&project).unwrap());
     // An ordinary legacy Job may predate enrollment. Do not create a scope
     // or dispatch a competing scoped Job while the Registry still tracks it.
@@ -2871,10 +2886,62 @@ async fn attempt_scoped_shell_admits_and_settles_exact_public_job() {
         assert!(receipts.iter().any(|r|r.snapshot.job_id==job_id && r.kind==tool));
     }
     assert!(db.project_requires_agent_task_scope(&project).unwrap());
+    let rejected_edit = scoped_call("edit_project_files",json!({
+        "project":project,"changes":[{"kind":"create","path":"conflict.txt","content":"conflict"}]
+    }));
+    let reject_response = async {
+        let request = wait_for_patch_agent_request(&runtime,client).await;
+        assert_eq!(handoff().unwrap_err().code(),"agent_task_operation_unresolved");
+        let stdout = json!({"error":"transaction rolled back","rollback_complete":true,
+            "changed":false,"state_changed":false}).to_string();
+        complete_patch_agent_request(&runtime,client,&request.request_id,0,&stdout,"").await;
+    };
+    let (rejected_edit, ()) = tokio::join!(rejected_edit,reject_response);
+    assert!(!rejected_edit.result.unwrap().success);
+    let edit_args = json!({"project":project,"changes":[{"kind":"create","path":"scoped.txt","content":"scoped"}]});
+    // Drive the actual canonical runtime concurrently with the simulated
+    // Runner, not a standalone settlement helper.
+    let edit = scoped_call("edit_project_files", edit_args);
+    let respond = async {
+        let request = wait_for_patch_agent_request(&runtime, client).await;
+        assert_eq!(request.kind,"file_apply_text_edits");
+        assert_eq!(handoff().unwrap_err().code(),"agent_task_operation_unresolved");
+        assert!(!call().await.result.unwrap().success);
+        let stdout = if unknown_edit {
+            "{not a transaction receipt".to_owned()
+        } else {
+            json!({"dry_run":false,"applied_count":1,"changed":true,"would_change":true,
+                "files":[{"index":0,"kind":"create","path":"scoped.txt","to_path":null,
+                    "old_sha256":null,"new_sha256":"b".repeat(64),"changed":true,"would_change":true,"edits":[]}],
+                "changed_paths":["scoped.txt"]}).to_string()
+        };
+        complete_patch_agent_request(&runtime,client,&request.request_id,0,&stdout,"").await;
+    };
+    let (edited, ()) = tokio::join!(edit,respond);
+    let edited = edited.result.unwrap();
+    if unknown_edit {
+        assert!(!edited.success,"{:?}",edited);
+        assert_eq!(edited.output["execution_state"],"outcome_unknown","{:?}",edited);
+        assert_eq!(handoff().unwrap_err().code(),"agent_task_operation_unresolved");
+        assert!(!call().await.result.unwrap().success);
+        drop(runtime);
+        drop(db);
+        let reopened = crate::Database::open(&temp.path().join("attempt-shell.db")).unwrap();
+        assert_eq!(reopened.handoff_agent_task_endpoint_continuation(
+            &owner,&task,&pin.attempt_id,&agent,&pin.attempt_fence,pin.attempt_controller_generation,
+        ).unwrap_err().code(),"agent_task_operation_unresolved");
+        return;
+    }
+    assert!(edited.success,"{:?}",edited);
     assert!(handoff().unwrap().state_changed);
     assert!(db.project_requires_agent_task_scope(&project).unwrap());
     let bypass = unscoped("run_shell",json!({"project":project,"command":"echo bypass after handoff"})).await.result.unwrap();
     assert_eq!(bypass.output["error_kind"], "agent_task_project_scope_required", "{:?}", bypass);
     let stale = call().await.result.unwrap();
     assert!(!stale.success, "old Attempt must not admit a new shell: {:?}", stale);
+    let stale_edit = scoped_call("edit_project_files",json!({
+        "project":project,"changes":[{"kind":"create","path":"stale.txt","content":"stale"}]
+    })).await.result.unwrap();
+    assert!(!stale_edit.success,"{:?}",stale_edit);
+    assert_eq!(stale_edit.output["execution_state"],"not_started");
 }

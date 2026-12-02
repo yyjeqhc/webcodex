@@ -5,12 +5,21 @@ use super::{sessions::SessionTransport, ToolCall, ToolResult, ToolRuntime};
 use crate::auth::AuthContext;
 
 impl ToolRuntime {
+    #[cfg(test)]
     pub(crate) async fn dispatch_file_tool(
         &self,
         call: ToolCall,
         transport: SessionTransport,
         project_resolution: Option<Result<ResolvedProject, ProjectResolverError>>,
         auth: Option<&AuthContext>,
+    ) -> ToolResult {
+        self.dispatch_file_tool_scoped(call, transport, project_resolution, auth, None).await
+    }
+
+    pub(crate) async fn dispatch_file_tool_scoped(
+        &self, call: ToolCall, transport: SessionTransport,
+        project_resolution: Option<Result<ResolvedProject, ProjectResolverError>>,
+        auth: Option<&AuthContext>, selector: Option<&str>,
     ) -> ToolResult {
         match call {
             ToolCall::DeleteProjectFiles {
@@ -374,7 +383,13 @@ impl ToolRuntime {
                 changes,
                 dry_run,
                 session_id: _,
-            } => self.apply_text_edits(project, changes, dry_run).await,
+            } => {
+                let scope = match self.attempt_job_scope(selector, None, auth) {
+                    Ok(scope) => scope,
+                    Err(result) => return result,
+                };
+                self.apply_text_edits_scoped(project, changes, dry_run, scope.as_ref()).await
+            },
             _ => unreachable!("non-file tool routed to file dispatcher"),
         }
     }

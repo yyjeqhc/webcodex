@@ -98,7 +98,16 @@ impl Database {
             attempt_ref_index,
             authorized_project_id,
             None,
+            false,
         )
+    }
+
+    /// Direct transactional edits require an already enrolled Project.
+    /// A synchronous reply can settle the pin; a lost reply cannot.
+    pub fn reserve_agent_task_edit_operation(
+        &self, principal: &CommunicationPrincipal, selector: u64, project: &str,
+    ) -> Result<AgentTaskOperationPin, CommunicationStoreError> {
+        self.reserve_agent_task_operation_inner(principal, selector, project, None, true)
     }
 
     /// The exact Job identity and pin are committed in the same transaction
@@ -131,6 +140,7 @@ impl Database {
             attempt_ref_index,
             authorized_project_id,
             Some(job),
+            false,
         )
     }
 
@@ -140,6 +150,7 @@ impl Database {
         attempt_ref_index: u64,
         authorized_project_id: &str,
         job: Option<AgentTaskOperationJob<'_>>,
+        require_enrollment: bool,
     ) -> Result<AgentTaskOperationPin, CommunicationStoreError> {
         // The immutable reference cannot retarget between lookup and validation.
         let record = self
@@ -198,6 +209,11 @@ impl Database {
                 "agent_task_project_scope_conflict",
                 "Project is enrolled to a different nonterminal Task",
             ));
+        }
+        if require_enrollment && enrollment.as_deref() != Some(record.task_id.as_str()) {
+            return Err(CommunicationStoreError::new(
+                "agent_task_project_scope_required",
+                "Direct scoped Edit requires prior receipt-backed Job enrollment"));
         }
         let occupied = transaction
             .query_row(

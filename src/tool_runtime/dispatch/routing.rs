@@ -352,7 +352,7 @@ impl AuthorizedDispatch<'_, '_> {
             | ToolCall::ArtifactUploadAbort { .. }
             | ToolCall::ApplyTextEdits { .. }) => {
                 runtime
-                    .dispatch_file_tool(call, transport, project_resolution, auth)
+                    .dispatch_file_tool_scoped(call, transport, project_resolution, auth, context.agent_task_attempt_ref.as_deref())
                     .await
             }
 

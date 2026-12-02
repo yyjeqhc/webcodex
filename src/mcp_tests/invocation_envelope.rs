@@ -358,7 +358,7 @@ fn invocation_envelope_attempt_ref_is_job_only_and_never_business_authority() {
     let parsed = parse_mcp_invocation_envelope("run_shell", &mut args, true).unwrap();
     assert_eq!(args,business);
     assert_eq!(parsed.metadata.agent_task_attempt_ref.as_deref(), Some("~ta42"));
-    for tool in ["run_process", "run_script"] {
+    for tool in ["run_process", "run_script", "edit_project_files"] {
         let mut args = json!({"_wc":{"attempt_ref":"~ta42"}});
         let parsed = parse_mcp_invocation_envelope(tool, &mut args, true).unwrap();
         assert_eq!(parsed.metadata.agent_task_attempt_ref.as_deref(), Some("~ta42"));

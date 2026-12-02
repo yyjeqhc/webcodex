@@ -1013,8 +1013,10 @@ state. Ordinary, unenrolled Projects retain the existing behavior.
 
 After normal authorization, the canonical Runtime rejects unscoped
 non-observation calls on enrolled Projects, including Shell and Edit.
-Only receipt-backed scoped Shell, Process and Script effects are admitted; other
-effectful tools fail closed rather than dispatching without a fence.
+Receipt-backed scoped Shell, Process and Script effects are admitted. Direct
+`edit_project_files` is admitted only after receipt-backed enrollment by
+the same Task. Other effectful tools fail closed rather than dispatching
+without a fence.
 A process-local shared admission lane orders enrollment and scoped calls
 against in-flight canonical effectful requests. It does not wait for a
 conflicting lane (including recursive/composite calls), and unrelated
@@ -1025,12 +1027,27 @@ The initial reservation enrolls the Project even if subsequent enqueue fails;
 the rejected reservation can be settled, but protection continues until
 Task terminal.
 
+#### Direct transactional Edit admission
+
+Direct `edit_project_files` accepts the same immutable Attempt selector
+on an already enrolled Project. After normal validation, revision binding
+and payload construction, it reserves the existing durable operation pin
+before enqueueing the canonical Runner file transaction. It uses the
+existing transaction-result decoder, not a second edit engine. An enqueue
+rejection, proven not-started result, validated success or verified complete
+rollback settles the exact pin. Malformed or contradictory result metadata,
+dispatched response loss, cancellation and unknown effects leave the pin
+unresolved across restart. The pin is deliberately not cleared by a timeout
+or by merely reading files. Unlike Job receipts, the synchronous file
+transaction response does not have an independently durable receipt that can
+reconcile an interrupted Server. That recovery path remains fail closed.
+
 This is not a universal writer exclusion boundary. Independently invoked
 Runner/HTTP operations, external writers, existing untracked effects, and
 specialized gateways without canonical Project resolution are not proven
 quiescent by these checks. Enrollment must not be used as a proof that
 previous effects stopped. Authenticated model-turn attribution and the
-remaining write/Job admission coverage, including direct Edit admission,
+remaining write/Job admission coverage and direct Edit restart reconciliation,
 are still required before automated takeover. Old reference rejection is
 not proof that an old model cannot read a newer reference. The watchdog
 remains diagnostic-only.

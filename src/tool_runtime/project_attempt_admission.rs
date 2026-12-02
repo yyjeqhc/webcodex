@@ -56,8 +56,45 @@ pub(crate) struct AttemptJobScope<'a> {
     selector: u64,
 }
 
-pub(crate) fn supports_attempt_job_tool(name: &str) -> bool {
-    matches!(name, "run_shell" | "run_process" | "run_script")
+pub(crate) fn supports_attempt_effect_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "run_shell" | "run_process" | "run_script" | "edit_project_files"
+    )
+}
+
+impl AttemptJobScope<'_> {
+    pub(crate) fn reserve_edit(
+        &self,
+        project: &str,
+    ) -> Result<webcodex_store::AgentTaskOperationPin, String> {
+        self.db
+            .reserve_agent_task_edit_operation(&self.principal, self.selector, project)
+            .map_err(|error| format!("{}: {}", error.code(), error.message()))
+    }
+
+    pub(crate) fn settle_edit(&self, pin: &webcodex_store::AgentTaskOperationPin) {
+        if let Err(error) = self.db.settle_verified_agent_task_operation(pin) {
+            tracing::warn!("scoped edit pin remains unresolved: {}", error.code());
+        }
+    }
+}
+
+/// Consume only canonical pre-projection transactional edit outcome facts.
+/// A missing or ambiguous receipt is never sufficient to release a writer.
+pub(crate) fn edit_effect_is_settled(result: &super::ToolResult) -> bool {
+    use super::execution_outcome::{ExecutionOutcomeFacts, ExecutionState};
+    match ExecutionOutcomeFacts::from_result(result).execution_state() {
+        Some(ExecutionState::NotStarted) => result.output["state_changed"].as_bool() == Some(false),
+        Some(ExecutionState::Completed) => {
+            if result.success {
+                result.output["state_changed"].is_boolean()
+            } else {
+                result.output["state_changed"].as_bool() == Some(false)
+            }
+        }
+        _ => false,
+    }
 }
 
 impl super::ToolRuntime {
@@ -192,6 +229,32 @@ pub(crate) fn scoped_job_continuation(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn edit_settlement_requires_canonical_conclusive_effect_facts() {
+        use crate::tool_runtime::ToolResult;
+        use serde_json::json;
+        for output in [
+            json!({"execution_state":"outcome_unknown","state_changed":false}),
+            json!({"execution_state":"completed"}),
+            json!({"execution_state":"not_started","state_changed":true}),
+            json!({"state_changed":false}),
+        ] {
+            assert!(!edit_effect_is_settled(&ToolResult::err_with_output(
+                "uncertain",
+                output
+            )));
+        }
+        assert!(edit_effect_is_settled(&ToolResult::err_with_output(
+            "rolled back",
+            json!({
+                "execution_state":"completed","state_changed":false
+            })
+        )));
+        assert!(edit_effect_is_settled(&ToolResult::ok(json!({
+            "execution_state":"completed","state_changed":true
+        }))));
+    }
+
     #[test]
     fn enrollment_and_ordinary_effects_cannot_enter_same_lane_concurrently() {
         let lanes = ProjectAttemptAdmissionLanes::default();

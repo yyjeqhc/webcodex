@@ -72,7 +72,7 @@ pub(super) fn mcp_invocation_envelope_supported_fields(tool: &str) -> Vec<&'stat
     {
         fields.push("compact_execution");
     }
-    if matches!(tool, "run_shell" | "run_process" | "run_script") || tool == ADAPTIVE_RUNTIME_GATEWAY_TOOL_NAME {
+    if matches!(tool, "run_shell" | "run_process" | "run_script" | "edit_project_files") || tool == ADAPTIVE_RUNTIME_GATEWAY_TOOL_NAME {
         fields.push("attempt_ref");
     }
     if stateless_window_reply_supported(Some(tool)) {

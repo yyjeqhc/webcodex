@@ -423,11 +423,19 @@ pub(super) fn compact_apply_text_edits_path_policy_rejection(
     result
 }
 impl ToolRuntime {
+    #[cfg(test)]
     pub(crate) async fn apply_text_edits(
         &self,
         project: String,
-        mut changes: Vec<ApplyFileChangeInput>,
+        changes: Vec<ApplyFileChangeInput>,
         dry_run: Option<bool>,
+    ) -> ToolResult {
+        self.apply_text_edits_scoped(project, changes, dry_run, None).await
+    }
+
+    pub(crate) async fn apply_text_edits_scoped(
+        &self, project: String, mut changes: Vec<ApplyFileChangeInput>, dry_run: Option<bool>,
+        scope: Option<&crate::tool_runtime::project_attempt_admission::AttemptJobScope<'_>>,
     ) -> ToolResult {
         if changes.is_empty() {
             return compact_apply_text_edits_preflight_rejection(
@@ -652,6 +660,13 @@ impl ToolRuntime {
             create_dirs: false,
             wait_timeout_secs: wait_timeout,
         };
+        let operation_pin = match scope {
+            Some(scope) => match scope.reserve_edit(&resolved.resolved_id) {
+                Ok(pin) => Some(pin),
+                Err(error) => return structured_edit_not_started_result("edit_project_files", error),
+            },
+            None => None,
+        };
         let enqueue_result = self
             .runner_registry
             .enqueue_project_file_mutation(
@@ -662,6 +677,12 @@ impl ToolRuntime {
                 "tool_runtime".to_string(),
             )
             .await;
+        // The canonical file queue returns Err only before dispatch.
+        if enqueue_result.is_err() {
+            if let (Some(scope), Some(pin)) = (scope, operation_pin.as_ref()) {
+                scope.settle_edit(pin);
+            }
+        }
         let (request_id, rx) = match enqueue_result {
             Ok(request) => request,
             Err(error)
@@ -761,7 +782,14 @@ impl ToolRuntime {
         .await
         {
             Ok(response) => response,
-            Err(result) => return result,
+            Err(result) => {
+                if crate::tool_runtime::project_attempt_admission::edit_effect_is_settled(&result) {
+                    if let (Some(scope), Some(pin)) = (scope, operation_pin.as_ref()) {
+                        scope.settle_edit(pin);
+                    }
+                }
+                return result;
+            }
         };
         let mut result = apply_text_edits_agent_stdout_result(
             &response.stdout.unwrap_or_default(),
@@ -770,6 +798,11 @@ impl ToolRuntime {
             &resolved.resolved_id,
             &changes,
         );
+        if crate::tool_runtime::project_attempt_admission::edit_effect_is_settled(&result) {
+            if let (Some(scope), Some(pin)) = (scope, operation_pin.as_ref()) {
+                scope.settle_edit(pin);
+            }
+        }
         if !result.success {
             return result;
         }

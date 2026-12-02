@@ -1319,7 +1319,7 @@ impl ToolRuntime {
                             goal.correlations.iter().find(|c| c.kind == GoalCorrelationKind::WorkflowSession),
                         ) {
                             if let Ok(Some(resolved)) = self.authorize_session_target(
-                                &session.reference_id, "goal_activity_observation", Some(auth),
+                                &session.reference_id, "goal_activity_observation", Some(project), Some(auth),
                             ).await {
                                 if resolved.resolved_id == project && self.exact_project_visible_to_auth(auth, project).await {
                                     let access = crate::runner_http::runner_access_from_auth(Some(auth));

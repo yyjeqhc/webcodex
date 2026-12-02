@@ -48,6 +48,7 @@ Testing guidance: [`docs/TESTING.md`](docs/TESTING.md).
 
 ## 4. Git, deployment, and release authority
 
+- For the owner-directed local WebCodex maintenance installation at `/Users/mini/installed/easymdd/webcodex-runtime-tune`, use the original checkout on `main` as the sole active integration and maintenance branch. Coordinate overlapping changes there; do not start new long-lived fix branches or build/deploy from detached or archival worktrees. Preserve `archive/20261202/*` for historical recovery, not ongoing development. Inspect and migrate any needed legacy changes against current `main` before deleting their archive references. This local workflow does not authorize pushing to upstream.
 - Push, publish, tag, release, deploy, restart services, or otherwise mutate external systems only when the user explicitly authorizes that action and target.
 - Honor existing explicit authorization for the same action and target; do not ask again at each step. Runtime authority mode does not itself authorize repository publication or deployment.
 - Do not force-push, move published tags, overwrite releases, or rewrite published history without explicit authorization naming that operation and target. Failed pre-publication tag recovery is allowed only through the documented guarded reclaim path.

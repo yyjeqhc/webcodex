@@ -132,6 +132,11 @@ fn model_workflow_preferences_fit_workflow_schema_and_keep_goal_rules_optional()
                 .as_str()
                 .unwrap()
                 .contains("never retry an uncertain prior effect"));
+            let closeout = details["closeout"].as_str().unwrap();
+            for required in ["Before final reply", "MUST finish Jobs", "checkpoint_goal with handoff_attempt_ref",
+                "Ordinary checkpoint is not handoff", "report exact blocker"] {
+                assert!(closeout.contains(required), "missing closeout requirement: {required}");
+            }
             assert!(serde_json::to_vec(&details).unwrap().len() < 4096);
         }
     }

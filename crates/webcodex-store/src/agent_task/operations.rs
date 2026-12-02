@@ -1140,7 +1140,7 @@ impl Database {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(store_error)?;
         let result = Self::handoff_agent_task_endpoint_in_transaction(
-            &transaction, principal, authority, now,
+            &transaction, principal, authority, now, false,
         )?;
         transaction.commit().map_err(store_error)?;
         Ok(result)
@@ -1152,6 +1152,7 @@ impl Database {
         principal: &CommunicationPrincipal,
         authority: AttemptAuthority<'_>,
         now: i64,
+        atomic_goal_checkpoint: bool,
     ) -> Result<AgentTaskEndpointExecutionMutation, CommunicationStoreError> {
         const OP: &str = "handoff_agent_task_endpoint_continuation";
         let task_id = authority.task_id;
@@ -1206,6 +1207,26 @@ impl Database {
                 "agent_task_handoff_pinned_endpoint",
                 "A pinned Workbench continuation cannot widen its carrier authority through handoff",
             ));
+        }
+        // A Goal controller must yield through its atomic checkpoint. Keep
+        // standalone Task handoff and exact predecessor replay unchanged.
+        if !atomic_goal_checkpoint {
+            let controlled_goal: bool = transaction.query_row(
+                "SELECT EXISTS (
+                    SELECT 1 FROM wc_goals g JOIN wc_goal_correlations c ON c.goal_id = g.goal_id
+                    WHERE g.owner_principal_kind = ?1 AND g.owner_principal_digest = ?2
+                    AND g.lifecycle = 'active' AND g.controller_agent_id = ?3
+                    AND c.kind = 'agent_task' AND c.reference_id = ?4
+                )",
+                params![principal.kind, principal.digest, authority.assignee_agent_id, task_id],
+                |row| row.get(0),
+            ).map_err(store_error)?;
+            if controlled_goal {
+                return Err(CommunicationStoreError::new(
+                    "goal_handoff_checkpoint_required",
+                    "Active Goal controller must use checkpoint_goal with the exact handoff_attempt_ref",
+                ));
+            }
         }
         // Revoke the predecessor lease, without terminalizing the durable Task.
         // The same transaction creates the successor and its pending Wake.

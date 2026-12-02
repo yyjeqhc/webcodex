@@ -2050,7 +2050,7 @@ pub enum ToolCall {
         #[serde(default)]
         #[schemars(regex(pattern = "^[A-Za-z0-9_-]{1,32}$"))]
         current_step_id: Option<String>,
-        /// Exact consumed Attempt selector. Set only on the final checkpoint after all Jobs and uncertain effects are reconciled. Queues one successor atomically; stop old-turn work after success.
+        /// Exact consumed Attempt selector from read_agent_task. Mandatory on the final checkpoint of every unfinished Goal turn after Jobs finish and effects are reconciled. Omit for intermediate checkpoints. Require success before final reply; stop old work after yield.
         #[serde(default)]
         #[schemars(regex(pattern = "^~ta[1-9][0-9]{0,18}$"))]
         handoff_attempt_ref: Option<String>,
@@ -2369,9 +2369,9 @@ pub enum ToolCall {
         #[schemars(range(min = 1))]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         attempt_controller_generation: Option<i64>,
-        /// Explicitly yield a consumed unpinned Endpoint Attempt after external work
-        /// is finished and its Goal checkpoint is saved. Revoke it and queue its
-        /// sole successor atomically. Exact replay returns that Wake.
+        /// Yield a standalone consumed unpinned Endpoint Attempt after external work
+        /// finishes. Active Goal controller Tasks must instead use checkpoint_goal
+        /// with handoff_attempt_ref. Exact replay returns the original successor.
         /// Omitted/false retains ordinary start/replay behavior.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         handoff: Option<bool>,

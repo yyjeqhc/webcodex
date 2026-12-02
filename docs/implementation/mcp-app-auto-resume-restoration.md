@@ -82,8 +82,17 @@ The c37c6810 production run observed three completed real turns (Attempts
 10–12), then an unconsumed dispatch and automatic successor Endpoint and
 Attempts. Nine uninterrupted rounds and failure-to-consume recovery are
 not established. The v30 candidate also rearms the bounded restart-rebind budget only after a separately verified healthy heartbeat, and resets the per-binding attempt budget when process-local binding is lost. Repeated restart tests are not proof of Host turn creation; treat v30 as a candidate until actual consumption.
-The final `checkpoint_goal` can now include the exact
-`handoff_attempt_ref` after all Jobs finish and uncertain effects are reconciled.
+Every unfinished Goal turn with an exact consumed controller Attempt MUST end
+with successful final `checkpoint_goal(handoff_attempt_ref=...)`, after all Jobs
+finish and uncertain effects are reconciled. Obtain the exact current Attempt
+selector from `read_agent_task` and revision from `get_goal`; never substitute an
+ordinary checkpoint, report, Git commit, or test result for this mandatory yield.
+If it fails, reconcile the exact result or report the blocker, not successful
+handoff. A manual turn without a consumed Attempt must establish authorized
+continuation or report that authority gap.
+The store rejects standalone new handoff for a Task correlated to an active Goal
+controlled by its assignee (`goal_handoff_checkpoint_required`); non-Goal Task
+handoff and inert exact replay remain supported.
 The Server reauthorizes the Task Project and Goal controller correlation, then
 commits the checkpoint, predecessor fence revocation, sole successor Attempt,
 and pending Wake in the same SQLite transaction. Ordinary checkpoints omit

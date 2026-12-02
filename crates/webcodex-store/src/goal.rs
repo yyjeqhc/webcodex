@@ -1010,7 +1010,7 @@ impl Database {
                 &handoff.attempt_fence, handoff.attempt_controller_generation,
             ).map_err(|e| GoalStoreError::new(e.code(), e.message()))?;
             let successor = Self::handoff_agent_task_endpoint_in_transaction(
-                &transaction, principal, authority, now,
+                &transaction, principal, authority, now, true,
             ).map_err(|e| GoalStoreError::new(e.code(), e.message()))?;
             if successor.replayed {
                 return Err(GoalStoreError::new("goal_handoff_stale", "This predecessor has already yielded"));

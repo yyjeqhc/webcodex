@@ -3333,9 +3333,10 @@ fn endpoint_continuation_start_is_endpoint_independent_replay_safe_and_payload_f
         "still current",
         "same assignee/fence/generation",
         "complete_agent_task_attempt",
-        "start_agent_task_endpoint_continuation",
-        "checkpoint_goal(handoff_attempt_ref=attempt_ref)",
-        "handoff=true",
+        "before final reply MUST",
+        "checkpoint_goal(handoff_attempt_ref=attempt_ref from read_agent_task)",
+        "Require successful atomic handoff",
+        "No final reply instead of handoff",
         "heartbeat_agent_task_attempt",
         "active-turn proof",
     ] {
@@ -3733,6 +3734,18 @@ fn final_goal_checkpoint_atomically_yields_and_replays_after_reopen() {
     assert_eq!(db.read_goal(&owner, &goal).unwrap().summary.revision, revision);
     db.consume_agent_wake(&owner, &fixture.assignee, &fixture.endpoint_id,
         fixture.endpoint_controller_generation, &fixture.wake_id, &fixture.consume_token).unwrap();
+    // A controller cannot yield separately and bypass the mandatory atomic
+    // checkpoint, even with a valid consumed Attempt and live fence.
+    let bypass = db.handoff_agent_task_endpoint_continuation(
+        &owner, &fixture.task_id, &fixture.task_attempt_id, &fixture.assignee,
+        &fixture.task_attempt_fence, fixture.task_attempt_controller_generation,
+    ).unwrap_err();
+    assert_eq!(bypass.code(), "goal_handoff_checkpoint_required");
+    assert_eq!(db.read_goal(&owner, &goal).unwrap().summary.revision, revision);
+    assert_eq!(db.read_agent_task(&owner, &fixture.task_id).unwrap().summary.latest_attempt.unwrap().attempt_id,
+        fixture.task_attempt_id);
+    assert_eq!(db.conn_for_tests().query_row("SELECT count(*) FROM wc_agent_task_attempts WHERE task_id=?1",
+        [&fixture.task_id], |r| r.get::<_, i64>(0)).unwrap(), 1);
     let foreign_goal = db.create_goal(&owner, NewGoal {
         title: "Unrelated".into(), objective: "Not this task".into(),
         controller_agent_id: Some(fixture.assignee.clone()), completion_conditions: vec![], steps: vec![],

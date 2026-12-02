@@ -135,7 +135,6 @@ pub struct ToolRuntime {
     /// independent runtimes and restarts start with empty caches.
     pub(super) presentation: Arc<super::presentation::PresentationRuntime>,
     pub(crate) validation_sources: Arc<super::validation_source::ValidationSourceRegistry>,
-    pub(crate) project_attempt_admission: Arc<super::project_attempt_admission::ProjectAttemptAdmissionLanes>,
     /// Process-local Project mutation serialization used only by orchestration
     /// frontends. Direct first-class mutations deliberately bypass this registry.
     #[cfg(feature = "experimental-code-mode")]
@@ -248,7 +247,6 @@ impl ToolRuntime {
                 super::coding_task::DEFAULT_REPOSITORY_OVERVIEW_PROBE_TIMEOUT,
             reads: Arc::default(),
             presentation: Arc::default(),
-            project_attempt_admission: Arc::default(),
             validation_sources: Arc::new(
                 super::validation_source::ValidationSourceRegistry::default(),
             ),

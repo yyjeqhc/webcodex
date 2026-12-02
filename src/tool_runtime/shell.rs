@@ -349,7 +349,6 @@ impl ToolRuntime {
             None,
             None,
             None,
-            None,
         )
         .await
     }
@@ -368,12 +367,7 @@ impl ToolRuntime {
         ssh_resource: Option<&str>,
         session_id: Option<&str>,
         auth: Option<&AuthContext>,
-        agent_task_attempt_ref: Option<&str>,
     ) -> ToolResult {
-        let scoped = match self.attempt_job_scope(agent_task_attempt_ref, ssh_resource, auth) {
-            Ok(scope) => scope,
-            Err(result) => return result,
-        };
         if login && (shell != Some(ExecutionShell::Bash) || ssh_resource.is_some()) {
             return process_tool_failure_result(
                 "run_shell login=true requires local shell=bash".to_string(),
@@ -529,7 +523,7 @@ impl ToolRuntime {
             }
             _ => command.clone(),
         };
-        let handoff_requested = ssh_resource.is_none() && (timeout > budget.sync_wait_secs || scoped.is_some());
+        let handoff_requested = ssh_resource.is_none() && timeout > budget.sync_wait_secs;
         let async_handoff_available = if handoff_requested {
             let features = match self
                 .runner_registry
@@ -590,13 +584,10 @@ impl ToolRuntime {
             );
             return result;
         }
-        if scoped.is_some() && !async_handoff_available {
-            return process_tool_failure_result(
-                "Attempt-scoped shell requires durable Runner Job support; command not started",
-                "capability_unavailable", ShellCommandExecutionState::NotStarted);
-        }
         if async_handoff_available {
-            let job = self.start_attempt_capable_job(
+            let job = self
+                .runner_registry
+                .start_job(
                     JobStartRequest {
                         client_id: client_id.clone(),
                         cwd: effective_cwd.clone(),
@@ -618,8 +609,9 @@ impl ToolRuntime {
                         },
                         codex: None,
                     },
-                    auth,
-                    scoped.as_ref(),
+                    "tool_runtime".to_string(),
+                    crate::runner_http::runner_access_from_auth(auth).as_ref(),
+                    None,
                 )
                 .await;
             let job = match job {
@@ -646,14 +638,6 @@ impl ToolRuntime {
                     return result;
                 }
             };
-            if scoped.is_some() {
-                let mut result = super::project_attempt_admission::scoped_job_continuation(
-                    job, budget, &command_summary, declared_purpose);
-                add_timeout_cap_notice(&mut result, timeout_notice);
-                decorate_execution_output(&mut result.output, declared_purpose,
-                    &command_summary, &resolved_cwd, actual_shell, "agent");
-                return result;
-            }
             let mut result = match await_structured_job_result(
                 self.runner_registry.clone(),
                 job.job_id,

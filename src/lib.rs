@@ -853,7 +853,7 @@ explicitly allow remote shared-key auth."
                         if seen.insert(key, state) == Some(state) { continue; }
                         use webcodex_store::ExecutionProgressState::*;
                         match state {
-                            NoObservedStart | NoRecentExecutionEvidence | CheckpointOverdue => {
+                            WakeUnconsumed | AttemptExpired | NoObservedStart | NoRecentExecutionEvidence | CheckpointOverdue => {
                                 tracing::warn!(goal_id = %row.goal_id, task_id = %row.task_id,
                                     attempt_id = %row.attempt_id, state = ?state,
                                     "Execution progress watchdog: correlated evidence overdue; recovery authority not established");

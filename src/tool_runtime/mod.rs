@@ -6,8 +6,7 @@
 mod acceptance_evidence;
 pub mod activity;
 pub(crate) mod admin_dashboard;
-pub(crate) mod agent_task;
-mod project_attempt_admission;
+mod agent_task;
 mod agent_wait;
 mod artifact_transfer;
 mod browser_tools;

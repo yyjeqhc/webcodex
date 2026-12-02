@@ -347,6 +347,10 @@ test("Goal continuity refreshes on the same authoritative revision without equat
 test("Execution evidence is independent of consumed Wake and updates without a Goal revision", async () => {
   const view = app("mcp_goal_plan_app.html");
   await view.initialize();
+  view.toolResult({ goal_plan: {...plan, execution_progress: "wake_unconsumed"} });
+  assert.equal(view.nodes["execution-progress"].textContent, "Wake not consumed · recover Host");
+  view.toolResult({ goal_plan: {...plan, execution_progress: "attempt_expired"} });
+  assert.equal(view.nodes["execution-progress"].textContent, "Attempt expired · inspect and resume");
   view.toolResult({ goal_plan: {...plan, execution_progress: "no_observed_start"} });
   assert.equal(view.nodes["execution-progress"].textContent, "No observed execution start");
   await view.fireTimers(12000);

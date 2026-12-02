@@ -11,7 +11,6 @@ impl ToolRuntime {
         validation_assertion_name: Option<&str>,
         project_resolution: Option<Result<ResolvedProject, ProjectResolverError>>,
         structured_handoff_max_secs: Option<u64>,
-        agent_task_attempt_ref: Option<&str>,
     ) -> ToolResult {
         match call {
             ToolCall::JobWriteInput {
@@ -69,7 +68,7 @@ impl ToolRuntime {
             | ToolCall::RunDetachedProcess { .. }
             | ToolCall::RunScript { .. }
             | ToolCall::RunShell { .. }) => {
-                self.dispatch_shell_tool(call, ssh_resource, validation_assertion_name, auth, agent_task_attempt_ref)
+                self.dispatch_shell_tool(call, ssh_resource, validation_assertion_name, auth)
                     .await
             }
 

@@ -62,8 +62,6 @@ fn capability_classification_keeps_environment_dependent_features_registration_r
         RunnerFeature::StructuredScriptTypescript,
         RunnerFeature::ApplyTextEditLineScope,
         RunnerFeature::ApplyTextEditRange,
-        RunnerFeature::DurableEditReceiptOutbox,
-        RunnerFeature::DurableEditReceiptRecovery,
         RunnerFeature::ApplyTextEditExpectedMatchCount,
         RunnerFeature::ApplyTextEditLocalGuardWithoutSha,
         RunnerFeature::ApplyPatchMatchMetadata,

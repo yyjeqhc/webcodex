@@ -248,64 +248,51 @@ pub(crate) async fn await_structured_job_result(
             execution_state,
             command_started,
         } => {
-            Ok(continued_structured_job_result(observation, execution_state,
-                command_started, budget, summary, purpose))
+            let detected_summary = super::jobs::detected_job_summary_with_activity(
+                Some(summary),
+                Some(purpose.as_str()),
+                &observation.job.status,
+                observation.job.exit_code.map(i64::from),
+                &observation.stdout_tail,
+                &observation.stderr_tail,
+                observation.stdout_truncated || observation.stderr_truncated,
+                observation.job.activity.as_ref(),
+            );
+            let continuation = super::jobs::observe_job_continuation(
+                &observation.job.job_id,
+                observation.job.observation_token.as_deref(),
+            );
+            Ok(ToolResult::ok(json!({
+                "execution_state": execution_state,
+                "command_started": command_started,
+                "command_completed": false,
+                "command_ok": false,
+                "exit_code": null,
+                "failure_kind": null,
+                "tool_failure": false,
+                "promoted_to_job": true,
+                "terminal": false,
+                "job_id": observation.job.job_id,
+                "job_status": observation.job.status,
+                "observation_token": observation.job.observation_token,
+                "continuation_semantics": super::jobs::job_observation_continuation_semantics(),
+                "activity": observation.job.activity,
+                "effective_timeout_secs": budget.effective_timeout_secs,
+                "sync_wait_secs": budget.sync_wait_secs,
+                "async_handoff_available": true,
+                "stdout_tail": observation.stdout_tail,
+                "stderr_tail": observation.stderr_tail,
+                "stdout_lines": observation.stdout_lines,
+                "stderr_lines": observation.stderr_lines,
+                "stdout_truncated": observation.stdout_truncated,
+                "stderr_truncated": observation.stderr_truncated,
+                "detected_summary": detected_summary,
+                "continuation": continuation,
+            })))
         }
     };
     handoff.disarm();
     result
-}
-
-/// Shared projection for an already admitted Job; no execution or replay.
-pub(crate) fn continued_structured_job_result(
-    observation: StructuredJobObservation,
-    execution_state: &'static str,
-    command_started: bool,
-    budget: StructuredExecutionBudget,
-    summary: &str,
-    purpose: ExecutionPurpose,
-) -> ToolResult {
-    let detected_summary = super::jobs::detected_job_summary_with_activity(
-        Some(summary),
-        Some(purpose.as_str()),
-        &observation.job.status,
-        observation.job.exit_code.map(i64::from),
-        &observation.stdout_tail,
-        &observation.stderr_tail,
-        observation.stdout_truncated || observation.stderr_truncated,
-        observation.job.activity.as_ref(),
-    );
-    let continuation = super::jobs::observe_job_continuation(
-        &observation.job.job_id,
-        observation.job.observation_token.as_deref(),
-    );
-    ToolResult::ok(json!({
-        "execution_state": execution_state,
-        "command_started": command_started,
-        "command_completed": false,
-        "command_ok": false,
-        "exit_code": null,
-        "failure_kind": null,
-        "tool_failure": false,
-        "promoted_to_job": true,
-        "terminal": false,
-        "job_id": observation.job.job_id,
-        "job_status": observation.job.status,
-        "observation_token": observation.job.observation_token,
-        "continuation_semantics": super::jobs::job_observation_continuation_semantics(),
-        "activity": observation.job.activity,
-        "effective_timeout_secs": budget.effective_timeout_secs,
-        "sync_wait_secs": budget.sync_wait_secs,
-        "async_handoff_available": true,
-        "stdout_tail": observation.stdout_tail,
-        "stderr_tail": observation.stderr_tail,
-        "stdout_lines": observation.stdout_lines,
-        "stderr_lines": observation.stderr_lines,
-        "stdout_truncated": observation.stdout_truncated,
-        "stderr_truncated": observation.stderr_truncated,
-        "detected_summary": detected_summary,
-        "continuation": continuation,
-    }))
 }
 
 /// Entry-specific diagnostic wording; it never selects lifecycle or retry state.

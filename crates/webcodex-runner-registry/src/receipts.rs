@@ -18,9 +18,6 @@ pub trait JobReceiptStore: std::fmt::Debug + Send + Sync {
     fn upsert(&self, receipt: &RetainedJobReceipt) -> Result<(), String>;
     fn load(&self, now: i64) -> Result<Vec<RetainedJobReceipt>, String>;
     fn prune(&self, now: i64) -> Result<(), String>;
-    fn mark_edit_dispatch(&self, _request: &str, _client: &str, _instance: &str, _partition: &str) -> Result<(),String> { Err("Scoped Edit receipt storage unavailable".into()) }
-    fn record_edit_result(&self, _payload: &webcodex_core::runner_protocol::RunnerResultPayload, _partition: &str) -> Result<bool,String> { Ok(false) }
-
 }
 
 /// Sparse authoritative terminal fact emitted only after the canonical registry
@@ -61,16 +58,6 @@ pub trait JobTerminalEventSink: std::fmt::Debug + Send + Sync {
     fn record_terminal_event(&self, event: &JobTerminalEvent) -> Result<(), String>;
 }
 
-pub(crate) fn edit_receipt_partition(runner: &crate::state::RunnerRecord) -> String {
-    let (kind, group) = match &runner.auth_group {
-        Some(crate::RunnerAccessGroup::SharedKey(id)) => ("shared_key",Some(id.as_str())),
-        Some(crate::RunnerAccessGroup::ProjectGrant(id)) => ("project_grant",Some(id.as_str())),
-        Some(crate::RunnerAccessGroup::OpenAnonymous) => ("open_anonymous",None),
-        None => ("managed",None),
-    };
-    serde_json::json!([kind,group,runner.owner.as_deref()]).to_string()
-}
-
 pub(crate) type ReceiptCandidates = Arc<Mutex<HashSet<String>>>;
 pub(crate) type TerminalEventCandidates = Arc<Mutex<HashSet<String>>>;
 
@@ -106,13 +93,6 @@ impl ReceiptRegistryState {
 
     pub(crate) fn has_receipt_store(&self) -> bool {
         self.store.is_some()
-    }
-
-    pub(crate) fn mark_edit_dispatch(&self, request: &str, client: &str, instance: &str, partition: &str) -> Result<(),String> {
-        self.store.as_ref().map_or(Err("Scoped Edit receipt storage unavailable".into()),|store|store.mark_edit_dispatch(request,client,instance,partition))
-    }
-    pub(crate) fn record_edit_result(&self,payload: &webcodex_core::runner_protocol::RunnerResultPayload,partition:&str) -> Result<bool,String> {
-        self.store.as_ref().map_or(Ok(false),|store|store.record_edit_result(payload,partition))
     }
 
     pub(crate) fn capture_candidates(&self) -> Option<ReceiptCandidates> {

@@ -390,19 +390,6 @@ runner_capabilities! {
         #[serde(default, skip_serializing_if = "is_false")]
         pub apply_text_edit_range: bool = false;
     }
-    /// Durable scoped Edit result delivery with an HTTP commit acknowledgment.
-    DurableEditReceiptOutbox => RUNNER_CAPABILITY_DURABLE_EDIT_RECEIPT_OUTBOX("durable_edit_receipt_outbox"),
-    v2_baseline = false {
-        #[serde(default, skip_serializing_if = "is_false")]
-        pub durable_edit_receipt_outbox: bool = false;
-    }
-    /// Explicit recovery of a retained scoped Edit receipt by a replacement
-    /// Runner, using stable authenticated client identity.
-    DurableEditReceiptRecovery => RUNNER_CAPABILITY_DURABLE_EDIT_RECEIPT_RECOVERY("durable_edit_receipt_recovery"),
-    v2_baseline = false {
-        #[serde(default, skip_serializing_if = "is_false")]
-        pub durable_edit_receipt_recovery: bool = false;
-    }
     /// Runner enforces explicit bounded all-match cardinality against one original
     /// source snapshot. Missing on older Runners is false; never inferred.
     ApplyTextEditExpectedMatchCount => RUNNER_CAPABILITY_APPLY_TEXT_EDIT_EXPECTED_MATCH_COUNT("apply_text_edit_expected_match_count"),
@@ -2494,9 +2481,6 @@ pub enum ShellCommandExecutionState {
     Completed,
 }
 
-/// Reserved server-owned request attribution for negotiated durable scoped Edit.
-pub const SCOPED_EDIT_RECEIPT_REQUESTED_BY: &str = "agent_task_scoped_edit_receipt_v1";
-
 /// Transport payload for synchronous Runner results. Flattening preserves the
 /// existing HTTP/WebSocket/QUIC JSON shape and adds only optional shell-command
 /// lifecycle evidence.
@@ -2530,14 +2514,6 @@ impl From<RunnerResultRequest> for RunnerResultPayload {
             coding_agent: None,
         }
     }
-}
-
-/// Only the HTTP result endpoint accepts this closed recovery envelope.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RunnerRecoveredEditReceipt {
-    pub recovering_runner_instance_id: String,
-    pub receipt: RunnerResultPayload,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -2985,8 +2961,6 @@ mod envelope_tests {
                 apply_text_edit_local_guard_without_sha: false,
                 apply_text_edit_line_scope: false,
                 apply_text_edit_range: false,
-                durable_edit_receipt_outbox: false,
-                durable_edit_receipt_recovery: false,
                 apply_file_write: false,
                 apply_text_edit_expected_match_count: false,
                 apply_patch: false,

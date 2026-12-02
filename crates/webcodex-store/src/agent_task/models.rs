@@ -470,13 +470,11 @@ struct StoredTask {
     latest_attempt: Option<StoredAttempt>,
     latest_coding_run: Option<AgentTaskCodingRunBindingRecord>,
     latest_endpoint_execution: Option<AgentTaskEndpointExecutionRecord>,
-    unresolved_operation: bool,
 }
 
 impl StoredTask {
     fn effective_state(&self, now: i64) -> AgentTaskState {
         if self.stored_state == AgentTaskState::Active
-            && !self.unresolved_operation
             && self.latest_attempt.as_ref().is_some_and(|attempt| {
                 attempt.effective_state(now) == AgentTaskAttemptState::Expired
             })
@@ -501,9 +499,7 @@ impl StoredTask {
                         | AgentTaskAttemptState::Expired
                 )
             });
-            if self.unresolved_operation {
-                AgentTaskExecutionStatus::OutcomeUnknown
-            } else if attempt_terminal {
+            if attempt_terminal {
                 AgentTaskExecutionStatus::Terminal
             } else {
                 execution.execution_status()
@@ -538,14 +534,11 @@ impl StoredTask {
                 .as_ref()
                 .map(AgentTaskCodingRunBindingRecord::execution_status)
                 .or(endpoint_execution_status),
-            recovery_kind: if self.unresolved_operation {
-                AgentTaskExecutionRecoveryKind::Reconcile
-            } else {
-                self.latest_coding_run
-                    .as_ref()
-                    .map(AgentTaskCodingRunBindingRecord::recovery_kind)
-                    .unwrap_or(AgentTaskExecutionRecoveryKind::None)
-            },
+            recovery_kind: self
+                .latest_coding_run
+                .as_ref()
+                .map(AgentTaskCodingRunBindingRecord::recovery_kind)
+                .unwrap_or(AgentTaskExecutionRecoveryKind::None),
         }
     }
 

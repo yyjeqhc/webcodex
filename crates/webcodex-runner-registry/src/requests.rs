@@ -967,16 +967,6 @@ impl RunnerRegistry {
         expected_runner_instance_id: &str,
         requested_by: String,
     ) -> Result<(String, oneshot::Receiver<ShellRunResponse>), String> {
-        self.enqueue_project_file_mutation_with_admission(body,expected_project_id,expected_project_cwd,
-            expected_runner_instance_id,requested_by,None).await
-    }
-
-    /// Internal hook binds the allocated request identity before enqueue.
-    pub async fn enqueue_project_file_mutation_with_admission(
-        &self, body: ShellFileOpRequest, expected_project_id: &str, expected_project_cwd: &str,
-        expected_runner_instance_id: &str, requested_by: String,
-        admission: Option<&mut (dyn FnMut(&str,&str,&str,&str) -> Result<(),String> + Send)>,
-    ) -> Result<(String,oneshot::Receiver<ShellRunResponse>),String> {
         validate_file_request(&body)?;
         if !matches!(body.op.as_str(), "write_project_file" | "apply_text_edits") {
             return Err(format!(
@@ -994,9 +984,6 @@ impl RunnerRegistry {
         let requirements = apply_text_edits_capability_requirements(&body);
         let request_id = next_request_id();
         let (tx, rx) = oneshot::channel();
-        let requested_by = if admission.is_some() {
-            webcodex_core::runner_protocol::SCOPED_EDIT_RECEIPT_REQUESTED_BY.to_owned()
-        } else { requested_by };
         let request = encode_file_operation(&request_id, &body, requested_by)?;
         let mut inner = self.inner.lock().await;
         self.prune_expired_shared_key_runners_locked(&mut inner, now_ts());
@@ -1089,16 +1076,6 @@ impl RunnerRegistry {
                 "capability_unavailable: runner {} does not support {RUNNER_CAPABILITY_APPLY_TEXT_EDIT_LOCAL_GUARD_WITHOUT_SHA}",
                 body.client_id
             ));
-        }
-        if let Some(admit) = admission {
-            if !current.runner_features.supports(RunnerFeature::DurableEditReceiptOutbox) {
-                return Err("capability_unavailable: scoped Edit requires durable_edit_receipt_outbox".into());
-            }
-            if body.op != "apply_text_edits" || !self.inner.has_receipt_store() {
-                return Err("Scoped Edit requires durable receipt storage".into());
-            }
-            admit(&request_id,&body.client_id,expected_runner_instance_id,
-                &super::receipts::edit_receipt_partition(current))?;
         }
         let fence = PendingDispatchFence::Project(ProjectDispatchFence {
             owner: current.owner.clone(),

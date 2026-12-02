@@ -269,7 +269,7 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
     }
     if (!validActivity(value.activity)) return null;
     if (!validContinuity(value.continuity)) return null;
-    if (value.execution_progress !== undefined && !["awaiting_evidence", "no_observed_start", "recent_execution_evidence", "no_recent_execution_evidence", "checkpoint_overdue", "evidence_coverage_unknown", "active_project_jobs"].includes(value.execution_progress)) return null;
+    if (value.execution_progress !== undefined && !["awaiting_host", "wake_unconsumed", "attempt_expired", "awaiting_evidence", "no_observed_start", "recent_execution_evidence", "no_recent_execution_evidence", "checkpoint_overdue", "evidence_coverage_unknown", "active_project_jobs"].includes(value.execution_progress)) return null;
     if (value.lifecycle === "active" && value.activity.state === "not_applicable") return null;
     if (value.lifecycle !== "active" && value.activity.state !== "not_applicable") return null;
     if (value.lifecycle === "active" && value.continuity.state === "not_applicable") return null;
@@ -405,6 +405,9 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
     renderActivity(plan.activity);
     renderContinuity(plan.continuity);
     el("execution-progress").textContent = ({
+      awaiting_host: "Waiting for Host",
+      wake_unconsumed: "Wake not consumed · recover Host",
+      attempt_expired: "Attempt expired · inspect and resume",
       awaiting_evidence: "Awaiting execution evidence",
       no_observed_start: "No observed execution start",
       recent_execution_evidence: "Recent correlated execution",
@@ -569,7 +572,7 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
   addEventListener("pagehide", teardown, { once: true });
   addEventListener("beforeunload", teardown, { once: true });
 
-  send("ui/initialize", { protocolVersion: APP_PROTOCOL, appInfo: { name: "webcodex-goal-plan-app", title: "WebCodex Goal Plan", version: "12.0.0" }, appCapabilities: {} })
+  send("ui/initialize", { protocolVersion: APP_PROTOCOL, appInfo: { name: "webcodex-goal-plan-app", title: "WebCodex Goal Plan", version: "13.0.0" }, appCapabilities: {} })
     .then(() => {
       if (tornDown) return;
       hostInitialized = true;

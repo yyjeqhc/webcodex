@@ -248,8 +248,6 @@ pub fn generated_runner_config_toml(opts: &RunnerInitOptions) -> Result<String, 
             // Deterministic range replacement is advertised only by the
             // running binary that implements it.
             apply_text_edit_range: false,
-            durable_edit_receipt_outbox: false,
-            durable_edit_receipt_recovery: false,
             apply_file_write: false,
             // Bulk cardinality is implemented by the running binary, never inferred.
             apply_text_edit_expected_match_count: false,

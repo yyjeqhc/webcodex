@@ -461,45 +461,6 @@ impl ToolRuntime {
                 return result;
             }
         }
-        // Mandatory effect admission for explicitly enrolled Projects.
-        // Ordinary calls on unenrolled Projects keep their existing semantics.
-        // This lane is held through canonical dispatch; the durable pin covers
-        // the scoped asynchronous Job after this request returns.
-        let _attempt_admission = if let (Some(project), Some(db)) =
-            (activity_project.as_deref(), self.communication_db.as_ref())
-        {
-            let metadata = webcodex_tool_contracts::runtime_tool_metadata(call.tool_name());
-            let scoped = context.agent_task_attempt_ref.is_some();
-            if scoped || metadata.effect != webcodex_tool_contracts::ToolEffect::Observe {
-                let permit = self.project_attempt_admission.try_acquire(project, scoped);
-                let denial = match permit.as_ref() {
-                    None => Some(("agent_task_project_admission_busy",
-                        "Project execution admission is busy; no operation was dispatched")),
-                    Some(_) if scoped && super::super::project_attempt_admission::supports_attempt_effect_tool(call.tool_name()) => None,
-                    Some(_) => match db.project_requires_agent_task_scope(project) {
-                        Ok(false) => None,
-                        Ok(true) => Some(("agent_task_project_scope_required",
-                            "This Project is enrolled to an active Agent Task; only scoped non-interactive run_process, run_script, run_shell or edit_project_files is admitted for effects. Observe the existing Task/Job; do not bypass with an unscoped tool.")),
-                        Err(_) => Some(("agent_task_project_scope_unknown",
-                            "Project execution scope could not be verified; no operation was dispatched")),
-                    },
-                };
-                if let Some((code, message)) = denial {
-                    let mut result = ToolResult::err_with_output(message,
-                        serde_json::json!({"error_kind":code,"state_changed":false}));
-                    decorate_structured_execution_prestart_denial(call.tool_name(), &mut result, "permission_denied");
-                    if let Some(session_id) = session_id.as_deref() {
-                        self.record_dispatch_session_result(
-                            &mut result, session_id, session_start, call.tool_name(),
-                            Some(code), inner_model_facing_recording,
-                            inner_ack_observation.as_ref(), inner_ack_requested,
-                        ).await;
-                    }
-                    return result;
-                }
-                permit
-            } else { None }
-        } else { None };
         let activity_context =
             Self::capture_workspace_activity_context(&call, activity_project.as_deref());
         let tool_name = call.tool_name();

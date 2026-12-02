@@ -25,7 +25,7 @@ fn format_agent_task_attempt_ref(index: u64) -> String {
     format!("{AGENT_TASK_ATTEMPT_REF_PREFIX}{index}")
 }
 
-pub(crate) fn parse_agent_task_attempt_ref(raw: &str) -> Option<u64> {
+fn parse_agent_task_attempt_ref(raw: &str) -> Option<u64> {
     let digits = raw.strip_prefix(AGENT_TASK_ATTEMPT_REF_PREFIX)?;
     if digits.is_empty()
         || digits.len() > 19
@@ -49,7 +49,7 @@ fn attempt_selector_error(error_kind: &str, message: &str) -> ToolResult {
     .with_recovery(RecoveryKind::FixInput)
 }
 
-pub(super) fn task_principal(
+fn task_principal(
     auth: Option<&AuthContext>,
 ) -> Result<crate::db::CommunicationPrincipal, ToolResult> {
     super::communication::communication_principal(auth)
@@ -75,8 +75,6 @@ fn agent_task_recovery_kind(
         "agent_task_attempt_stale"
         | "agent_task_execution_active"
         | "agent_task_execution_outcome_unknown"
-        | "agent_task_operation_unresolved"
-        | "agent_task_project_operation_unresolved"
         | "agent_task_coding_run_identity_mismatch"
         | "agent_task_coding_run_observation_conflict"
         | "agent_task_coding_run_observation_stale" => RecoveryKind::Reconcile,

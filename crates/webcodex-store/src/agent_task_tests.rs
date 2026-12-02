@@ -5783,7 +5783,11 @@ fn execution_progress_real_consumed_wake_and_diagnostics() {
     db.associate_goal_agent_task(&owner, &goal_id, &fixture.task_id, "progress-task").unwrap();
     let session = "wc_sess_1234567890abcdef";
     db.associate_goal_workflow_session(&owner, &goal_id, session, "progress-session").unwrap();
-    assert!(db.execution_progress_page(wall_now_ms(), None).unwrap().observations.is_empty());
+    let before = wall_now_ms();
+    let unconsumed = db.execution_progress_page(before, None).unwrap().observations.pop().unwrap();
+    assert_eq!(unconsumed.state, AwaitingHost);
+    assert!(unconsumed.wake_consumed_at_ms.is_none());
+    assert_eq!(db.execution_progress_page(before + 90_000, None).unwrap().observations[0].state, WakeUnconsumed);
     db.consume_agent_wake(
         &owner, &fixture.assignee, &fixture.endpoint_id,
         fixture.endpoint_controller_generation, &fixture.wake_id, &fixture.consume_token,
@@ -5795,7 +5799,7 @@ fn execution_progress_real_consumed_wake_and_diagnostics() {
     assert!(db.goal_execution_progress(&principal('2'), &goal_id, now).unwrap().is_none());
     assert_eq!(db.goal_execution_progress(&owner, &goal_id, now).unwrap(), Some(initial.clone()));
     assert_eq!(initial.state_with_active_project_jobs(1), ActiveProjectJobs);
-    let consumed = initial.wake_consumed_at_ms;
+    let consumed = initial.wake_consumed_at_ms.unwrap();
     assert_eq!(db.execution_progress_page(consumed + 90_000, None).unwrap().observations[0].state, NoObservedStart);
     {
         let conn = db.lock_connection(crate::StoreDomain::Audit);
@@ -5828,274 +5832,17 @@ fn execution_progress_real_consumed_wake_and_diagnostics() {
     drop(db);
     let db = Database::open(&path).unwrap();
     assert_eq!(db.execution_progress_page(consumed + 94_000, None).unwrap().observations[0], recent);
-    assert!(db.execution_progress_page(initial.lease_expires_at_ms, None).unwrap().observations.is_empty());
-}
-
-fn operation_pin_ref(db: &Database, owner: &CommunicationPrincipal, task: &str) -> u64 {
-    let live = db.live_agent_task_attempt_pin(owner, task).unwrap().unwrap();
-    db.get_or_create_agent_task_attempt_reference(owner, task, &live.attempt_id,
-        &live.assignee_agent_id, &live.attempt_fence, live.attempt_controller_generation,
-        wall_now_ms()).unwrap().ref_index
-}
-
-#[test]
-fn operation_pin_blocks_handoff_completion_and_expired_replacement_across_reopen() {
-    let temp = tempfile::tempdir().unwrap();
-    let path = temp.path().join("attempt-operation-pin.db");
-    let db = Database::open(&path).unwrap();
-    let owner = principal('a');
-    let fixture = dispatched_endpoint_takeover_fixture(&db, &owner, "operation-pin", wall_now_ms());
-    let project = "agent:special:reference-only";
-    let selector = operation_pin_ref(&db, &owner, &fixture.task_id);
-    assert_eq!(db.reserve_agent_task_operation(&owner, selector, project).err().unwrap().code(),
-        "agent_task_operation_not_consumed");
-    db.consume_agent_wake(&owner, &fixture.assignee, &fixture.endpoint_id,
-        fixture.endpoint_controller_generation, &fixture.wake_id, &fixture.consume_token).unwrap();
-    let selector = operation_pin_ref(&db, &owner, &fixture.task_id);
-    assert_eq!(db.reserve_agent_task_operation(&principal('b'), selector, project).err().unwrap().code(),
-        "unknown_agent_task_attempt_ref");
-    assert_eq!(db.reserve_agent_task_operation(&owner, selector, "other-project").err().unwrap().code(),
-        "agent_task_project_mismatch");
-    let live = db.live_agent_task_attempt_pin(&owner, &fixture.task_id).unwrap().unwrap();
-    let pin = db.reserve_agent_task_operation(&owner, selector, project).unwrap();
-    assert_eq!(db.reserve_agent_task_operation(&owner, selector, project).err().unwrap().code(),
-        "agent_task_operation_unresolved");
-    let handoff = |db: &Database| db.handoff_agent_task_endpoint_continuation(&owner,
-        &fixture.task_id, &live.attempt_id, &live.assignee_agent_id, &live.attempt_fence,
-        live.attempt_controller_generation);
-    assert_eq!(handoff(&db).unwrap_err().code(), "agent_task_operation_unresolved");
-    assert_eq!(db.complete_agent_task_attempt(&owner, &fixture.task_id, &live.attempt_id,
-        &live.assignee_agent_id, &live.attempt_fence, live.attempt_controller_generation,
-        AgentTaskState::Succeeded, None, None, "pin-completion").unwrap_err().code(),
-        "agent_task_operation_unresolved");
-    let lease = attempt_lease_expires_at(&db, &live.attempt_id);
-    assert_eq!(db.start_agent_task_attempt_at(&owner, &fixture.task_id, &fixture.assignee,
-        "pin-expired-replacement", lease + 1).unwrap_err().code(), "agent_task_operation_unresolved");
-    let blocked = db.read_agent_task_at(&owner, &fixture.task_id, lease + 1).unwrap().summary;
-    assert_eq!(blocked.state, AgentTaskState::Active);
-    assert_eq!(blocked.execution_status, Some(AgentTaskExecutionStatus::OutcomeUnknown));
-    assert_eq!(blocked.recovery_kind, AgentTaskExecutionRecoveryKind::Reconcile);
-    drop(db);
-    let db = Database::open(&path).unwrap();
-    assert_eq!(handoff(&db).unwrap_err().code(), "agent_task_operation_unresolved");
-    assert!(db.settle_verified_agent_task_operation(&pin).unwrap());
-    let next_pin = db.reserve_agent_task_operation(&owner, selector, project).unwrap();
-    assert!(!db.settle_verified_agent_task_operation(&pin).unwrap());
-    assert_eq!(handoff(&db).unwrap_err().code(), "agent_task_operation_unresolved");
-    assert!(db.settle_verified_agent_task_operation(&next_pin).unwrap());
-    let successor = handoff(&db).unwrap();
-    assert!(successor.state_changed);
-    assert_eq!(db.reserve_agent_task_operation(&owner, selector, project).err().unwrap().code(),
-        "agent_task_attempt_stale");
-}
-
-#[test]
-fn operation_pin_serializes_participating_tasks_on_exact_project() {
-    let temp = tempfile::tempdir().unwrap();
-    let db = Arc::new(Database::open(&temp.path().join("project-operation-pin.db")).unwrap());
-    let owner = principal('c');
-    let make = |label| {
-        let f = dispatched_endpoint_takeover_fixture(&db, &owner, label, wall_now_ms());
-        db.consume_agent_wake(&owner, &f.assignee, &f.endpoint_id,
-            f.endpoint_controller_generation, &f.wake_id, &f.consume_token).unwrap();
-        operation_pin_ref(&db, &owner, &f.task_id)
-    };
-    let selectors = [make("pin-project-one"), make("pin-project-two")];
-    let barrier = Arc::new(Barrier::new(3));
-    let mut handles = Vec::new();
-    for selector in selectors {
-        let db = db.clone();
-        let owner = owner.clone();
-        let barrier = barrier.clone();
-        handles.push(std::thread::spawn(move || {
-            barrier.wait();
-            db.reserve_agent_task_operation(&owner, selector, "agent:special:reference-only")
-        }));
+    let expired = db.execution_progress_page(initial.lease_expires_at_ms, None).unwrap().observations.pop().unwrap();
+    assert_eq!(expired.state, AttemptExpired);
+    assert_eq!(expired.state_with_active_project_jobs(1), ActiveProjectJobs);
+    // The canonical expiry transition persists Ready, not Active. The
+    // watchdog must still report the latest expired Endpoint Attempt.
+    {
+        let conn = db.lock_connection(crate::StoreDomain::AgentTask);
+        conn.execute("UPDATE wc_agent_task_attempts SET state='expired',terminal_at_unix_ms=?1 WHERE attempt_id=?2",
+            params![initial.lease_expires_at_ms, fixture.task_attempt_id]).unwrap();
+        conn.execute("UPDATE wc_agent_tasks SET state='ready' WHERE task_id=?1",[&fixture.task_id]).unwrap();
     }
-    barrier.wait();
-    let outcomes: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
-    assert_eq!(outcomes.iter().filter(|r| r.is_ok()).count(), 1);
-    assert_eq!(outcomes.iter().filter_map(|r| r.as_ref().err()).next().unwrap().code(),
-        "agent_task_project_operation_unresolved");
-    let pin = outcomes.into_iter().find_map(Result::ok).unwrap();
-    assert!(db.settle_verified_agent_task_operation(&pin).unwrap());
-}
-
-#[test]
-fn operation_pin_and_handoff_have_one_atomic_winner() {
-    let temp = tempfile::tempdir().unwrap();
-    let db = Arc::new(Database::open(&temp.path().join("operation-handoff-race.db")).unwrap());
-    let owner = principal('d');
-    let fixture = dispatched_endpoint_takeover_fixture(&db, &owner, "pin-handoff-race", wall_now_ms());
-    db.consume_agent_wake(&owner, &fixture.assignee, &fixture.endpoint_id,
-        fixture.endpoint_controller_generation, &fixture.wake_id, &fixture.consume_token).unwrap();
-    let selector = operation_pin_ref(&db, &owner, &fixture.task_id);
-    let live = db.live_agent_task_attempt_pin(&owner, &fixture.task_id).unwrap().unwrap();
-    let barrier = Arc::new(Barrier::new(3));
-    let reserve = {
-        let db = db.clone();
-        let owner = owner.clone();
-        let barrier = barrier.clone();
-        std::thread::spawn(move || {
-            barrier.wait();
-            db.reserve_agent_task_operation(&owner, selector, "agent:special:reference-only")
-        })
-    };
-    let handoff = {
-        let db = db.clone();
-        let owner = owner.clone();
-        let barrier = barrier.clone();
-        let task_id = fixture.task_id.clone();
-        std::thread::spawn(move || {
-            barrier.wait();
-            db.handoff_agent_task_endpoint_continuation(&owner, &task_id, &live.attempt_id,
-                &live.assignee_agent_id, &live.attempt_fence, live.attempt_controller_generation)
-        })
-    };
-    barrier.wait();
-    match (reserve.join().unwrap(), handoff.join().unwrap()) {
-        (Ok(pin), Err(error)) => {
-            assert_eq!(error.code(), "agent_task_operation_unresolved");
-            assert!(db.settle_verified_agent_task_operation(&pin).unwrap());
-        }
-        (Err(error), Ok(successor)) => {
-            assert_eq!(error.code(), "agent_task_attempt_stale");
-            assert!(successor.state_changed);
-        }
-        _ => panic!("reservation and handoff must have exactly one winner"),
-    }
-}
-
-#[test]
-fn operation_pin_survives_controller_generation_replacement() {
-    let temp = tempfile::tempdir().unwrap();
-    let db = Database::open(&temp.path().join("operation-pin-rotation.db")).unwrap();
-    let owner = principal('e');
-    let fixture = dispatched_endpoint_takeover_fixture(&db, &owner, "pin-rotation", wall_now_ms());
-    db.consume_agent_wake(&owner, &fixture.assignee, &fixture.endpoint_id,
-        fixture.endpoint_controller_generation, &fixture.wake_id, &fixture.consume_token).unwrap();
-    let project = "agent:special:reference-only";
-    let old_ref = operation_pin_ref(&db, &owner, &fixture.task_id);
-    let old = db.live_agent_task_attempt_pin(&owner, &fixture.task_id).unwrap().unwrap();
-    let admitted = db.reserve_agent_task_operation(&owner, old_ref, project).unwrap();
-    let next = db.replace_agent_task_attempt_controller_at(
-        &owner, &fixture.task_id, &old.attempt_id, &old.assignee_agent_id,
-        &old.attempt_fence, old.attempt_controller_generation, wall_now_ms()).unwrap();
-    assert_eq!(next.attempt_controller_generation, old.attempt_controller_generation + 1);
-    let next_ref = operation_pin_ref(&db, &owner, &fixture.task_id);
-    assert_ne!(old_ref, next_ref);
-    assert_eq!(db.reserve_agent_task_operation(&owner, old_ref, project).err().unwrap().code(),
-        "agent_task_attempt_stale");
-    assert_eq!(db.reserve_agent_task_operation(&owner, next_ref, project).err().unwrap().code(),
-        "agent_task_operation_unresolved");
-    assert_eq!(db.handoff_agent_task_endpoint_continuation(&owner, &fixture.task_id,
-        &old.attempt_id, &old.assignee_agent_id, &old.attempt_fence,
-        next.attempt_controller_generation).unwrap_err().code(), "agent_task_operation_unresolved");
-    assert!(db.settle_verified_agent_task_operation(&admitted).unwrap());
-    let admitted_next = db.reserve_agent_task_operation(&owner, next_ref, project).unwrap();
-    assert!(!db.settle_verified_agent_task_operation(&admitted).unwrap());
-    assert!(db.settle_verified_agent_task_operation(&admitted_next).unwrap());
-}
-
-#[test]
-fn operation_job_receipt_settles_only_exact_conclusive_identity() {
-    use webcodex_core::runner_job_receipt::RetainedJobReceipt;
-    use webcodex_core::runner_protocol::{ShellCommandExecutionState, JOB_TERMINAL_RETENTION_SECS};
-    let temp = tempfile::tempdir().unwrap();
-    let path = temp.path().join("operation-job-receipt.db");
-    let db = Database::open(&path).unwrap();
-    let owner = principal('f');
-    let fixture = dispatched_endpoint_takeover_fixture(&db, &owner, "pin-receipt", wall_now_ms());
-    db.consume_agent_wake(&owner, &fixture.assignee, &fixture.endpoint_id,
-        fixture.endpoint_controller_generation, &fixture.wake_id, &fixture.consume_token).unwrap();
-    let project = "agent:receipt-runner:reference-only";
-    db.conn_for_tests().execute("UPDATE wc_agent_tasks SET referenced_project_id = ?1 WHERE task_id = ?2",
-        params![project, fixture.task_id]).unwrap();
-    let selector = operation_pin_ref(&db, &owner, &fixture.task_id);
-    let make_receipt = |id: &str, state: Option<ShellCommandExecutionState>| {
-        let now = chrono::Utc::now().timestamp();
-        RetainedJobReceipt {
-            client_id: "receipt-runner".into(), runner_instance_id: "old-instance".into(),
-            auth_group: None, owner_at_admission: Some("alice".into()), kind: "shell".into(),
-            terminal_observed_at: now, expires_at: now + JOB_TERMINAL_RETENTION_SECS,
-            snapshot: serde_json::from_value(serde_json::json!({
-                "job_id": id, "request_id": format!("req-{id}"), "status": "completed",
-                "update_seq": 3, "created_at": now - 2, "started_at": now - 1,
-                "ended_at": now, "exit_code": 0, "command_execution_state": state,
-                "context": {"command_preview": "echo done", "runtime_project_id": project}
-            })).unwrap(),
-        }
-    };
-    let reserve = |db: &Database, id: &str| {
-        db.reserve_agent_task_job_operation(&owner, selector, project, crate::AgentTaskOperationJob {
-            job_id: id, request_id: &format!("req-{id}"), client_id: "receipt-runner",
-            runner_instance_id: "old-instance", kind: "shell",
-        }).unwrap()
-    };
-    let pin = reserve(&db, "unknown-job");
-    let unknown = make_receipt("unknown-job", None);
-    db.upsert_job_receipt(&unknown, unknown.terminal_observed_at).unwrap();
-    let contradiction = make_receipt("unknown-job", Some(ShellCommandExecutionState::Completed));
-    db.upsert_job_receipt(&contradiction, contradiction.terminal_observed_at).unwrap();
-    assert!(db.reserve_agent_task_operation(&owner, selector, project).is_err());
-    // Test-only explicit settlement after trusted verification; a conflicting
-    // replay by itself cannot establish the original outcome.
-    assert!(db.settle_verified_agent_task_operation(&pin).unwrap());
-    let _pin = reserve(&db, "exact-job");
-    let wrong = make_receipt("different-job", Some(ShellCommandExecutionState::Completed));
-    db.upsert_job_receipt(&wrong, wrong.terminal_observed_at).unwrap();
-    assert!(db.reserve_agent_task_operation(&owner, selector, project).is_err());
-    drop(db);
-    let db = Database::open(&path).unwrap();
-    let exact = make_receipt("exact-job", Some(ShellCommandExecutionState::Completed));
-    db.upsert_job_receipt(&exact, exact.terminal_observed_at).unwrap();
-    let next = db.reserve_agent_task_operation(&owner, selector, project).unwrap();
-    db.upsert_job_receipt(&exact, exact.terminal_observed_at).unwrap();
-    assert!(db.reserve_agent_task_operation(&owner, selector, project).is_err());
-    assert!(db.settle_verified_agent_task_operation(&next).unwrap());
-    let count: i64 = db.conn_for_tests().query_row(
-        "SELECT COUNT(*) FROM wc_agent_task_operation_jobs", [], |row| row.get(0)).unwrap();
-    assert_eq!(count, 0);
-}
-
-#[test]
-fn scoped_project_enrollment_survives_settlement_reopen_and_rejects_other_task_until_terminal() {
-    let temp = tempfile::tempdir().unwrap();
-    let path = temp.path().join("project-enrollment.db");
-    let db = Database::open(&path).unwrap();
-    let owner = principal('7');
-    let project = "agent:special:reference-only";
-    let make = |db: &Database, label: &str| {
-        let f = dispatched_endpoint_takeover_fixture(db, &owner, label, wall_now_ms());
-        db.consume_agent_wake(&owner, &f.assignee, &f.endpoint_id, f.endpoint_controller_generation,
-            &f.wake_id, &f.consume_token).unwrap();
-        f
-    };
-    let a = make(&db, "project-enrollment-a");
-    let b = make(&db, "project-enrollment-b");
-    let ar = operation_pin_ref(&db, &owner, &a.task_id);
-    let br = operation_pin_ref(&db, &owner, &b.task_id);
-    let reserve = |db: &Database, selector: u64, id: &str| {
-        db.reserve_agent_task_job_operation(&owner, selector, project, crate::AgentTaskOperationJob {
-            job_id: id, request_id: &format!("req-{id}"), client_id: "special",
-            runner_instance_id: "inst", kind: "shell",
-        })
-    };
-    assert!(!db.project_requires_agent_task_scope(project).unwrap());
-    let pin = reserve(&db, ar, "first").unwrap();
-    assert!(db.settle_verified_agent_task_operation(&pin).unwrap());
-    assert!(db.project_requires_agent_task_scope(project).unwrap());
-    assert!(!db.project_requires_agent_task_scope("agent:other:project").unwrap());
-    drop(db);
-    let db = Database::open(&path).unwrap();
-    assert!(db.project_requires_agent_task_scope(project).unwrap());
-    assert_eq!(reserve(&db, br, "second").err().unwrap().code(), "agent_task_project_scope_conflict");
-    let a_live = db.live_agent_task_attempt_pin(&owner, &a.task_id).unwrap().unwrap();
-    db.complete_agent_task_attempt(&owner, &a.task_id, &a_live.attempt_id,
-        &a_live.assignee_agent_id, &a_live.attempt_fence, a_live.attempt_controller_generation,
-        AgentTaskState::Succeeded, None, None, "scope-done").unwrap();
-    assert!(!db.project_requires_agent_task_scope(project).unwrap());
-    let next = reserve(&db, br, "second").unwrap();
-    assert!(db.settle_verified_agent_task_operation(&next).unwrap());
-    assert!(db.project_requires_agent_task_scope(project).unwrap());
+    assert_eq!(db.execution_progress_page(initial.lease_expires_at_ms, None).unwrap().observations[0].state, AttemptExpired);
+    assert_eq!(attempt_lease_expires_at(&db, &fixture.task_attempt_id), initial.lease_expires_at_ms);
 }

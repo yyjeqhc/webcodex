@@ -72,9 +72,6 @@ pub(super) fn mcp_invocation_envelope_supported_fields(tool: &str) -> Vec<&'stat
     {
         fields.push("compact_execution");
     }
-    if matches!(tool, "run_shell" | "run_process" | "run_script" | "edit_project_files") || tool == ADAPTIVE_RUNTIME_GATEWAY_TOOL_NAME {
-        fields.push("attempt_ref");
-    }
     if stateless_window_reply_supported(Some(tool)) {
         fields.push("reply");
     }
@@ -125,7 +122,6 @@ pub(super) fn validate_mcp_invocation_envelope_for_target(
     let metadata = &envelope.metadata;
     for (field, present) in [
         ("compact_execution", metadata.compact_execution),
-        ("attempt_ref", metadata.agent_task_attempt_ref.is_some()),
         ("record", envelope.recording_session_selector.is_some()),
         ("ack", !metadata.ack_session_message_ids.is_empty()),
         ("ack_ref", metadata.ack_ref.is_some()),
@@ -205,19 +201,10 @@ pub(in crate::mcp) fn parse_mcp_invocation_envelope(
         Some(Value::Bool(value)) => value,
         Some(_) => return Err("_wc.compact_execution must be a boolean".to_string()),
     };
-    let agent_task_attempt_ref = match envelope.remove("attempt_ref") {
-        None => None,
-        Some(Value::String(value)) if crate::tool_runtime::agent_task::parse_agent_task_attempt_ref(&value).is_some() => Some(value),
-        Some(_) => return Err("_wc.attempt_ref must be an immutable server-issued ~ta selector".into()),
-    };
-    if agent_task_attempt_ref.is_some() && control.is_some() {
-        return Err("_wc.attempt_ref cannot be combined with control sidecars".into());
-    }
     let parsed = McpInvocationEnvelope {
         recording_session_selector: parse_record(envelope.remove("record"))?,
         metadata: ToolInvocationMetadata {
             compact_execution,
-            agent_task_attempt_ref,
             discovery_tools: None,
             control,
             ack_session_message_ids: parse_ack(envelope.remove("ack"))?,

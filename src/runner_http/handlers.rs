@@ -270,18 +270,7 @@ pub async fn runner_poll(req: &mut Request, depot: &mut Depot, res: &mut Respons
     }
 }
 
-#[derive(serde::Deserialize)]
-#[serde(untagged)]
-enum HttpRunnerResult {
-    Recovered(crate::runner_protocol::RunnerRecoveredEditReceipt),
-    Ordinary(RunnerResultPayload),
-}
-impl HttpRunnerResult {
-    fn payload(&self)->&RunnerResultPayload {
-        match self {Self::Recovered(r)=>&r.receipt,Self::Ordinary(p)=>p}
-    }
-}
-async fn parse_runner_result_payload(req: &mut Request) -> Result<HttpRunnerResult, String> {
+async fn parse_runner_result_payload(req: &mut Request) -> Result<RunnerResultPayload, String> {
     let bytes = req
         .payload_with_max_size(RUNNER_ENVELOPE_MAX_BYTES)
         .await
@@ -299,7 +288,7 @@ pub async fn runner_result(req: &mut Request, depot: &mut Depot, res: &mut Respo
         }));
         return;
     };
-    let body = match parse_runner_result_payload(req).await {
+    let body: RunnerResultPayload = match parse_runner_result_payload(req).await {
         Ok(body) => body,
         Err(e) => {
             res.status_code(StatusCode::BAD_REQUEST);
@@ -319,7 +308,7 @@ pub async fn runner_result(req: &mut Request, depot: &mut Depot, res: &mut Respo
         }));
         return;
     }
-    if let Err(e) = enforce_runner_transport(auth.as_ref(), &body.payload().result.client_id) {
+    if let Err(e) = enforce_runner_transport(auth.as_ref(), &body.result.client_id) {
         res.status_code(StatusCode::FORBIDDEN);
         res.render(Json(RunnerResultResponse {
             success: false,
@@ -329,7 +318,7 @@ pub async fn runner_result(req: &mut Request, depot: &mut Depot, res: &mut Respo
     }
     let access = runner_access_from_auth(auth.as_ref());
     if let Err(e) = registry
-        .assert_runner_access(access.as_ref(), &body.payload().result.client_id)
+        .assert_runner_access(access.as_ref(), &body.result.client_id)
         .await
     {
         res.status_code(StatusCode::FORBIDDEN);
@@ -339,25 +328,7 @@ pub async fn runner_result(req: &mut Request, depot: &mut Depot, res: &mut Respo
         }));
         return;
     }
-    let completed=match body {
-        HttpRunnerResult::Ordinary(payload)=>registry.complete(payload).await,
-        HttpRunnerResult::Recovered(recovery)=>{
-            // Only a client-bound credential can authorize a replacement.
-            // Do not use broad bootstrap/shared-key authority to claim the
-            // provenance of an old local file result.
-            if let Err(error)=super::auth::require_edit_receipt_recovery_auth(
-                auth.as_ref(),&recovery.receipt.result.client_id) {
-                res.status_code(StatusCode::FORBIDDEN);
-                res.render(Json(RunnerResultResponse{success:false,error:Some(error)}));
-                return;
-            }
-            match access.as_ref(){
-                Some(access)=>registry.recover_scoped_edit_receipt(recovery,access).await,
-                None=>Err("Scoped Edit recovery requires bound Runner credentials".into()),
-            }
-        }
-    };
-    match completed {
+    match registry.complete(body).await {
         Ok(()) => res.render(Json(RunnerResultResponse {
             success: true,
             error: None,

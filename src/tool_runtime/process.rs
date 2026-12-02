@@ -474,7 +474,6 @@ impl ToolRuntime {
         session_id: Option<String>,
         validation_assertion_name: Option<&str>,
         auth: Option<&AuthContext>,
-        agent_task_attempt_ref: Option<&str>,
     ) -> ToolResult {
         self.run_process_with_contract_mode(
             project,
@@ -491,7 +490,6 @@ impl ToolRuntime {
             validation_assertion_name,
             true,
             None,
-            agent_task_attempt_ref,
         )
         .await
     }
@@ -523,7 +521,6 @@ impl ToolRuntime {
             None,
             true,
             Some(request),
-            None,
         )
         .await
     }
@@ -793,7 +790,6 @@ impl ToolRuntime {
             None,
             false,
             None,
-            None,
         )
         .await
     }
@@ -815,12 +811,7 @@ impl ToolRuntime {
         validation_assertion_name: Option<&str>,
         allow_async_handoff: bool,
         skill_resource: Option<RunnerSkillExecutionRequest>,
-        agent_task_attempt_ref: Option<&str>,
     ) -> ToolResult {
-        let scoped = match self.attempt_job_scope(agent_task_attempt_ref, ssh_resource, auth) {
-            Ok(scope) => scope,
-            Err(result) => return result,
-        };
         let budget = match if skill_resource.is_some() {
             StructuredExecutionBudget::resolve_with_sync_wait(timeout_secs, sync_wait_secs)
         } else {
@@ -986,8 +977,10 @@ impl ToolRuntime {
             );
             return result;
         }
-        if async_handoff_available && (timeout > budget.sync_wait_secs || scoped.is_some()) {
-            let job = self.start_attempt_capable_job(
+        if async_handoff_available && timeout > budget.sync_wait_secs {
+            let job = self
+                .runner_registry
+                .start_job(
                     JobStartRequest {
                         client_id: client_id,
                         cwd: Some(effective_cwd),
@@ -1027,8 +1020,9 @@ impl ToolRuntime {
                         },
                         codex: None,
                     },
-                    auth,
-                    scoped.as_ref(),
+                    "tool_runtime".to_string(),
+                    crate::runner_http::runner_access_from_auth(auth).as_ref(),
+                    None,
                 )
                 .await;
             let job = match job {
@@ -1054,13 +1048,6 @@ impl ToolRuntime {
                     return result;
                 }
             };
-            if scoped.is_some() {
-                let mut result = super::project_attempt_admission::scoped_job_continuation(
-                    job, budget, &summary, declared_purpose);
-                add_timeout_cap_notice(&mut result, timeout_notice);
-                decorate(&mut result.output, declared_purpose, &summary, &resolved_cwd, "agent");
-                return result;
-            }
             let mut result = match await_structured_job_result(
                 self.runner_registry.clone(),
                 job.job_id,

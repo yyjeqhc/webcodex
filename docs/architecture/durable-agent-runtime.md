@@ -329,7 +329,7 @@ coding tools, and no Goal lifecycle is inferred from Session closeout.
 
 The sole current Goal Plan resource is declared by
 [`MCP_GOAL_PLAN_UI_RESOURCE_URI`](../../src/mcp/app_registry/builtin.rs)
-(`ui://webcodex/goal-plan/v12` at this revision); its current wire version is **3**.
+(`ui://webcodex/goal-plan/v13` at this revision); its current wire version is **3**.
 [Registry tests](../../src/mcp/app_registry/tests.rs) reject retired aliases.
 Goal Plan deliberately advances its canonical resource URI whenever its shipped View
 or App-tool wire changes: production Hosts may retain a same-URI View across Server
@@ -936,14 +936,16 @@ re-dispatched.
 
 ### Execution progress observation (server watchdog)
 
-The Server independently scans bounded pages of currently leased, consumed
-Task-origin Endpoint Wakes every 15 seconds. It uses the durable Goal/Task/Attempt
+The Server independently scans bounded pages of current Task-origin Endpoint
+Wakes every 15 seconds, including unconsumed Wakes and expired leases. It uses the durable Goal/Task/Attempt
 joins and the existing Workflow Session ActionAudit links rather than the
 MCP App heartbeat. The scan is read-only and can reconstruct its observation
 after Server restart. It does not create another lifecycle or a mutable
 progress counter. A consumed Wake alone never proves that engineering started.
 
-The initial diagnostic thresholds are 90 seconds without a correlated execution
+An unconsumed Wake is waiting for Host, then overdue after 90 seconds. An
+expired Attempt remains visible until replacement or terminal Task state.
+The execution diagnostic thresholds are 90 seconds without a correlated execution
 call, 180 seconds since the last observed execution call, and 10 minutes without
 a newer Goal checkpoint. Diagnostics, heartbeats, discovery and checkpoints
 do not count as execution calls. A successful shell/build/edit/validation call
@@ -951,171 +953,25 @@ is correlated activity, not proof of a changed file, completed Job or productive
 progress. A bounded incomplete scan reports unknown when evidence is absent.
 Any observed active Project Job suppresses idle warnings; Project correlation
 is not Attempt-specific proof, and missing Jobs cannot establish quiescence.
-Goal Plan v12 presents only the optional diagnostic state after independent
+Goal Plan v13 presents only the optional diagnostic state after independent
 Goal, Session and Project authorization. No raw attempt identities or proofs
 are exposed to the card.
 
 The Server logs changes of observed diagnostic state with bounded in-memory
 deduplication; no persistent recovery decision or Wake is fabricated. This
-stage intentionally does **not** revoke a live lease or force a successor:
-ordinary project mutations and Job admission are not yet fenced by the exact
-AgentTask Attempt. Automatic recovery requires a shared write/Job admission
-fence, verified quiescence or cancellation, and atomic successor creation.
+stage intentionally does **not** revoke a live lease or force a successor.
+A stalled Goal must resume from actual state, not from a replay of every
+individual operation. Use the existing Runner service supervisor to restart
+a failed process; verify the old execution has stopped, inspect active Jobs,
+reuse the original Goal, Task and Project, recover the existing Session or
+create a replacement only if necessary, then inspect the workspace, Git diff
+and latest checkpoint. Repeat safe validation or other repeatable work when
+results are lost. Never blindly repeat deployment, destructive actions or
+operations with unknown external effects. Existing Attempt expiry and Handoff
+contracts remain the authority boundary. No dedicated Edit receipt, outbox,
+Project enrollment or per-operation pin is required for Goal recovery.
 A suspended ChatGPT View still requires an independently scheduled Host turn;
 the Server has no model or guaranteed Host turn creation API.
-
-#### Attempt-scoped operation admission barrier (Store foundation)
-
-The Store can reserve an opaque, durable operation pin in the same writer
-transaction that validates an immutable Attempt reference, its current lease
-and controller generation, exact authorized Project, and consumed Task Wake.
-Only one unresolved pin per Task and Project is admitted. The pin is not a
-replacement lifecycle, a model token, or a Project authorization grant. A
-participating execution adapter must independently authorize the Project.
-
-Handoff, replacement after expiry, reassignment through expiry, and explicit
-Task completion fail closed while an admitted effect is unresolved. An expired
-Attempt with a pin still projects an active Task with outcome unknown and
-reconciliation required. Concurrent reservation and handoff serialize on the
-same Store transaction boundary. A stale settlement cannot delete a new pin.
-The pin has no time-based expiry, and survives reopening the database.
-
-#### Local execution Job admission and durable settlement
-
-A full MCP `run_shell`, non-interactive `run_process`, or `run_script` invocation
-may explicitly supply `_wc.attempt_ref`
-with the immutable consumed Attempt selector. This selector does not replace
-normal Project and Runner authorization. Control sidecars, SSH, interactive
-process, detached replay and legacy non-Job execution are not supported by
-this scoped path. The three tools share one admission and public continuation
-adapter. Canonical Runner admission
-allocates the exact Job, request and Runner instance identities, then
-synchronously persists the operation pin and association before enqueue.
-A rejected pre-enqueue admission settles only its own exact reservation.
-
-Scoped execution calls always return the existing public Job observation
-continuation, even with a short execution timeout. They do not use hidden Job
-terminal cleanup. The existing immutable SQLite terminal receipt transaction
-settles an associated pin only for an exact Job/request/Runner/Project/kind
-match with explicit completed or not-started command execution state. Missing
-lifecycle, timeout, uncertain outcome and contradictory receipt replay do not
-authorize another writer. The association survives Server restart. A crash
-after reservation but before enqueue can leave an unresolved pin; it must not
-be cleared merely because no Job can be observed.
-
-#### Mandatory canonical Runtime admission after explicit enrollment
-
-The first scoped execution reservation durably binds the canonical Project to
-the nonterminal Task in the same transaction as its operation pin. Job
-settlement and Attempt handoff do not release enrollment. A different Task
-cannot reserve the same Project until the existing Task reaches its terminal
-state. Ordinary, unenrolled Projects retain the existing behavior.
-
-After normal authorization, the canonical Runtime rejects unscoped
-non-observation calls on enrolled Projects, including Shell and Edit.
-Receipt-backed scoped Shell, Process and Script effects are admitted. Direct
-`edit_project_files` is admitted only after receipt-backed enrollment by
-the same Task. Other effectful tools fail closed rather than dispatching
-without a fence.
-A process-local shared admission lane orders enrollment and scoped calls
-against in-flight canonical effectful requests. It does not wait for a
-conflicting lane (including recursive/composite calls), and unrelated
-Projects retain independent lanes. The Registry additionally refuses scoped
-Job admission when it already tracks an active Job for that exact Project,
-including hidden Jobs. An unresolved pin also blocks ordinary admission.
-The initial reservation enrolls the Project even if subsequent enqueue fails;
-the rejected reservation can be settled, but protection continues until
-Task terminal.
-
-#### Direct transactional Edit admission
-
-Direct `edit_project_files` accepts the same immutable Attempt selector
-on an already enrolled Project. After normal validation, revision binding
-and payload construction, it reserves the existing durable operation pin
-before enqueueing the canonical Runner file transaction. It uses the
-existing transaction-result decoder, not a second edit engine. An enqueue
-rejection, proven not-started result, validated success or verified complete
-rollback settles the exact pin. Malformed or contradictory result metadata,
-dispatched response loss, cancellation and unknown effects leave the pin
-unresolved across restart. The pin is deliberately not cleared by a timeout
-or by merely reading files.
-
-Scoped Edit admission now binds the exact Server-allocated request identity,
-Runner instance and non-secret authentication partition to the pin in one
-SQLite transaction. It retains only the structural expectation needed by the
-existing transaction-result decoder (paths, change kinds, edit kinds and
-expected match counts, not source or replacement text). The Registry records
-dispatch intent before exposing the request to its transport. On result ingress,
-it checks the current Runner instance and stored partition, then persists the
-first receipt digest and conclusive verdict and settles the exact pin in one
-transaction, before notifying the original waiter. A recreated Registry can
-accept the exact same-instance result without any original pending request.
-An identical receipt is idempotent; conflicting replay, wrong ownership,
-wrong instance and unrecorded dispatch cannot settle an operation. Terminal
-receipt metadata is retained for bounded-time replay recognition and pruned
-on subsequent scoped admissions; unresolved evidence is retained.
-
-#### Runner durable result delivery
-
-Scoped Edit requires the independently advertised
-`durable_edit_receipt_outbox` capability at admission and dequeue. The Server
-sets a reserved internal request attribution only on that admitted operation.
-Older Runners fail closed. The Runner records a local write-ahead intent before
-executing the existing file transaction, then atomically saves its result in a
-bounded per-Server/client outbox. Duplicate requests with retained intents,
-results or acknowledgment tombstones never re-execute the transaction.
-The outbox holds at most 256 records, each bounded to 2 MiB. Acknowledged
-records retain only identity metadata for 24 hours; unresolved records are
-not expired automatically. Capacity exhaustion or storage failure blocks
-scoped execution rather than discarding unknown effects.
-
-A process-owned, shutdown-aware delivery worker rotates bounded batches
-through the existing authenticated HTTP result endpoint independently of the
-polling/WebSocket/QUIC request connection. Only an explicit successful HTTP
-response retires the result body; queue admission or network failure is not
-an acknowledgment. Known scoped requests cannot get a success response
-without a committed receipt. Repeated transmission sends the identical
-result, not an edit request. An acknowledgment means the Server stored the
-receipt, not necessarily that its result proved a conclusive effect.
-
-This closes same-Runner-instance delivery recovery when the Server restarts
-or the network temporarily fails.
-
-#### Explicit recovery of persisted results by a replacement Runner
-
-A newly registered Runner advertising `durable_edit_receipt_recovery`
-can submit a retained old result via a closed, nested HTTP recovery envelope.
-It identifies the current replacement instance separately from the original
-immutable payload. The normal result path continues rejecting stale instances.
-Root transport authentication requires a client-bound Agent Token with
-`agent:result` scope; bootstrap, shared-key, anonymous and user credentials
-are not sufficient. The Registry validates the current instance and exact
-owner/group, rejects pending requests and invokes only the existing durable
-scoped Edit receipt reconciler. The Store checks the original request,
-client, original instance, admission partition and dispatch intent, and
-preserves the first receipt digest. No old lease/liveness or waiter is
-updated, and no ordinary result or Job is recovered by this path.
-
-The recovery trust boundary is the stable client-bound Runner credential
-and admission partition, not cryptographic attestation of the old process
-or disk contents. Credential compromise or a malicious authorized Runner
-is not covered. The local worker rotates persisted results from previous
-instances without relabeling them; only a positive HTTP ACK retires the
-body. Unknown intents have no result to recover and remain blocking.
-A crash between file mutation and result persistence remains unresolved.
-File transaction crash recovery, other credential classes, unavailable HTTP
-result endpoints and one-shot Runner shutdown are not covered by an automatic
-recovery guarantee. No request is automatically re-executed.
-
-This is not a universal writer exclusion boundary. Independently invoked
-Runner/HTTP operations, external writers, existing untracked effects, and
-specialized gateways without canonical Project resolution are not proven
-quiescent by these checks. Enrollment must not be used as a proof that
-previous effects stopped. Authenticated model-turn attribution and the
-remaining write/Job admission coverage and file transaction crash recovery,
-are still required before automated takeover. Old reference rejection is
-not proof that an old model cannot read a newer reference. The watchdog
-remains diagnostic-only.
 
 An explicit model-turn handoff uses the existing
 `start_agent_task_endpoint_continuation` with `handoff=true` and the exact

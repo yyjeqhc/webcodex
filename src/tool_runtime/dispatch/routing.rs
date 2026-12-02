@@ -222,7 +222,6 @@ impl AuthorizedDispatch<'_, '_> {
                         validation_assertion_name,
                         project_resolution,
                         structured_handoff_max_secs,
-                        context.agent_task_attempt_ref.as_deref(),
                     )
                     .await
             }
@@ -352,7 +351,7 @@ impl AuthorizedDispatch<'_, '_> {
             | ToolCall::ArtifactUploadAbort { .. }
             | ToolCall::ApplyTextEdits { .. }) => {
                 runtime
-                    .dispatch_file_tool_scoped(call, transport, project_resolution, auth, context.agent_task_attempt_ref.as_deref())
+                    .dispatch_file_tool(call, transport, project_resolution, auth)
                     .await
             }
 

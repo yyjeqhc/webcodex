@@ -1,4 +1,4 @@
-//! Server-side, observation-only progress reconciliation for consumed Task Wakes.
+//! Server-side observation of Task Wake and execution progress.
 //! Workflow audit links are correlation, not Attempt execution authority.
 //! Missing evidence is not proof of inactivity and never authorizes takeover.
 
@@ -16,6 +16,9 @@ const AUDIT_LIMIT: usize = 128;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExecutionProgressState {
+    AwaitingHost,
+    WakeUnconsumed,
+    AttemptExpired,
     AwaitingEvidence,
     NoObservedStart,
     RecentExecutionEvidence,
@@ -33,7 +36,7 @@ pub struct ExecutionProgressObservation {
     pub attempt_controller_generation: i64,
     #[serde(skip)]
     pub project_id: Option<String>,
-    pub wake_consumed_at_ms: i64,
+    pub wake_consumed_at_ms: Option<i64>,
     pub lease_expires_at_ms: i64,
     pub last_correlated_execution_at_ms: Option<i64>,
     pub checkpoint_at_ms: Option<i64>,
@@ -101,7 +104,7 @@ impl ExecutionProgressObservation {
 }
 
 impl Database {
-    /// Bounded keyset page over current consumed Endpoint Attempts of active
+    /// Bounded keyset page over current Endpoint Attempts of active
     /// Goals. Only durable owner/controller/Task joins are used. The scanner
     /// neither creates a Wake nor changes any execution lease.
     pub fn execution_progress_page(
@@ -151,6 +154,9 @@ impl Database {
                     w.consumed_at_unix_ms, a.lease_expires_at_unix_ms,
                     json_extract(g.plan_json, '$.checkpoint_at_unix_ms'),
                     t.referenced_project_id,
+                    w.created_at_unix_ms,
+                    w.state,
+                    a.state,
                     (SELECT CASE WHEN COUNT(*) = 1 THEN MIN(s.reference_id) ELSE NULL END
                      FROM wc_goal_correlations s
                      WHERE s.goal_id = g.goal_id AND s.kind = 'workflow_session')
@@ -166,10 +172,9 @@ impl Database {
              JOIN wc_agent_wakes w ON w.wake_id = x.wake_id
                  AND w.source_task_id = t.task_id AND w.source_task_attempt_id = a.attempt_id
                  AND w.target_agent_id = a.assignee_agent_id
-             WHERE g.lifecycle = 'active' AND t.state = 'active' AND a.state = 'active'
-               AND a.lease_expires_at_unix_ms > ?1
-               AND w.state = 'consumed' AND w.consumed_at_unix_ms IS NOT NULL
-               AND w.consumed_at_unix_ms <= ?1
+             WHERE g.lifecycle = 'active' AND t.state IN ('active','ready') AND a.state IN ('active','expired')
+               AND w.created_at_unix_ms <= ?1
+               AND (w.consumed_at_unix_ms IS NULL OR w.consumed_at_unix_ms <= ?1)
                AND (g.goal_id > ?2 OR (g.goal_id = ?2 AND t.task_id > ?3))
                AND (?5 IS NULL OR (g.goal_id = ?5 AND g.owner_principal_kind = ?6
                     AND g.owner_principal_digest = ?7))
@@ -191,11 +196,14 @@ impl Database {
                         row.get::<_, String>(1)?,
                         row.get::<_, String>(2)?,
                         row.get::<_, i64>(3)?,
-                        row.get::<_, i64>(4)?,
+                        row.get::<_, Option<i64>>(4)?,
                         row.get::<_, i64>(5)?,
                         row.get::<_, Option<i64>>(6)?,
                         row.get::<_, Option<String>>(7)?,
-                        row.get::<_, Option<String>>(8)?,
+                        row.get::<_, i64>(8)?,
+                        row.get::<_, String>(9)?,
+                        row.get::<_, String>(10)?,
+                        row.get::<_, Option<String>>(11)?,
                     ))
                 },
             )?
@@ -218,11 +226,14 @@ impl Database {
             lease,
             checkpoint,
             project,
+            wake_created,
+            wake_state,
+            attempt_state,
             session,
         ) in candidates.into_iter().take(PAGE_SIZE)
         {
-            let (last, partial) = match (project.as_deref(), session.as_deref()) {
-                (Some(project), Some(session)) => {
+            let (last, partial) = match (project.as_deref(), session.as_deref(), consumed) {
+                (Some(project), Some(session), Some(consumed)) => {
                     let evidence = audit
                         .query_map(
                             params![session, consumed, project, (AUDIT_LIMIT + 1) as i64],
@@ -253,7 +264,17 @@ impl Database {
                 }
                 _ => (None, true),
             };
-            let state = classify(now, consumed, last, checkpoint, partial);
+            let state = if now >= lease || attempt_state == "expired" {
+                ExecutionProgressState::AttemptExpired
+            } else if let Some(consumed) = consumed {
+                classify(now, consumed, last, checkpoint, partial)
+            } else if wake_state == "retired"
+                || now.saturating_sub(wake_created) >= START_TIMEOUT_MS
+            {
+                ExecutionProgressState::WakeUnconsumed
+            } else {
+                ExecutionProgressState::AwaitingHost
+            };
             page.observations.push(ExecutionProgressObservation {
                 goal_id,
                 task_id,

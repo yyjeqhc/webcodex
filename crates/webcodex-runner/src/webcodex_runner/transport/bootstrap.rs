@@ -136,13 +136,6 @@ pub(crate) fn run_runner(
         runtime.exit_diagnostics = exit_diagnostics.clone();
         runtime
     };
-    {
-        let cfg=cfg.clone();
-        let instance=runner_instance_id.clone();
-        let shutdown=runtime.shutdown_flag();
-        runtime.background_threads.register(std::thread::spawn(move||
-            super::edit_result_outbox::run_worker(cfg,instance,shutdown)));
-    }
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     match DetachedJobStore::default_root_for_runner(&cfg.client_id, &cfg.server_url) {
         Ok(root) => match runtime.jobs.recover_detached_jobs(

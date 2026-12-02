@@ -719,22 +719,6 @@ impl RunnerRegistry {
         access: Option<&crate::RunnerAccess>,
         detached_initiator: Option<&DetachedInitiatorIdentity>,
     ) -> Result<ShellJobInfo, ExecutionAdmissionError> {
-        self.start_job_with_admission(request, requested_by, access, detached_initiator, None).await
-    }
-
-    /// Server-owned admission hook runs under the registry lock after canonical
-    /// identity allocation and before enqueue. It must not reenter the registry.
-    pub async fn start_job_with_admission(
-        &self,
-        request: JobStartRequest,
-        requested_by: String,
-        access: Option<&crate::RunnerAccess>,
-        detached_initiator: Option<&DetachedInitiatorIdentity>,
-        admission: Option<&mut (dyn FnMut(crate::JobAdmissionIdentity<'_>) -> Result<(), String> + Send)>,
-    ) -> Result<ShellJobInfo, ExecutionAdmissionError> {
-        if admission.is_some() && detached_initiator.is_some() {
-            return Err(ExecutionAdmissionError::invalid_request("Attempt admission does not support detached replay"));
-        }
         let codex = request.codex.clone();
         let plan = start::JobStartPlan::new(request)?;
         let requirements = plan.admission_requirements();
@@ -819,27 +803,6 @@ impl RunnerRegistry {
                     }
                 }
             }
-        }
-        if let Some(admit) = admission {
-            if !self.inner.has_receipt_store() || !matches!(job_kind, "shell" | "run_process" | "run_script") || detached_intent.is_some() {
-                return Err(ExecutionAdmissionError::invalid_request("Attempt admission requires receipt-backed, non-detached shell, process or script Job"));
-            }
-            let project_id = context.runtime_project_id.as_deref()
-                .ok_or_else(|| ExecutionAdmissionError::invalid_request("Attempt admission requires canonical Project"))?;
-            // Include hidden and public active Jobs, not just model-visible
-            // inventory. The registry lock prevents a concurrent Job enqueue
-            // from racing this pre-enqueue observation.
-            if inner.jobs_by_id.active_ids().iter().any(|id|
-                inner.jobs_by_id.get(id).is_some_and(|job| job.project_id.as_deref() == Some(project_id)
-                    && job.lifecycle.is_active()))
-            {
-                return Err(ExecutionAdmissionError::permission_denied(
-                    "Attempt-scoped admission requires no pre-existing active Project Job"));
-            }
-            admit(crate::JobAdmissionIdentity {
-                job_id: &job_id, request_id: &request_id, client_id: &client_id,
-                runner_instance_id: &runner_instance_id, project_id, kind: job_kind,
-            }).map_err(ExecutionAdmissionError::permission_denied)?;
         }
         enqueue_pending_request_locked(
             self.telemetry.as_ref(),

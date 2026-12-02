@@ -28,21 +28,6 @@ impl Database {
         tx.execute("INSERT INTO wc_job_receipts (job_id, client_id, runner_instance_id, auth_kind, auth_partition, owner_at_admission, kind, snapshot, terminal_observed_at, expires_at)
             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) ON CONFLICT(job_id) DO NOTHING",
             params![receipt.snapshot.job_id, receipt.client_id, receipt.runner_instance_id, auth_kind, auth_partition, receipt.owner_at_admission, receipt.kind, payload, receipt.terminal_observed_at, receipt.expires_at])?;
-        // Only the immutable retained row may settle an exact pre-enqueue
-        // association. Timeout, unknown and missing lifecycle do not settle.
-        tx.execute(
-            "DELETE FROM wc_agent_task_operation_pins WHERE pin_id IN (
-                SELECT b.pin_id FROM wc_agent_task_operation_jobs b
-                JOIN wc_agent_task_operation_pins p ON p.pin_id = b.pin_id
-                JOIN wc_job_receipts r ON r.job_id = b.job_id
-                WHERE r.job_id = ?1 AND r.client_id = b.client_id
-                  AND r.runner_instance_id = b.runner_instance_id AND r.kind = b.kind
-                  AND json_valid(r.snapshot)
-                  AND json_extract(r.snapshot, '$.request_id') = b.request_id
-                  AND json_extract(r.snapshot, '$.context.runtime_project_id') = p.project_id
-                  AND json_extract(r.snapshot, '$.command_execution_state') IN ('completed','not_started')
-                  AND json_extract(r.snapshot, '$.ended_at') IS NOT NULL
-            )", [&receipt.snapshot.job_id])?;
         // Bound history by logical Runner, across process replacements and auth
         // partitions. Oldest-first, with a stable tie break for same-second jobs.
         tx.execute(

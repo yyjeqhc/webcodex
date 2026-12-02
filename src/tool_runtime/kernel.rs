@@ -58,8 +58,6 @@ pub(crate) struct ToolCallRequest {
 pub(crate) struct ToolInvocationMetadata {
     /// Explicit presentation request; never dispatch or continuation authority.
     pub(crate) compact_execution: bool,
-    /// An immutable selector, never authority until canonical Job admission.
-    pub(crate) agent_task_attempt_ref: Option<String>,
     /// Adapter-selected discovery subset, bounded by the static registry. This
     /// only narrows catalog visibility; dispatch never consults it for authority.
     pub(crate) discovery_tools: Option<std::collections::BTreeSet<String>>,
@@ -380,13 +378,6 @@ impl ToolRuntime {
                 return outcome;
             }
         }
-        if invocation_metadata.agent_task_attempt_ref.is_some()
-            && (!super::project_attempt_admission::supports_attempt_effect_tool(&request.tool_name) || control.is_some())
-        {
-            return ToolCallOutcome::rejected(ToolCallErrorStatus::InvalidArguments {
-                message: "Attempt-scoped execution supports non-interactive run_process, run_script, run_shell and edit_project_files without control sidecars".into(),
-            });
-        }
         let ack_ref = invocation_metadata.ack_ref.clone();
         let window_reply = invocation_metadata.window_reply.clone();
         let mut recorder_metadata =
@@ -511,7 +502,6 @@ impl ToolRuntime {
                     context_request,
                     capabilities,
                     discovery_tools: invocation_metadata.discovery_tools.clone(),
-                    agent_task_attempt_ref: invocation_metadata.agent_task_attempt_ref,
                     return_timing,
                     ..super::dispatch::DispatchContext::new(context)
                 },

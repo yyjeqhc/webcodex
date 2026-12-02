@@ -14,16 +14,6 @@ pub use console_snapshot::{
 };
 mod execution_admission;
 pub use execution_admission::ExecutionAdmissionError;
-
-/// Exact server-allocated identity passed to a pre-enqueue admission hook.
-pub struct JobAdmissionIdentity<'a> {
-    pub job_id: &'a str,
-    pub request_id: &'a str,
-    pub client_id: &'a str,
-    pub runner_instance_id: &'a str,
-    pub project_id: &'a str,
-    pub kind: &'a str,
-}
 mod job_index;
 mod job_input;
 mod job_status;

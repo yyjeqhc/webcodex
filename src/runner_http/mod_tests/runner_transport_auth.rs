@@ -78,16 +78,3 @@ fn oauth_bridge_token_remains_blocked_from_runner_transport() {
             .contains("missing required scope")
     );
 }
-
-#[test]
-fn scoped_edit_recovery_requires_client_bound_result_token() {
-    use crate::runner_http::auth::require_edit_receipt_recovery_auth;
-    let allowed=agent_auth_context("alice","client-one",vec!["agent:result"]);
-    assert!(require_edit_receipt_recovery_auth(Some(&allowed),"client-one").is_ok());
-    assert!(require_edit_receipt_recovery_auth(Some(&allowed),"client-two").is_err());
-    let no_scope=agent_auth_context("alice","client-one",vec!["agent:poll"]);
-    assert!(require_edit_receipt_recovery_auth(Some(&no_scope),"client-one").is_err());
-    assert!(require_edit_receipt_recovery_auth(Some(&auth_context(None,true)),"client-one").is_err());
-    assert!(require_edit_receipt_recovery_auth(Some(&auth_context(Some("alice"),false)),"client-one").is_err());
-    assert!(require_edit_receipt_recovery_auth(None,"client-one").is_err());
-}

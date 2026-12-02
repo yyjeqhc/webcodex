@@ -441,28 +441,6 @@ impl RunnerRegistry {
             else {
                 return Err(format!("unknown shell client: {}", body.client_id));
             };
-            if inner.pending_by_id.get(&request_id).is_some_and(|p|
-                p.request.kind=="file_apply_text_edits" &&
-                p.request.requested_by==webcodex_core::runner_protocol::SCOPED_EDIT_RECEIPT_REQUESTED_BY) {
-                if !inner.runners[&body.client_id].runner_features.supports(RunnerFeature::DurableEditReceiptOutbox) {
-                    if let Some(mut pending)=take_pending_request_locked(&mut inner,&request_id){
-                        if let Some(waiter)=pending.waiter.take(){
-                            let _=waiter.send(ShellRunResponse{
-                                success:false,request_id:request_id.clone(),client_id:body.client_id.clone(),
-                                cwd:None,command_preview:String::new(),exit_code:None,stdout:None,stderr:None,
-                                stdout_truncated:false,stderr_truncated:false,duration_ms:None,
-                                error:Some("Scoped Edit capability changed before dispatch".into()),
-                                request_dispatched:Some(false),command_execution_state:Some(ShellCommandExecutionState::NotStarted),
-                            });
-                        }
-                    }
-                    continue;
-                }
-                let partition = super::receipts::edit_receipt_partition(&inner.runners[&body.client_id]);
-                // Never expose an unrecorded scoped request. A storage error
-                // leaves the pin unresolved; do not retry its execution.
-                self.inner.mark_edit_dispatch(&request_id,&body.client_id,&body.runner_instance_id,&partition)?;
-            }
             let Some((request, operation, job_id, queue_wait)) =
                 inner.pending_by_id.get_mut(&request_id).map(|pending| {
                     pending.dispatched = true;
@@ -524,42 +502,6 @@ impl RunnerRegistry {
         self.complete_checked(payload, Some(connection_id)).await
     }
 
-    /// Root HTTP auth must first prove the caller is a client-bound Agent
-    /// Token. Unlike ordinary completion, this path never updates old
-    /// instance liveness or resolves any in-memory pending request.
-    pub async fn recover_scoped_edit_receipt(
-        &self, recovery: webcodex_core::runner_protocol::RunnerRecoveredEditReceipt,
-        access: &crate::RunnerAccess,
-    ) -> Result<(),String> {
-        let body=&recovery.receipt.result;
-        validate_id(&body.client_id,"client_id")?;
-        validate_id(&body.request_id,"request_id")?;
-        validate_runner_instance_id(&body.runner_instance_id)?;
-        validate_runner_instance_id(&recovery.recovering_runner_instance_id)?;
-        if body.runner_instance_id==recovery.recovering_runner_instance_id {
-            return Err("Scoped Edit recovery requires a distinct current Runner instance".into());
-        }
-        let mut inner=self.inner.lock().await;
-        self.prune_expired_shared_key_runners_locked(&mut inner,now_ts());
-        assert_active_instance_locked(&inner,&body.client_id,&recovery.recovering_runner_instance_id)?;
-        let runner=&inner.runners[&body.client_id];
-        crate::access_control::assert_runner_access(Some(access),runner)?;
-        if access.owner_bypass || access.group != runner.auth_group
-            || access.username.as_deref() != runner.owner.as_deref()
-            || matches!(runner.auth_group,Some(crate::RunnerAccessGroup::SharedKey(_)|crate::RunnerAccessGroup::OpenAnonymous))
-            || !runner.runner_features.supports(RunnerFeature::DurableEditReceiptRecovery)
-            || inner.pending_by_id.contains_key(&body.request_id) {
-            return Err("Scoped Edit recovery authority unavailable".into());
-        }
-        // The original exact instance/request/partition and dispatch intent
-        // remain immutable in the Store. Unknown IDs do not get an ACK.
-        let partition=super::receipts::edit_receipt_partition(runner);
-        if !self.inner.record_edit_result(&recovery.receipt,&partition)? {
-            return Err("Unknown scoped Edit recovery receipt".into());
-        }
-        Ok(())
-    }
-
     async fn complete_checked(
         &self,
         payload: RunnerResultPayload,
@@ -588,26 +530,12 @@ impl RunnerRegistry {
                 runner.last_seen = now_ts();
             }
         }
-        // A scoped Edit can be reconciled even if its original waiter or
-        // entire Registry disappeared. Only the authenticated current Runner
-        // instance and persisted request binding can supply evidence.
-        let maybe_edit = inner.pending_by_id.get(&body.request_id)
-            .is_none_or(|p|p.request.kind=="file_apply_text_edits" && p.dispatched);
-        let recorded_edit = if maybe_edit {
-            let partition = super::receipts::edit_receipt_partition(&inner.runners[&body.client_id]);
-            self.inner.record_edit_result(&payload,&partition)?
-        } else { false };
         let Some(pending) = inner.pending_by_id.get(&body.request_id) else {
-            if recorded_edit { return Ok(()); }
             return Err(format!(
                 "unknown or expired shell request: {}",
                 body.request_id
             ));
         };
-        if pending.request.requested_by==webcodex_core::runner_protocol::SCOPED_EDIT_RECEIPT_REQUESTED_BY
-            && (!pending.dispatched || !recorded_edit) {
-            return Err("Scoped Edit requires a committed durable receipt before acknowledgment".into());
-        }
         if pending.request.client_id != body.client_id {
             return Err("request_id does not belong to client_id".to_string());
         }

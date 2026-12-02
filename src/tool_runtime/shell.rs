@@ -349,6 +349,7 @@ impl ToolRuntime {
             None,
             None,
             None,
+            None,
         )
         .await
     }
@@ -367,7 +368,27 @@ impl ToolRuntime {
         ssh_resource: Option<&str>,
         session_id: Option<&str>,
         auth: Option<&AuthContext>,
+        agent_task_attempt_ref: Option<&str>,
     ) -> ToolResult {
+        let scoped = match agent_task_attempt_ref {
+            Some(selector) => {
+                let Some(index) = super::agent_task::parse_agent_task_attempt_ref(selector) else {
+                    return process_tool_failure_result("Invalid Attempt selector", "invalid_arguments", ShellCommandExecutionState::NotStarted);
+                };
+                if ssh_resource.is_some() || auth.is_none() {
+                    return process_tool_failure_result("Attempt-scoped shell requires authenticated local Runner execution", "permission_denied", ShellCommandExecutionState::NotStarted);
+                }
+                let principal = match super::agent_task::task_principal(auth) {
+                    Ok(principal) => principal,
+                    Err(result) => return result,
+                };
+                let Some(db) = self.communication_db.as_ref() else {
+                    return process_tool_failure_result("Attempt store unavailable", "runtime_error", ShellCommandExecutionState::NotStarted);
+                };
+                Some((db, principal, index))
+            }
+            None => None,
+        };
         if login && (shell != Some(ExecutionShell::Bash) || ssh_resource.is_some()) {
             return process_tool_failure_result(
                 "run_shell login=true requires local shell=bash".to_string(),
@@ -523,7 +544,7 @@ impl ToolRuntime {
             }
             _ => command.clone(),
         };
-        let handoff_requested = ssh_resource.is_none() && timeout > budget.sync_wait_secs;
+        let handoff_requested = ssh_resource.is_none() && (timeout > budget.sync_wait_secs || scoped.is_some());
         let async_handoff_available = if handoff_requested {
             let features = match self
                 .runner_registry
@@ -584,10 +605,29 @@ impl ToolRuntime {
             );
             return result;
         }
+        if scoped.is_some() && !async_handoff_available {
+            return process_tool_failure_result(
+                "Attempt-scoped shell requires durable Runner Job support; command not started",
+                "capability_unavailable", ShellCommandExecutionState::NotStarted);
+        }
         if async_handoff_available {
+            let mut operation_pin = None;
+            let mut reserve = |identity: webcodex_runner_registry::JobAdmissionIdentity<'_>| -> Result<(), String> {
+                let (db, principal, selector) = scoped.as_ref().ok_or("Attempt scope unavailable")?;
+                operation_pin = Some(db.reserve_agent_task_job_operation(principal, *selector,
+                    identity.project_id, webcodex_store::AgentTaskOperationJob {
+                        job_id: identity.job_id, request_id: identity.request_id,
+                        client_id: identity.client_id, runner_instance_id: identity.runner_instance_id,
+                        kind: identity.kind,
+                    }).map_err(|error| format!("{}: {}", error.code(), error.message()))?);
+                Ok(())
+            };
+            let admission = if scoped.is_some() {
+                Some(&mut reserve as &mut (dyn FnMut(webcodex_runner_registry::JobAdmissionIdentity<'_>) -> Result<(), String> + Send))
+            } else { None };
             let job = self
                 .runner_registry
-                .start_job(
+                .start_job_with_admission(
                     JobStartRequest {
                         client_id: client_id.clone(),
                         cwd: effective_cwd.clone(),
@@ -605,18 +645,27 @@ impl ToolRuntime {
                             project_cwd: Some(resolved_cwd.clone()),
                             purpose: Some(declared_purpose.as_str().to_string()),
                             shell: Some(actual_shell.to_string()),
-                            visibility: ShellJobVisibility::HiddenUntilHandoff,
+                            visibility: if scoped.is_some() { ShellJobVisibility::Public }
+                                else { ShellJobVisibility::HiddenUntilHandoff },
                         },
                         codex: None,
                     },
                     "tool_runtime".to_string(),
                     crate::runner_http::runner_access_from_auth(auth).as_ref(),
                     None,
+                    admission,
                 )
                 .await;
             let job = match job {
                 Ok(job) => job,
                 Err(error) => {
+                    // This non-detached admission path cannot return Err after enqueue.
+                    // Release only the exact pin created by this rejected request.
+                    if let (Some((db, _, _)), Some(pin)) = (scoped.as_ref(), operation_pin.as_ref()) {
+                        if let Err(settle_error) = db.settle_verified_agent_task_operation(pin) {
+                            tracing::warn!("rejected shell admission pin remains unresolved: {}", settle_error.code());
+                        }
+                    }
                     let mut result = execution_admission_failure_result(
                         error,
                         "confirm the Runner is connected and retry only after confirming no shell Job started.",
@@ -638,6 +687,23 @@ impl ToolRuntime {
                     return result;
                 }
             };
+            if scoped.is_some() {
+                // The admission snapshot is queued and includes the exact
+                // public Job observation token. Do not route through hidden
+                // synchronous cleanup, even if execution already finished.
+                let (state, started) = super::structured_execution::continued_execution_state(
+                    &job.status, job.started_at.is_some());
+                let observation = super::structured_execution::StructuredJobObservation {
+                    job, stdout_tail: String::new(), stderr_tail: String::new(),
+                    stdout_lines: 0, stderr_lines: 0, stdout_truncated: false, stderr_truncated: false,
+                };
+                let mut result = super::structured_execution::continued_structured_job_result(
+                    observation, state, started, budget, &command_summary, declared_purpose);
+                add_timeout_cap_notice(&mut result, timeout_notice);
+                decorate_execution_output(&mut result.output, declared_purpose,
+                    &command_summary, &resolved_cwd, actual_shell, "agent");
+                return result;
+            }
             let mut result = match await_structured_job_result(
                 self.runner_registry.clone(),
                 job.job_id,

@@ -25,7 +25,7 @@ fn format_agent_task_attempt_ref(index: u64) -> String {
     format!("{AGENT_TASK_ATTEMPT_REF_PREFIX}{index}")
 }
 
-fn parse_agent_task_attempt_ref(raw: &str) -> Option<u64> {
+pub(crate) fn parse_agent_task_attempt_ref(raw: &str) -> Option<u64> {
     let digits = raw.strip_prefix(AGENT_TASK_ATTEMPT_REF_PREFIX)?;
     if digits.is_empty()
         || digits.len() > 19
@@ -49,7 +49,7 @@ fn attempt_selector_error(error_kind: &str, message: &str) -> ToolResult {
     .with_recovery(RecoveryKind::FixInput)
 }
 
-fn task_principal(
+pub(super) fn task_principal(
     auth: Option<&AuthContext>,
 ) -> Result<crate::db::CommunicationPrincipal, ToolResult> {
     super::communication::communication_principal(auth)

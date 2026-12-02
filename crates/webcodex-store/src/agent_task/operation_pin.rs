@@ -24,6 +24,15 @@ pub struct AgentTaskOperationPin {
     pin_id: String,
 }
 
+/// Identity allocated by the canonical Runner admission path before enqueue.
+pub struct AgentTaskOperationJob<'a> {
+    pub job_id: &'a str,
+    pub request_id: &'a str,
+    pub client_id: &'a str,
+    pub runner_instance_id: &'a str,
+    pub kind: &'a str,
+}
+
 fn unresolved_error() -> CommunicationStoreError {
     CommunicationStoreError::new(
         "agent_task_operation_unresolved",
@@ -64,6 +73,54 @@ impl Database {
         principal: &CommunicationPrincipal,
         attempt_ref_index: u64,
         authorized_project_id: &str,
+    ) -> Result<AgentTaskOperationPin, CommunicationStoreError> {
+        self.reserve_agent_task_operation_inner(
+            principal,
+            attempt_ref_index,
+            authorized_project_id,
+            None,
+        )
+    }
+
+    /// The exact Job identity and pin are committed in the same transaction
+    /// before the Runner can observe the request. No caller-provided Job ID.
+    pub fn reserve_agent_task_job_operation(
+        &self,
+        principal: &CommunicationPrincipal,
+        attempt_ref_index: u64,
+        authorized_project_id: &str,
+        job: AgentTaskOperationJob<'_>,
+    ) -> Result<AgentTaskOperationPin, CommunicationStoreError> {
+        if [
+            job.job_id,
+            job.request_id,
+            job.client_id,
+            job.runner_instance_id,
+            job.kind,
+        ]
+        .iter()
+        .any(|s| s.is_empty() || s.len() > 128 || s.contains('\0'))
+            || job.kind != "shell"
+        {
+            return Err(CommunicationStoreError::new(
+                "invalid_agent_task_operation_job",
+                "Invalid canonical shell Job identity",
+            ));
+        }
+        self.reserve_agent_task_operation_inner(
+            principal,
+            attempt_ref_index,
+            authorized_project_id,
+            Some(job),
+        )
+    }
+
+    fn reserve_agent_task_operation_inner(
+        &self,
+        principal: &CommunicationPrincipal,
+        attempt_ref_index: u64,
+        authorized_project_id: &str,
+        job: Option<AgentTaskOperationJob<'_>>,
     ) -> Result<AgentTaskOperationPin, CommunicationStoreError> {
         // The immutable reference cannot retarget between lookup and validation.
         let record = self
@@ -134,6 +191,23 @@ impl Database {
                 ],
             )
             .map_err(store_error)?;
+        if let Some(job) = job {
+            transaction
+                .execute(
+                    "INSERT INTO wc_agent_task_operation_jobs
+                 (pin_id, job_id, request_id, client_id, runner_instance_id, kind)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        pin_id,
+                        job.job_id,
+                        job.request_id,
+                        job.client_id,
+                        job.runner_instance_id,
+                        job.kind
+                    ],
+                )
+                .map_err(store_error)?;
+        }
         transaction.commit().map_err(store_error)?;
         Ok(AgentTaskOperationPin {
             task_id: record.task_id,

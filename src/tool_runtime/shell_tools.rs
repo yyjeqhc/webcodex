@@ -10,6 +10,7 @@ impl ToolRuntime {
         ssh_resource: Option<&str>,
         validation_assertion_name: Option<&str>,
         auth: Option<&AuthContext>,
+        agent_task_attempt_ref: Option<&str>,
     ) -> ToolResult {
         match call {
             ToolCall::RunProcess {
@@ -134,6 +135,7 @@ impl ToolRuntime {
                     ssh_resource,
                     session_id.as_deref(),
                     auth,
+                    agent_task_attempt_ref,
                 )
                 .await
             }

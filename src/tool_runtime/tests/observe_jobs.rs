@@ -2715,3 +2715,90 @@ async fn observe_jobs_metrics_sum_utf8_bytes_of_returned_producer_output() {
         "the metric must aggregate the bounded stdout and stderr bytes"
     );
 }
+
+#[tokio::test]
+async fn attempt_scoped_shell_admits_and_settles_exact_public_job() {
+    use crate::db::{NewAgentIdentity, NewAgentTask, NewAgentEndpoint};
+    use crate::runner_protocol::ShellCommandExecutionState;
+    use crate::tool_runtime::kernel::{ToolInvocationMetadata, ToolProtocolCapabilities};
+    let temp = tempfile::tempdir().unwrap();
+    let db = Arc::new(crate::Database::open(&temp.path().join("attempt-shell.db")).unwrap());
+    let registry = Arc::new(crate::job_receipts::production_registry(db.clone()).await);
+    let runtime = ToolRuntime::new(registry, Arc::new(RuntimeInfo::default()))
+        .with_communication_database(db.clone());
+    let client = "attempt-shell-receipt";
+    register_agent(&runtime, client, Some("tester"), RunnerCapabilities {
+        shell: true, async_jobs: true, async_shell_jobs: true, ..Default::default()
+    }).await;
+    let auth = bootstrap_auth_context();
+    let owner = super::super::communication::communication_principal(Some(&auth)).unwrap();
+    let project = agent_test_project_id(client);
+    let agent = db.create_agent_identity(&owner, NewAgentIdentity {
+        handle: "attempt-shell-agent".into(), display_name: "Attempt shell".into(),
+        description: "".into(), specialty_labels: vec![], idempotency_key: "agent".into(),
+    }).unwrap().agent.agent_id;
+    let task = db.create_agent_task(&owner, NewAgentTask {
+        title: "Shell receipt".into(), instruction: "Execute one shell job".into(),
+        assignee_agent_id: Some(agent.clone()), source_conversation_id: None, source_message_id: None,
+        referenced_project_id: Some(project.clone()), idempotency_key: "task".into(),
+    }).unwrap().task.summary.task_id;
+    let started = db.start_agent_task_attempt(&owner, &task, &agent, "attempt").unwrap();
+    let execution = db.start_agent_task_endpoint_continuation(
+        &owner, &task, &started.attempt.attempt_id, &agent, &started.attempt_fence,
+        started.attempt.attempt_controller_generation,
+    ).unwrap().execution;
+    let endpoint = db.attach_agent_endpoint(&owner, NewAgentEndpoint {
+        agent_id: agent.clone(), host: "ChatGPT".into(), client_attachment_id: Some("view".into()),
+        wake_capable: true, idempotency_key: "endpoint".into(),
+    }).unwrap().endpoint;
+    let claim = db.claim_next_agent_wake(&owner, &agent, &endpoint.endpoint_id,
+        endpoint.controller_generation, "mcp_app").unwrap().unwrap();
+    assert_eq!(claim.wake.wake_id, execution.wake_id);
+    db.prepare_agent_wake_dispatch(&owner, &agent, &endpoint.endpoint_id,
+        endpoint.controller_generation, &claim.wake.wake_id, &claim.attempt.attempt_id,
+        &claim.claim_fence, &claim.consume_token).unwrap();
+    db.complete_agent_wake_delivery(&owner, &agent, &endpoint.endpoint_id,
+        endpoint.controller_generation, &claim.wake.wake_id, &claim.attempt.attempt_id,
+        &claim.claim_fence).unwrap();
+    db.consume_agent_wake(&owner, &agent, &endpoint.endpoint_id,
+        endpoint.controller_generation, &claim.wake.wake_id, &claim.consume_token).unwrap();
+    let pin = db.live_agent_task_attempt_pin(&owner, &task).unwrap().unwrap();
+    let selector = db.get_or_create_agent_task_attempt_reference(
+        &owner, &task, &pin.attempt_id, &agent, &pin.attempt_fence,
+        pin.attempt_controller_generation, chrono::Utc::now().timestamp_millis(),
+    ).unwrap().ref_index;
+    let call = || runtime.call_tool_with_invocation_metadata(
+        ToolCallRequest {tool_name: "run_shell".into(), arguments: json!({
+            "project": project, "command":"printf scoped", "timeout_secs":1
+        })},
+        ToolCallContext {transport: ToolTransport::Mcp, session_id:None, auth:Some(&auth),
+            window:None, record_oauth_scope_denials:false, host_file_import_trust:HostFileImportTrust::Untrusted},
+        ToolInvocationMetadata {agent_task_attempt_ref:Some(format!("~ta{selector}")), ..Default::default()},
+        ToolProtocolCapabilities::default(),
+    );
+    let result = call().await.result.unwrap();
+    assert!(result.success, "{:?}", result);
+    assert_eq!(result.output["execution_state"], "pending", "{:?}", result);
+    assert_eq!(result.output["continuation"]["tool"], "observe_jobs");
+    let job = result.output["continuation"]["arguments"]["items"][0]["job_id"]
+        .as_str().unwrap().to_string();
+    let request = wait_for_patch_agent_request(&runtime, client).await;
+    assert_eq!(request.job_id.as_deref(), Some(job.as_str()));
+    let handoff = || db.handoff_agent_task_endpoint_continuation(
+        &owner, &task, &pin.attempt_id, &agent, &pin.attempt_fence, pin.attempt_controller_generation);
+    assert_eq!(handoff().unwrap_err().code(), "agent_task_operation_unresolved");
+    let competing = call().await.result.unwrap();
+    assert!(!competing.success, "{:?}", competing);
+    runtime.runner_registry.update_job(RunnerJobUpdateRequest {
+        request_id:Some(request.request_id), exit_code:Some(0),
+        command_execution_state:Some(ShellCommandExecutionState::Completed),
+        stdout_chunk:Some("scoped".into()),
+        ..runner_job_update(client.into(), "inst".into(), job.clone(), "completed".into(), true)
+    }).await.unwrap();
+    let receipts = db.load_job_receipts(chrono::Utc::now().timestamp()).unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].snapshot.job_id, job);
+    assert!(handoff().unwrap().state_changed);
+    let stale = call().await.result.unwrap();
+    assert!(!stale.success, "old Attempt must not admit a new shell: {:?}", stale);
+}

@@ -5996,3 +5996,64 @@ fn operation_pin_survives_controller_generation_replacement() {
     assert!(!db.settle_verified_agent_task_operation(&admitted).unwrap());
     assert!(db.settle_verified_agent_task_operation(&admitted_next).unwrap());
 }
+
+#[test]
+fn operation_job_receipt_settles_only_exact_conclusive_identity() {
+    use webcodex_core::runner_job_receipt::RetainedJobReceipt;
+    use webcodex_core::runner_protocol::{ShellCommandExecutionState, JOB_TERMINAL_RETENTION_SECS};
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("operation-job-receipt.db");
+    let db = Database::open(&path).unwrap();
+    let owner = principal('f');
+    let fixture = dispatched_endpoint_takeover_fixture(&db, &owner, "pin-receipt", wall_now_ms());
+    db.consume_agent_wake(&owner, &fixture.assignee, &fixture.endpoint_id,
+        fixture.endpoint_controller_generation, &fixture.wake_id, &fixture.consume_token).unwrap();
+    let project = "agent:receipt-runner:reference-only";
+    db.conn_for_tests().execute("UPDATE wc_agent_tasks SET referenced_project_id = ?1 WHERE task_id = ?2",
+        params![project, fixture.task_id]).unwrap();
+    let selector = operation_pin_ref(&db, &owner, &fixture.task_id);
+    let make_receipt = |id: &str, state: Option<ShellCommandExecutionState>| {
+        let now = chrono::Utc::now().timestamp();
+        RetainedJobReceipt {
+            client_id: "receipt-runner".into(), runner_instance_id: "old-instance".into(),
+            auth_group: None, owner_at_admission: Some("alice".into()), kind: "shell".into(),
+            terminal_observed_at: now, expires_at: now + JOB_TERMINAL_RETENTION_SECS,
+            snapshot: serde_json::from_value(serde_json::json!({
+                "job_id": id, "request_id": format!("req-{id}"), "status": "completed",
+                "update_seq": 3, "created_at": now - 2, "started_at": now - 1,
+                "ended_at": now, "exit_code": 0, "command_execution_state": state,
+                "context": {"command_preview": "echo done", "runtime_project_id": project}
+            })).unwrap(),
+        }
+    };
+    let reserve = |db: &Database, id: &str| {
+        db.reserve_agent_task_job_operation(&owner, selector, project, crate::AgentTaskOperationJob {
+            job_id: id, request_id: &format!("req-{id}"), client_id: "receipt-runner",
+            runner_instance_id: "old-instance", kind: "shell",
+        }).unwrap()
+    };
+    let pin = reserve(&db, "unknown-job");
+    let unknown = make_receipt("unknown-job", None);
+    db.upsert_job_receipt(&unknown, unknown.terminal_observed_at).unwrap();
+    let contradiction = make_receipt("unknown-job", Some(ShellCommandExecutionState::Completed));
+    db.upsert_job_receipt(&contradiction, contradiction.terminal_observed_at).unwrap();
+    assert!(db.reserve_agent_task_operation(&owner, selector, project).is_err());
+    // Test-only explicit settlement after trusted verification; a conflicting
+    // replay by itself cannot establish the original outcome.
+    assert!(db.settle_verified_agent_task_operation(&pin).unwrap());
+    let _pin = reserve(&db, "exact-job");
+    let wrong = make_receipt("different-job", Some(ShellCommandExecutionState::Completed));
+    db.upsert_job_receipt(&wrong, wrong.terminal_observed_at).unwrap();
+    assert!(db.reserve_agent_task_operation(&owner, selector, project).is_err());
+    drop(db);
+    let db = Database::open(&path).unwrap();
+    let exact = make_receipt("exact-job", Some(ShellCommandExecutionState::Completed));
+    db.upsert_job_receipt(&exact, exact.terminal_observed_at).unwrap();
+    let next = db.reserve_agent_task_operation(&owner, selector, project).unwrap();
+    db.upsert_job_receipt(&exact, exact.terminal_observed_at).unwrap();
+    assert!(db.reserve_agent_task_operation(&owner, selector, project).is_err());
+    assert!(db.settle_verified_agent_task_operation(&next).unwrap());
+    let count: i64 = db.conn_for_tests().query_row(
+        "SELECT COUNT(*) FROM wc_agent_task_operation_jobs", [], |row| row.get(0)).unwrap();
+    assert_eq!(count, 0);
+}

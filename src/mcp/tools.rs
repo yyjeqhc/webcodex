@@ -764,6 +764,12 @@ fn invocation_envelope_schema(tool_name: &str, full: bool) -> Value {
             "description":"For run_process, run_script, run_shell, project_build, run_skill_resource and observe_jobs only. Opt in to output.execution (or items[].execution) control facts and separate details. Only outcome=passed proves execution success; outer success may mean acceptance. Retains logs and collaboration obligations. Does not wait, retry or authorize dependent work."
         }));
     }
+    if allowed.contains(&"attempt_ref") {
+        properties.insert("attempt_ref".into(), json!({
+            "type":"string", "pattern":"^~ta[1-9][0-9]{0,18}$",
+            "description":"Opt-in exact consumed AgentTask Attempt selector for local receipt-backed run_shell. Requires normal Project authorization, durable Jobs, and no control sidecars. Retains execution pin until authoritative outcome; never retry an unresolved operation."
+        }));
+    }
     if allowed.contains(&"record") {
         properties.insert(
             "record".to_string(),

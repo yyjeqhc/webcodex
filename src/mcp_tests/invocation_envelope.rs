@@ -334,7 +334,7 @@ fn invocation_envelope_error_precedence_and_control_privacy_stay_stable() {
         "resolve": null, "reply": null, "context": null
     });
     for (field, expected) in [
-        ("unsupported", "unsupported _wc field 'unsupported' for tool 'call_runtime_tool'; supported _wc fields: record, ack, ack_ref, resolve, context, compact_execution, reply, control"),
+        ("unsupported", "unsupported _wc field 'unsupported' for tool 'call_runtime_tool'; supported _wc fields: record, ack, ack_ref, resolve, context, compact_execution, attempt_ref, reply, control"),
         ("control", "_wc.control requires closed before/communication/after_success objects with bounded canonical operations"),
         ("compact_execution", "_wc.compact_execution must be a boolean"),
         ("record", "field '_wc.record' must be a non-empty string"),
@@ -347,5 +347,23 @@ fn invocation_envelope_error_precedence_and_control_privacy_stay_stable() {
         let mut arguments = json!({"_wc": envelope});
         assert_eq!(parse_mcp_invocation_envelope("call_runtime_tool", &mut arguments, true).unwrap_err(), expected);
         envelope.as_object_mut().unwrap().remove(field);
+    }
+}
+
+#[test]
+fn invocation_envelope_attempt_ref_is_shell_only_and_never_business_authority() {
+    let business = json!({"project":"proj","command":"pwd"});
+    let mut args = business.clone();
+    args["_wc"] = json!({"attempt_ref":"~ta42"});
+    let parsed = parse_mcp_invocation_envelope("run_shell", &mut args, true).unwrap();
+    assert_eq!(args,business);
+    assert_eq!(parsed.metadata.agent_task_attempt_ref.as_deref(), Some("~ta42"));
+    for (tool, full, selector) in [
+        ("run_shell", false, "~ta42"), ("read_files", true, "~ta42"),
+        ("run_shell", true, "~ta0"), ("run_shell", true, "not-a-ref"),
+    ] {
+        let mut args = business.clone();
+        args["_wc"] = json!({"attempt_ref":selector});
+        assert!(parse_mcp_invocation_envelope(tool, &mut args, full).is_err());
     }
 }

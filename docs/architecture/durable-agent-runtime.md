@@ -980,14 +980,32 @@ reconciliation required. Concurrent reservation and handoff serialize on the
 same Store transaction boundary. A stale settlement cannot delete a new pin.
 The pin has no time-based expiry, and survives reopening the database.
 
-This foundation is deliberately not enabled on ordinary tool dispatch yet.
-The next integration must bind pins to canonical Runner invocation/Job
-identities and reconcile their authoritative terminal/no-effect receipts across
-process restart. A dropped request, returned async Job handle, or expired
-lease alone cannot settle a pin. Mandatory coverage of mutating Project
-operations and authenticated model-turn attribution are still required before
-automated takeover can be enabled. Old reference rejection is not proof that
-an old model cannot read a newer reference. The watchdog remains diagnostic-only.
+#### Opt-in local shell admission and durable settlement
+
+A full MCP `run_shell` invocation may explicitly supply `_wc.attempt_ref`
+with the immutable consumed Attempt selector. This selector does not replace
+normal Project and Runner authorization. Control sidecars, SSH and legacy
+non-Job execution are rejected for this opt-in path. Canonical Runner admission
+allocates the exact Job, request and Runner instance identities, then
+synchronously persists the operation pin and association before enqueue.
+A rejected pre-enqueue admission settles only its own exact reservation.
+
+Scoped shell calls always return the existing public Job observation
+continuation, even with a short execution timeout. They do not use hidden Job
+terminal cleanup. The existing immutable SQLite terminal receipt transaction
+settles an associated pin only for an exact Job/request/Runner/Project/kind
+match with explicit completed or not-started command execution state. Missing
+lifecycle, timeout, uncertain outcome and contradictory receipt replay do not
+authorize another writer. The association survives Server restart. A crash
+after reservation but before enqueue can leave an unresolved pin; it must not
+be cleared merely because no Job can be observed.
+
+This is an opt-in shell path, not mandatory project fencing. Ordinary unscoped
+shell calls, Edit, other execution tools and external actors are not fenced by
+this integration. Authenticated model-turn attribution and the remaining
+write/Job admission coverage are still necessary before automated takeover.
+Old reference rejection is not proof that an old model cannot read a newer
+reference. The watchdog remains diagnostic-only.
 
 An explicit model-turn handoff uses the existing
 `start_agent_task_endpoint_continuation` with `handoff=true` and the exact

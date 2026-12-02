@@ -113,6 +113,15 @@ impl Database {
                 created_at_unix_ms INTEGER NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS wc_agent_task_operation_jobs (
+                pin_id TEXT PRIMARY KEY REFERENCES wc_agent_task_operation_pins(pin_id) ON DELETE CASCADE,
+                job_id TEXT NOT NULL UNIQUE,
+                request_id TEXT NOT NULL,
+                client_id TEXT NOT NULL,
+                runner_instance_id TEXT NOT NULL,
+                kind TEXT NOT NULL
+            );
+
             CREATE UNIQUE INDEX IF NOT EXISTS idx_wc_agent_task_attempts_one_active
                 ON wc_agent_task_attempts(task_id) WHERE state = 'active';
             CREATE INDEX IF NOT EXISTS idx_wc_agent_task_attempts_task_number

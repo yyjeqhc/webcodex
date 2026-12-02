@@ -222,6 +222,7 @@ impl AuthorizedDispatch<'_, '_> {
                         validation_assertion_name,
                         project_resolution,
                         structured_handoff_max_secs,
+                        context.agent_task_attempt_ref.as_deref(),
                     )
                     .await
             }

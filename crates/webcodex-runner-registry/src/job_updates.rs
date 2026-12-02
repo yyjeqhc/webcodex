@@ -719,6 +719,22 @@ impl RunnerRegistry {
         access: Option<&crate::RunnerAccess>,
         detached_initiator: Option<&DetachedInitiatorIdentity>,
     ) -> Result<ShellJobInfo, ExecutionAdmissionError> {
+        self.start_job_with_admission(request, requested_by, access, detached_initiator, None).await
+    }
+
+    /// Server-owned admission hook runs under the registry lock after canonical
+    /// identity allocation and before enqueue. It must not reenter the registry.
+    pub async fn start_job_with_admission(
+        &self,
+        request: JobStartRequest,
+        requested_by: String,
+        access: Option<&crate::RunnerAccess>,
+        detached_initiator: Option<&DetachedInitiatorIdentity>,
+        admission: Option<&mut (dyn FnMut(crate::JobAdmissionIdentity<'_>) -> Result<(), String> + Send)>,
+    ) -> Result<ShellJobInfo, ExecutionAdmissionError> {
+        if admission.is_some() && detached_initiator.is_some() {
+            return Err(ExecutionAdmissionError::invalid_request("Attempt admission does not support detached replay"));
+        }
         let codex = request.codex.clone();
         let plan = start::JobStartPlan::new(request)?;
         let requirements = plan.admission_requirements();
@@ -803,6 +819,17 @@ impl RunnerRegistry {
                     }
                 }
             }
+        }
+        if let Some(admit) = admission {
+            if !self.inner.has_receipt_store() || job_kind != "shell" || detached_intent.is_some() {
+                return Err(ExecutionAdmissionError::invalid_request("Attempt admission requires receipt-backed, non-detached shell Job"));
+            }
+            let project_id = context.runtime_project_id.as_deref()
+                .ok_or_else(|| ExecutionAdmissionError::invalid_request("Attempt admission requires canonical Project"))?;
+            admit(crate::JobAdmissionIdentity {
+                job_id: &job_id, request_id: &request_id, client_id: &client_id,
+                runner_instance_id: &runner_instance_id, project_id, kind: job_kind,
+            }).map_err(ExecutionAdmissionError::permission_denied)?;
         }
         enqueue_pending_request_locked(
             self.telemetry.as_ref(),

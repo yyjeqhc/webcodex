@@ -351,6 +351,8 @@ test("Execution evidence is independent of consumed Wake and updates without a G
   assert.equal(view.nodes["execution-progress"].textContent, "Wake not consumed · recover Host");
   view.toolResult({ goal_plan: {...plan, execution_progress: "attempt_expired"} });
   assert.equal(view.nodes["execution-progress"].textContent, "Attempt expired · inspect and resume");
+  view.toolResult({ goal_plan: {...plan, execution_progress: "consumed_attempt_expired"} });
+  assert.equal(view.nodes["execution-progress"].textContent, "Consumed turn expired · safe takeover blocked");
   view.toolResult({ goal_plan: {...plan, execution_progress: "no_observed_start"} });
   assert.equal(view.nodes["execution-progress"].textContent, "No observed execution start");
   await view.fireTimers(12000);

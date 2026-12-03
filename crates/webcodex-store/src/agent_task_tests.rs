@@ -6116,7 +6116,7 @@ fn execution_progress_real_consumed_wake_and_diagnostics() {
     let db = Database::open(&path).unwrap();
     assert_eq!(db.execution_progress_page(consumed + 94_000, None).unwrap().observations[0], recent);
     let expired = db.execution_progress_page(initial.lease_expires_at_ms, None).unwrap().observations.pop().unwrap();
-    assert_eq!(expired.state, AttemptExpired);
+    assert_eq!(expired.state, ConsumedAttemptExpired);
     assert!(db.recover_unconsumed_goal_attempt(&expired,initial.lease_expires_at_ms).unwrap().is_none());
     assert!(db.reconnect_goal_recovery_candidates(&owner,&fixture.assignee,initial.lease_expires_at_ms).unwrap().observations.is_empty());
     assert_eq!(expired.state_with_active_project_jobs(1), ActiveProjectJobs);
@@ -6128,7 +6128,7 @@ fn execution_progress_real_consumed_wake_and_diagnostics() {
             params![initial.lease_expires_at_ms, fixture.task_attempt_id]).unwrap();
         conn.execute("UPDATE wc_agent_tasks SET state='ready' WHERE task_id=?1",[&fixture.task_id]).unwrap();
     }
-    assert_eq!(db.execution_progress_page(initial.lease_expires_at_ms, None).unwrap().observations[0].state, AttemptExpired);
+    assert_eq!(db.execution_progress_page(initial.lease_expires_at_ms, None).unwrap().observations[0].state, ConsumedAttemptExpired);
     assert_eq!(attempt_lease_expires_at(&db, &fixture.task_attempt_id), initial.lease_expires_at_ms);
 }
 

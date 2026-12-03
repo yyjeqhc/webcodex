@@ -19,6 +19,7 @@ pub enum ExecutionProgressState {
     AwaitingHost,
     WakeUnconsumed,
     AttemptExpired,
+    ConsumedAttemptExpired,
     AwaitingEvidence,
     NoObservedStart,
     RecentExecutionEvidence,
@@ -279,7 +280,11 @@ impl Database {
                 _ => (None, true),
             };
             let state = if now >= lease || attempt_state == "expired" {
-                ExecutionProgressState::AttemptExpired
+                if consumed.is_some() {
+                    ExecutionProgressState::ConsumedAttemptExpired
+                } else {
+                    ExecutionProgressState::AttemptExpired
+                }
             } else if let Some(consumed) = consumed {
                 classify(now, consumed, last, checkpoint, partial)
             } else if wake_state == "retired"

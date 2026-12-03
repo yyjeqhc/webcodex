@@ -951,6 +951,13 @@ progress counter. A consumed Wake alone never proves that engineering started.
 
 An unconsumed Wake is waiting for Host, then overdue after 90 seconds. An
 expired Attempt remains visible until replacement or terminal Task state.
+An expired consumed Attempt is reported separately as `consumed_attempt_expired`
+and cannot enter the unconsumed-recovery path. The Goal card explicitly reports
+that safe takeover is blocked. Generic Project mutation calls are not currently
+bound to the consumed Attempt fence; absence of active Jobs is insufficient to
+prove the previous turn cannot admit a later mutation. Automatic recovery of
+consumed turns requires an enforceable mutation-admission fence or authoritative
+termination evidence, not a shorter timeout.
 The execution diagnostic thresholds are 90 seconds without a correlated execution
 call, 180 seconds since the last observed execution call, and 10 minutes without
 a newer Goal checkpoint. Diagnostics, heartbeats, discovery and checkpoints

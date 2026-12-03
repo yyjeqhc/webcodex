@@ -869,6 +869,11 @@ explicitly allow remote shared-key auth."
                         if seen.insert(key, state) == Some(state) { continue; }
                         use webcodex_store::ExecutionProgressState::*;
                         match state {
+                            ConsumedAttemptExpired => {
+                                tracing::warn!(goal_id = %row.goal_id, task_id = %row.task_id,
+                                    attempt_id = %row.attempt_id,
+                                    "Consumed Attempt expired without terminal handoff; replacement blocked until prior execution is fenced");
+                            }
                             WakeUnconsumed | AttemptExpired | NoObservedStart | NoRecentExecutionEvidence | CheckpointOverdue => {
                                 tracing::warn!(goal_id = %row.goal_id, task_id = %row.task_id,
                                     attempt_id = %row.attempt_id, state = ?state,

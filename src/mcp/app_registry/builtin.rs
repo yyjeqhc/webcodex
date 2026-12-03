@@ -15,7 +15,7 @@ pub(in crate::mcp) const MCP_WORK_RESULT_UI_RESOURCE_URI: &str = "ui://webcodex/
 pub(in crate::mcp) const MCP_SPREADSHEET_UI_RESOURCE_URI: &str = "ui://webcodex/spreadsheet/v5";
 pub(in crate::mcp) const MCP_GOAL_PLAN_UI_RESOURCE_URI: &str = "ui://webcodex/goal-plan/v13";
 pub(in crate::mcp) const MCP_AGENT_CONTINUATION_UI_RESOURCE_URI: &str =
-    "ui://webcodex/agent-continuation/v33";
+    "ui://webcodex/agent-continuation/v34";
 pub(in crate::mcp) const MCP_JOB_TERMINAL_CONTINUATION_UI_RESOURCE_URI: &str =
     "ui://webcodex/job-terminal-continuation/v4";
 
@@ -36,11 +36,17 @@ pub(in crate::mcp) const MCP_PDF_UI_RESOURCE_URI: &str = "ui://webcodex/pdf/v7";
 
 pub(super) static BUILTIN_MCP_APPS: &[BundledMcpApp] = &[
     BundledMcpApp {
-        listing: Some(AppListing { name: "WebCodex PDF", description: "Dedicated read-only PDF reader for one explicitly selected project document." }),
+        listing: Some(AppListing {
+            name: "WebCodex PDF",
+            description: "Dedicated read-only PDF reader for one explicitly selected project document.",
+        }),
         tools: &["present_pdf"],
         tool_title: Some("Open PDF"),
         read_display_modes: &["fullscreen", "inline"],
-        ..BundledMcpApp::template(MCP_PDF_UI_RESOURCE_URI, include_str!("../../mcp_pdf_app.html"))
+        ..BundledMcpApp::template(
+            MCP_PDF_UI_RESOURCE_URI,
+            include_str!("../../mcp_pdf_app.html"),
+        )
     },
     BundledMcpApp {
         listing: Some(AppListing {
@@ -98,7 +104,11 @@ pub(super) static BUILTIN_MCP_APPS: &[BundledMcpApp] = &[
         }),
         // Registry membership is not model visibility or App-tool admission.
         tools: &["present_agent_continuation", "wait_for_agent_events"],
-        ..BundledMcpApp::template(MCP_AGENT_CONTINUATION_UI_RESOURCE_URI, MCP_AGENT_CONTINUATION_APP_HTML)
+        read_display_modes: &["pip", "inline"],
+        ..BundledMcpApp::template(
+            MCP_AGENT_CONTINUATION_UI_RESOURCE_URI,
+            MCP_AGENT_CONTINUATION_APP_HTML,
+        )
     },
     BundledMcpApp {
         listing: Some(AppListing {
@@ -106,10 +116,16 @@ pub(super) static BUILTIN_MCP_APPS: &[BundledMcpApp] = &[
             description: "Job-native Host continuation carrier for one explicit caller-owned Job terminal wait. The View is routing-only: canonical Job terminal truth and the durable delivery fence remain in the existing Job terminal wait ledger, while the App performs bounded state polling and at most one prepared ui/message dispatch.",
         }),
         tools: &["present_job_terminal_continuation"],
-        ..BundledMcpApp::template(MCP_JOB_TERMINAL_CONTINUATION_UI_RESOURCE_URI, MCP_JOB_TERMINAL_CONTINUATION_APP_HTML)
+        ..BundledMcpApp::template(
+            MCP_JOB_TERMINAL_CONTINUATION_UI_RESOURCE_URI,
+            MCP_JOB_TERMINAL_CONTINUATION_APP_HTML,
+        )
     },
     BundledMcpApp {
-        listing: Some(AppListing { name: "WebCodex DOCX", description: "Dedicated read-only DOCX reader for one authorized Project file version. Displays common text, tables and images; no Word-equivalent pagination or editing." }),
+        listing: Some(AppListing {
+            name: "WebCodex DOCX",
+            description: "Dedicated read-only DOCX reader for one authorized Project file version. Displays common text, tables and images; no Word-equivalent pagination or editing.",
+        }),
         tools: &["present_docx"],
         read_display_modes: &["inline", "fullscreen"],
         ..BundledMcpApp::template(MCP_DOCX_UI_RESOURCE_URI, MCP_DOCX_APP_HTML)

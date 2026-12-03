@@ -44,6 +44,65 @@ const prepared = (current = wake, automatic_message = "Exact test continuation")
   app_protocol: { automatic_message },
 });
 const hostMessages = view => view.sent.filter(message => message.method === "ui/message");
+const displayRequests = view => view.sent.filter(message => message.method === "ui/request-display-mode");
+const initDisplay = async (view, modes, displayMode = "inline") => {
+  await view.reply(view.sent[0], { protocolVersion: "2026-01-26",
+    hostContext: { availableDisplayModes: modes, displayMode } });
+};
+
+test("PiP is requested once when advertised; returning inline never reopens automatically", async () => {
+  const view = app("mcp_agent_continuation_app.html");
+  assert.equal(JSON.stringify(view.sent[0].params.appCapabilities.availableDisplayModes), '["inline","pip"]');
+  await initDisplay(view, ["inline","pip"]);
+  assert.equal(displayRequests(view).length, 1);
+  assert.equal(displayRequests(view)[0].params.mode, "pip");
+  view.toolInput(input);
+  await flush();
+  assert.equal(view.calls("bind_agent_continuation").length, 1, "display request cannot block binding");
+  await view.reply(displayRequests(view)[0], { mode: "pip" });
+  assert.equal(view.nodes["display-mode"].textContent, "Return inline");
+  view.notification("ui/notifications/host-context-changed", { displayMode: "inline" });
+  await flush();
+  assert.equal(displayRequests(view).length, 1);
+  assert.equal(view.nodes["display-mode"].textContent, "Float window");
+  view.nodes["display-mode"].onclick();
+  await flush();
+  assert.equal(displayRequests(view).length, 2);
+  await view.reply(displayRequests(view)[1], { mode: "pip" });
+  view.nodes["display-mode"].onclick();
+  await flush();
+  assert.equal(displayRequests(view)[2].params.mode, "inline");
+  await view.reply(displayRequests(view)[2], { mode: "inline" });
+  assert.equal(view.calls("bind_agent_continuation").length, 1);
+});
+
+test("PiP refusal, unavailable mode and late responses preserve the inline Wake path", async () => {
+  for (const modes of [undefined, ["inline"], ["inline","pip"]]) {
+    const view = app("mcp_agent_continuation_app.html");
+    await initDisplay(view, modes);
+    if (modes?.includes("pip")) {
+      assert.equal(displayRequests(view).length, 1);
+      await view.reject(displayRequests(view)[0], {code:-32601,message:"unsupported"});
+      assert.match(view.nodes["display-status"].textContent, /connection unchanged/);
+    } else {
+      assert.equal(displayRequests(view).length, 0);
+      assert.equal(view.nodes["display-mode"].hidden, true);
+    }
+    view.toolInput(input);
+    await flush();
+    assert.equal(view.calls("bind_agent_continuation").length, 1);
+    await view.reply(view.calls("bind_agent_continuation")[0], toolResult({agent_continuation: projection}));
+    await view.reply(view.calls("get_agent_continuation_state").at(-1), toolResult({agent_continuation: projection}));
+    assert.ok(view.calls("acquire_agent_continuation_wake").length > 0);
+    assert.equal(displayRequests(view).length, modes?.includes("pip") ? 1 : 0);
+  }
+  const view = app("mcp_agent_continuation_app.html");
+  await initDisplay(view, ["inline","pip"]);
+  view.notification("ui/notifications/host-context-changed", { displayMode:"inline" });
+  await view.reply(displayRequests(view)[0], {mode:"pip"});
+  assert.equal(view.nodes["display-mode"].textContent, "Float window");
+});
+
 
 // Simulate the strict published Agent continuation projection schema used by a Host:
 // undeclared fields are dropped recursively rather than being forwarded to the View.

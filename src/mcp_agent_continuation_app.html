@@ -16,7 +16,9 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
 .summary b { color: CanvasText; font-weight: 600; }
 .meta { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 6px 14px; font-size: 12px; color: color-mix(in srgb, CanvasText 72%, transparent); }
 .meta b { color: CanvasText; font-weight: 600; overflow-wrap: anywhere; }
-#diagnostics[hidden] { display: none; }
+#diagnostics[hidden], #display-mode[hidden] { display: none; }
+.display-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.display-controls button { font: inherit; min-height: 32px; padding: 4px 10px; border: 1px solid color-mix(in srgb, CanvasText 22%, transparent); border-radius: 7px; color: CanvasText; background: Canvas; cursor: pointer; }
 .status { min-height: 1.4em; font-size: 11px; color: color-mix(in srgb, CanvasText 60%, transparent); }
 </style>
 </head>
@@ -27,6 +29,7 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
   <div class="summary">Host route <b id="host-route">Detecting…</b></div>
   <div id="waitSummary" class="summary" hidden>Wait <b id="waitState">Waiting</b> · matched <b id="waitMatches">0</b></div>
   <div id="status" class="status">Connecting…</div>
+  <div class="display-controls"><button id="display-mode" type="button" hidden>Float window</button><span id="display-status" class="status" role="status"></span></div>
   <div id="diagnostics" class="meta" hidden>
     <span>Endpoint generation <b id="generation">—</b></span>
     <span>Controller <b id="visibility">Foreground</b></span>
@@ -208,6 +211,50 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
     },
   });
   const { request, notify } = bridge;
+
+  // Presentation is advisory and must never gate the durable Wake carrier.
+  let displayMode = "inline";
+  let availableDisplayModes = [];
+  let displayRequestPending = false;
+  let displayContextRevision = 0;
+  function renderDisplayControls() {
+    const button = el("display-mode");
+    const target = displayMode === "pip" ? "inline" : "pip";
+    button.hidden = !availableDisplayModes.includes(target);
+    button.disabled = displayRequestPending;
+    button.textContent = target === "pip" ? "Float window" : "Return inline";
+  }
+  function applyDisplayContext(context) {
+    if (!context || typeof context !== "object") return;
+    if (Array.isArray(context.availableDisplayModes)) {
+      availableDisplayModes = context.availableDisplayModes.filter(mode => mode === "inline" || mode === "pip");
+    }
+    if (context.displayMode === "inline" || context.displayMode === "pip" || context.displayMode === "fullscreen") {
+      displayMode = context.displayMode;
+      displayContextRevision++;
+    }
+    renderDisplayControls();
+  }
+  async function requestDisplayMode(mode) {
+    if (tornDown || displayRequestPending || mode === displayMode || !availableDisplayModes.includes(mode)) return;
+    displayRequestPending = true;
+    const revision = displayContextRevision;
+    renderDisplayControls();
+    try {
+      const result = await request("ui/request-display-mode", { mode });
+      if (tornDown) return;
+      // A newer Host context notification takes precedence over a late reply.
+      if (revision === displayContextRevision) applyDisplayContext({ displayMode: result?.mode });
+      el("display-status").textContent = displayMode === mode ? "" : "Display mode not granted";
+    } catch (_) {
+      if (!tornDown) el("display-status").textContent = "Display mode unavailable · connection unchanged";
+    } finally {
+      displayRequestPending = false;
+      if (!tornDown) renderDisplayControls();
+    }
+  }
+  el("display-mode").onclick = () => void requestDisplayMode(displayMode === "pip" ? "inline" : "pip");
+  renderDisplayControls();
 
   function nextAppCallId() {
     if (!appCallPrefix || nextAppCallSequence > 999999) return null;
@@ -1174,6 +1221,10 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
       acceptToolResult(msg.params);
       return;
     }
+    if (msg.method === "ui/notifications/host-context-changed") {
+      if (!tornDown) applyDisplayContext(msg.params);
+      return;
+    }
     if (msg.method === "ui/resource-teardown") {
       teardown();
       if (Object.prototype.hasOwnProperty.call(msg, "id")) {
@@ -1252,8 +1303,8 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
 
   request("ui/initialize", {
     protocolVersion: APP_PROTOCOL,
-    appInfo: { name: "webcodex-agent-continuation-app", title: "WebCodex Agent Continuation", version: "33.0.0" },
-    appCapabilities: {},
+    appInfo: { name: "webcodex-agent-continuation-app", title: "WebCodex Agent Continuation", version: "34.0.0" },
+    appCapabilities: { availableDisplayModes: ["inline", "pip"] },
   }).then(result => {
     if (tornDown) return;
     hostMessageRoute = selectHostMessageRoute(result);
@@ -1267,6 +1318,10 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
     el("status").textContent = "Waiting for Agent connection…";
     notify("ui/notifications/initialized", {});
     void maybeStartBinding();
+    applyDisplayContext(result?.hostContext);
+    // One initial attempt only. Respect Host refusal and user dismissal;
+    // subsequent display changes require the explicit button.
+    if (displayMode === "inline" && availableDisplayModes.includes("pip")) void requestDisplayMode("pip");
   })
     .catch(() => { if (!tornDown) el("status").textContent = "Connection unavailable"; });
 })();

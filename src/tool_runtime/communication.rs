@@ -772,6 +772,54 @@ impl ToolRuntime {
         )
     }
 
+    pub(crate) async fn agent_continuation_bind_and_recover_for_window(
+        &self,
+        auth: Option<&AuthContext>,
+        window: Option<&crate::client_window::ClientWindow>,
+        agent_id: String,
+        endpoint_id: String,
+        expected_controller_generation: i64,
+        binding_id: String,
+    ) -> ToolResult {
+        let result = self.agent_continuation_bind_for_window(
+            auth, window, agent_id.clone(), endpoint_id.clone(),
+            expected_controller_generation, binding_id.clone(),
+        );
+        if !result.success { return result; }
+        // Bind has authenticated this exact Agent/Endpoint. Recover only its
+        // expired unconsumed Goal Attempts using the watchdog's existing fence.
+        if let (Ok(principal), Some(db)) = (communication_principal(auth), self.communication_db.as_ref()) {
+            let scan_db = db.clone();
+            let scan_agent = agent_id.clone();
+            let candidates = tokio::task::spawn_blocking(move || {
+                scan_db.reconnect_goal_recovery_candidates(
+                    &principal, &scan_agent, chrono::Utc::now().timestamp_millis(),
+                )
+            }).await;
+            match candidates {
+                Ok(Ok(page)) => {
+                    let mut changed = false;
+                    for row in &page.observations {
+                        changed |= crate::goal_wake_recovery::recover_expired_attempt(
+                            db, &self.runner_registry, self.agent_continuations.as_ref(), row,
+                        ).await;
+                    }
+                    if changed {
+                        let mut refreshed = self.agent_continuation_state_for_window(
+                            auth, window, agent_id, endpoint_id,
+                            expected_controller_generation, binding_id,
+                        );
+                        if refreshed.success { refreshed.output["state_changed"] = json!(true); }
+                        return refreshed;
+                    }
+                }
+                Ok(Err(error)) => tracing::warn!("Reconnect recovery scan failed: {error}"),
+                Err(error) => tracing::warn!("Reconnect recovery scan worker failed: {error}"),
+            }
+        }
+        result
+    }
+
     pub(crate) fn agent_continuation_bind_for_window(
         &self,
         auth: Option<&AuthContext>,

@@ -17,6 +17,7 @@ mod admin_project_lifecycle;
 #[cfg(test)]
 mod agent_continuation_tests;
 mod agent_wake;
+mod goal_wake_recovery;
 mod audit_http;
 mod auth;
 mod client_window;
@@ -857,26 +858,11 @@ explicitly allow remote shared-key auth."
                         let state = row.state_with_active_project_jobs(row.project_id.as_ref()
                             .and_then(|project| active_jobs.get(project)).copied().unwrap_or(0));
                         if state == webcodex_store::ExecutionProgressState::AttemptExpired
-                            && row.wake_consumed_at_ms.is_none() && row.project_id.is_some()
+                            && goal_wake_recovery::recover_expired_attempt(
+                                &progress_db, &progress_registry, progress_continuations.as_ref(), &row,
+                            ).await
                         {
-                            let recovery = progress_registry.with_goal_project_quiescence(
-                                None, row.project_id.as_deref().expect("checked project"), |quiescent| {
-                                    if !quiescent { return Ok(None); }
-                                    progress_db.recover_unconsumed_goal_attempt(
-                                        &row, chrono::Utc::now().timestamp_millis())
-                                }).await;
-                            match recovery {
-                                Ok(Some(agent)) => {
-                                    tracing::info!(goal_id=%row.goal_id,task_id=%row.task_id,
-                                        "Execution watchdog requeued expired Goal Attempt");
-                                    if let Some(controller)=progress_continuations.as_ref(){
-                                        controller.schedule_agent(&agent);
-                                    }
-                                    continue;
-                                }
-                                Ok(None) => {}
-                                Err(error) => tracing::warn!("Goal Wake recovery rejected: {error}"),
-                            }
+                            continue;
                         }
                         if seen.len() >= 1024 { seen.clear(); }
                         let key = (row.goal_id.clone(), row.attempt_id.clone(), row.attempt_controller_generation);

@@ -1113,7 +1113,7 @@ for (const { label, reply, error, expectedIssue } of [
     await view.reply(view.calls("get_agent_continuation_state").at(-1),
       toolResult({ agent_continuation: { ...projection, dispatch_observation: "dispatch_unknown" } }));
     assert.ok(view.nodes.status.textContent.includes(expectedIssue));
-    assert.ok(view.nodes.status.textContent.includes("no automatic retry"));
+    assert.ok(view.nodes.status.textContent.includes("checking recovery · no duplicate send"));
     assert.ok(!view.nodes.status.textContent.includes("PRIVATE_"));
     assert.ok(!view.nodes.status.textContent.includes(wake.wake_id));
     assert.equal(hostMessages(view).length, 1);
@@ -1186,7 +1186,7 @@ test("Host acceptance and uncertain delivery are distinct, without duplicate fol
   await view.fireTimers(3000);
   await view.reply(view.calls("get_agent_continuation_state").at(-1),
     toolResult({ agent_continuation: { ...projection, dispatch_observation:"dispatch_unknown" } }));
-  assert.equal(view.nodes.status.textContent, "Host delivery unconfirmed · no automatic retry");
+  assert.equal(view.nodes.status.textContent, "Host delivery unconfirmed · checking recovery · no duplicate send");
   assert.equal(hostMessages(view).length, 1);
 });
 

@@ -5642,7 +5642,7 @@ fn assert_expired_unconsumed_task_wake_recovery(accepted: bool, watchdog: bool) 
         idempotency_key:"unknown-task-recovery-goal".into(),
     }).unwrap().goal.summary.goal_id;
     db.associate_goal_agent_task(&owner,&goal,&fixture.task_id,"unknown-task-recovery-goal-link").unwrap();
-    let observed=db.execution_progress_page(wall_now_ms(),None).unwrap().observations.pop().unwrap();
+    let observed=db.reconnect_goal_recovery_candidates(&owner,&fixture.assignee,wall_now_ms()).unwrap().observations.pop().unwrap();
     // Even an expired source lease cannot bypass the Host grace window.
     db.conn_for_tests().execute("UPDATE wc_agent_wakes SET updated_at_unix_ms=?2 WHERE wake_id=?1",
         rusqlite::params![fixture.wake_id,wall_now_ms()]).unwrap();
@@ -6023,6 +6023,7 @@ fn execution_progress_real_consumed_wake_and_diagnostics() {
     let expired = db.execution_progress_page(initial.lease_expires_at_ms, None).unwrap().observations.pop().unwrap();
     assert_eq!(expired.state, AttemptExpired);
     assert!(db.recover_unconsumed_goal_attempt(&expired,initial.lease_expires_at_ms).unwrap().is_none());
+    assert!(db.reconnect_goal_recovery_candidates(&owner,&fixture.assignee,initial.lease_expires_at_ms).unwrap().observations.is_empty());
     assert_eq!(expired.state_with_active_project_jobs(1), ActiveProjectJobs);
     // The canonical expiry transition persists Ready, not Active. The
     // watchdog must still report the latest expired Endpoint Attempt.
@@ -6069,7 +6070,11 @@ fn assert_watchdog_requeue(bind_wake: bool) {
     if !bind_wake {
         assert!(db.execution_progress_page(expiry-1,None).unwrap().observations.is_empty());
     }
-    let observation=db.execution_progress_page(expiry,None).unwrap().observations.pop().unwrap();
+    assert!(db.reconnect_goal_recovery_candidates(&owner,&agent,expiry-1).unwrap().observations.is_empty());
+    assert!(db.reconnect_goal_recovery_candidates(&principal('5'),&agent,expiry).unwrap().observations.is_empty());
+    assert!(db.reconnect_goal_recovery_candidates(&owner,"wrong-agent",expiry).unwrap().observations.is_empty());
+    let observation=db.reconnect_goal_recovery_candidates(&owner,&agent,expiry).unwrap().observations.pop().unwrap();
+    assert_eq!(observation,db.execution_progress_page(expiry,None).unwrap().observations.pop().unwrap());
     assert_eq!(observation.state,AttemptExpired);
     assert!(db.recover_unconsumed_goal_attempt(&observation,expiry).unwrap().is_none(),"Host offline");
     let endpoint=attach_wake_endpoint(&db,&owner,&agent,"ChatGPT",Some("watchdog-requeue-view"),"watchdog-requeue-endpoint");
@@ -6088,6 +6093,7 @@ fn assert_watchdog_requeue(bind_wake: bool) {
     assert_ne!(next.attempt_id,observation.attempt_id);
     assert_eq!(next.state,AwaitingHost);
     assert_eq!(next.task_id,task);
+    assert!(db.reconnect_goal_recovery_candidates(&owner,&agent,expiry+1).unwrap().observations.is_empty());
     let conn=db.conn_for_tests();
     let total:i64=conn.query_row("SELECT COUNT(*) FROM wc_agent_task_attempts WHERE task_id=?1",[&task],|r|r.get(0)).unwrap();
     assert_eq!(total,2);

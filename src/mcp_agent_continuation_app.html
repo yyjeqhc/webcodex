@@ -23,14 +23,13 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
 <body>
 <main class="card" aria-live="polite">
   <div class="header"><h1 id="agent">Agent</h1><span id="binding" class="badge">Connecting</span></div>
-  <div class="summary">Queued work <b id="queued">0</b></div>
+  <div class="summary">Queued inbox <b id="queued">0</b> · Wake <b id="wake">None</b></div>
   <div class="summary">Host route <b id="host-route">Detecting…</b></div>
   <div id="waitSummary" class="summary" hidden>Wait <b id="waitState">Waiting</b> · matched <b id="waitMatches">0</b></div>
   <div id="status" class="status">Connecting…</div>
   <div id="diagnostics" class="meta" hidden>
     <span>Endpoint generation <b id="generation">—</b></span>
     <span>Controller <b id="visibility">Foreground</b></span>
-    <span>Wake <b id="wake">None</b></span>
     <span>Wake revision <b id="revision">—</b></span>
     <span>Dispatch <b id="dispatch">Idle</b></span>
   </div>
@@ -651,8 +650,8 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
     } else if (projection.dispatch_observation === "dispatch_unknown") {
       const issue = HOST_DISPATCH_ISSUES[lastHostDispatchIssue];
       el("status").textContent = issue
-        ? `Host delivery unconfirmed · ${issue} · no automatic retry`
-        : "Host delivery unconfirmed · no automatic retry";
+        ? `Host delivery unconfirmed · ${issue} · checking recovery · no duplicate send`
+        : "Host delivery unconfirmed · checking recovery · no duplicate send";
     } else if (projection.dispatch_observation === "dispatch_accepted") {
       el("status").textContent = "Host accepted follow-up · awaiting a fresh turn";
     } else if (document.hidden) {

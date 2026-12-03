@@ -112,7 +112,7 @@ impl Database {
         now: i64,
         cursor: Option<(&str, &str)>,
     ) -> anyhow::Result<ExecutionProgressPage> {
-        self.execution_progress_page_filtered(now, cursor, None)
+        self.execution_progress_page_filtered(now, cursor, None, None, None)
     }
 
     /// Exact owned Goal projection, separately authorized by the Runtime
@@ -123,7 +123,7 @@ impl Database {
         goal_id: &str,
         now: i64,
     ) -> anyhow::Result<Option<ExecutionProgressObservation>> {
-        let page = self.execution_progress_page_filtered(now, None, Some((principal, goal_id)))?;
+        let page = self.execution_progress_page_filtered(now, None, Some(principal), Some(goal_id), None)?;
         // Never guess which of multiple live Attempts represents the Goal.
         if page.observations.len() != 1 || page.next_cursor.is_some() {
             return Ok(None);
@@ -131,24 +131,32 @@ impl Database {
         Ok(page.observations.into_iter().next())
     }
 
+    /// Reconnect fast path: one bounded page of expired, never-consumed
+    /// controller Attempts owned by the exact authenticated Agent principal.
+    /// Recovery still requires the canonical transaction and Runner fence.
+    pub fn reconnect_goal_recovery_candidates(
+        &self,
+        principal: &crate::CommunicationPrincipal,
+        agent_id: &str,
+        now: i64,
+    ) -> anyhow::Result<ExecutionProgressPage> {
+        self.execution_progress_page_filtered(now, None, Some(principal), None, Some(agent_id))
+    }
+
     fn execution_progress_page_filtered(
         &self,
         now: i64,
         cursor: Option<(&str, &str)>,
-        exact: Option<(&crate::CommunicationPrincipal, &str)>,
+        owner: Option<&crate::CommunicationPrincipal>,
+        exact_goal: Option<&str>,
+        reconnect_agent: Option<&str>,
     ) -> anyhow::Result<ExecutionProgressPage> {
         let mut reader = self.lock_history_connection(crate::StoreDomain::Goal)?;
         let conn = reader.transaction()?;
         let (goal_cursor, task_cursor) = cursor.unwrap_or(("", ""));
-        let (exact_goal, owner_kind, owner_digest) = exact
-            .map(|(principal, id)| {
-                (
-                    Some(id),
-                    Some(principal.kind.as_str()),
-                    Some(principal.digest.as_str()),
-                )
-            })
-            .unwrap_or((None, None, None));
+        let (owner_kind, owner_digest) = owner
+            .map(|principal| (Some(principal.kind.as_str()), Some(principal.digest.as_str())))
+            .unwrap_or((None, None));
         let mut statement = conn.prepare(
             "SELECT g.goal_id, t.task_id, a.attempt_id, a.attempt_controller_generation,
                     w.consumed_at_unix_ms, a.lease_expires_at_unix_ms,
@@ -179,8 +187,10 @@ impl Database {
                         AND NOT EXISTS (SELECT 1 FROM wc_agent_wakes other WHERE other.source_task_attempt_id=a.attempt_id)))
                AND (w.consumed_at_unix_ms IS NULL OR w.consumed_at_unix_ms <= ?1)
                AND (g.goal_id > ?2 OR (g.goal_id = ?2 AND t.task_id > ?3))
-               AND (?5 IS NULL OR (g.goal_id = ?5 AND g.owner_principal_kind = ?6
-                    AND g.owner_principal_digest = ?7))
+               AND (?5 IS NULL OR g.goal_id = ?5)
+               AND (?6 IS NULL OR (g.owner_principal_kind = ?6 AND g.owner_principal_digest = ?7))
+               AND (?8 IS NULL OR (g.controller_agent_id = ?8
+                    AND a.lease_expires_at_unix_ms <= ?1 AND w.consumed_at_unix_ms IS NULL))
              ORDER BY g.goal_id, t.task_id LIMIT ?4")?;
         let candidates = statement
             .query_map(
@@ -191,7 +201,8 @@ impl Database {
                     (PAGE_SIZE + 1) as i64,
                     exact_goal,
                     owner_kind,
-                    owner_digest
+                    owner_digest,
+                    reconnect_agent
                 ],
                 |row| {
                     Ok((

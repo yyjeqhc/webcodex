@@ -82,6 +82,19 @@ The c37c6810 production run observed three completed real turns (Attempts
 10–12), then an unconsumed dispatch and automatic successor Endpoint and
 Attempts. Nine uninterrupted rounds and failure-to-consume recovery are
 not established. The v30 candidate also rearms the bounded restart-rebind budget only after a separately verified healthy heartbeat, and resets the per-binding attempt budget when process-local binding is lost. Repeated restart tests are not proof of Host turn creation; treat v30 as a candidate until actual consumption.
+The v31 candidate preserves ordinary Chat and selects one documented message
+interface before claiming a Wake. If the Host declares text message capability,
+use standard `ui/message`. A present declaration without text prevents binding;
+do not route around it. The 2026-01-26 handshake did not require that capability
+field, so absence is unknown. In that compatibility case only, feature-detect
+the official `window.openai.sendFollowUpMessage` alias before dispatch; otherwise
+retain the standard route as unverified. Display a closed route label, not raw
+Host metadata. The alias uses the same Prepared envelope, bounded call and
+finish/consume ledger; a void/malformed return remains delivery_unknown.
+Never try another interface following a rejection or uncertain dispatch.
+Neither advertised capabilities nor an exposed alias prove unattended delivery;
+Host permissions and user confirmation remain authoritative. Validate actual
+ordinary-Chat new turns before declaring the carrier operational.
 Every unfinished Goal turn with an exact consumed controller Attempt MUST end
 with successful final `checkpoint_goal(handoff_attempt_ref=...)`, after all Jobs
 finish and uncertain effects are reconciled. Obtain the exact current Attempt

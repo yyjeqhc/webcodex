@@ -1120,6 +1120,56 @@ for (const { label, reply, error, expectedIssue } of [
   });
 }
 
+test("declared text-unavailable Host never binds or calls a legacy alias", async () => {
+  let legacyCalls = 0;
+  const view = app("mcp_agent_continuation_app.html", { openai: { sendFollowUpMessage() { legacyCalls++; } } });
+  await view.reply(view.sent[0], { protocolVersion: "2026-01-26", hostCapabilities: { message: { image: {} } } });
+  view.toolInput(input);
+  await flush();
+  assert.equal(view.calls("bind_agent_continuation").length, 0);
+  assert.equal(hostMessages(view).length, 0);
+  assert.equal(legacyCalls, 0);
+  assert.equal(view.nodes["host-route"].textContent, "Text messages unavailable");
+});
+
+test("advertised standard route never falls back to legacy after rejection", async () => {
+  let legacyCalls = 0;
+  const view = app("mcp_agent_continuation_app.html", { openai: { sendFollowUpMessage() { legacyCalls++; } } });
+  await view.reply(view.sent[0], { protocolVersion: "2026-01-26", hostCapabilities: { message: { text: {} } } });
+  view.toolInput(input);
+  await flush();
+  await view.reply(view.calls("bind_agent_continuation").at(-1), toolResult({ agent_continuation: projection }));
+  await view.reply(view.calls("get_agent_continuation_state").at(-1), toolResult({ agent_continuation: projection }));
+  await view.reply(view.calls("acquire_agent_continuation_wake").at(-1), toolResult({ wake }));
+  await view.reply(view.calls("prepare_agent_continuation_wake").at(-1), prepared());
+  assert.equal(hostMessages(view).length, 1);
+  await view.reject(hostMessages(view)[0], { code: -32601, message: "unsupported" });
+  assert.equal(view.calls("finish_agent_continuation_wake").at(-1).params.arguments.outcome, "delivery_unknown");
+  assert.equal(legacyCalls, 0);
+});
+
+test("legacy alias selected before preparation and void reply remains uncertain", async () => {
+  const legacyCalls = [];
+  const view = app("mcp_agent_continuation_app.html", { openai: {
+    sendFollowUpMessage(args) { legacyCalls.push(args.prompt); }
+  } });
+  await view.initialize();
+  view.toolInput(input);
+  await flush();
+  await view.reply(view.calls("bind_agent_continuation").at(-1), toolResult({ agent_continuation: projection }));
+  await view.reply(view.calls("get_agent_continuation_state").at(-1), toolResult({ agent_continuation: projection }));
+  await view.reply(view.calls("acquire_agent_continuation_wake").at(-1), toolResult({ wake }));
+  assert.equal(legacyCalls.length, 0);
+  await view.reply(view.calls("prepare_agent_continuation_wake").at(-1), prepared());
+  assert.deepEqual(legacyCalls, ["Exact test continuation"]);
+  assert.equal(hostMessages(view).length, 0);
+  const finish = view.calls("finish_agent_continuation_wake").at(-1);
+  assert.equal(finish.params.arguments.outcome, "delivery_unknown");
+  await view.reply(finish, toolResult({}));
+  await view.fireTimers(3000);
+  assert.equal(legacyCalls.length, 1);
+});
+
 test("Host acceptance and uncertain delivery are distinct, without duplicate follow-up", async () => {
   const view = await boundView();
   await view.reply(view.calls("get_agent_continuation_state").at(-1), toolResult({ agent_continuation: projection }));

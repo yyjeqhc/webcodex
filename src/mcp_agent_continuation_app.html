@@ -24,6 +24,7 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
 <main class="card" aria-live="polite">
   <div class="header"><h1 id="agent">Agent</h1><span id="binding" class="badge">Connecting</span></div>
   <div class="summary">Queued work <b id="queued">0</b></div>
+  <div class="summary">Host route <b id="host-route">Detecting…</b></div>
   <div id="waitSummary" class="summary" hidden>Wait <b id="waitState">Waiting</b> · matched <b id="waitMatches">0</b></div>
   <div id="status" class="status">Connecting…</div>
   <div id="diagnostics" class="meta" hidden>
@@ -105,6 +106,42 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
   let timer = null;
   let coordinationInFlight = false;
   let hostInitialized = false;
+  let hostMessageRoute = "standard-unverified";
+  let legacyFollowUp = null;
+
+  // 2026-01-26 did not require message capability advertisement. Missing
+  // fields are unknown, not a denial. A present modality declaration is
+  // authoritative; do not route around an explicitly unavailable text mode.
+  // Select one public interface before any Wake is claimed/prepared.
+  function selectHostMessageRoute(result) {
+    const capabilities = result?.hostCapabilities;
+    const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
+    if (object(capabilities) && Object.prototype.hasOwnProperty.call(capabilities, "message")) {
+      return object(capabilities.message) && object(capabilities.message.text)
+        ? "standard-advertised" : "text-unavailable";
+    }
+    const host = typeof window !== "undefined" ? window.openai : null;
+    if (typeof host?.sendFollowUpMessage === "function") {
+      legacyFollowUp = host.sendFollowUpMessage.bind(host);
+      return "legacy-available";
+    }
+    return "standard-unverified";
+  }
+
+  function hostMessageRequest(prompt) {
+    if (hostMessageRoute !== "legacy-available") {
+      return request("ui/message", { role: "user", content: [{ type: "text", text: prompt }] },
+        HOST_MESSAGE_TIMEOUT_MS);
+    }
+    // Official compatibility alias, selected before preparation. Never try
+    // it as a retry after a standard Host request has been attempted.
+    let timeout;
+    return Promise.race([
+      Promise.resolve().then(() => legacyFollowUp({ prompt, scrollToBottom: false })),
+      new Promise((_, reject) => { timeout = setTimeout(() => reject(hostFailure("bridge-timeout")), HOST_MESSAGE_TIMEOUT_MS); }),
+    ]).finally(() => clearTimeout(timeout));
+  }
+
   let bindingStarted = false;
   let bindAttempts = 0;
   let recoveryRebinds = 0;
@@ -827,10 +864,7 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
     timing("host_dispatch_start");
     const stopDispatchHeartbeat = beginDispatchHeartbeat();
     try {
-      const hostMessageResult = await request("ui/message", {
-        role: "user",
-        content: [{ type: "text", text: automaticMessage }],
-      }, HOST_MESSAGE_TIMEOUT_MS);
+      const hostMessageResult = await hostMessageRequest(automaticMessage);
       // A Host can resolve ui/message with isError:true instead of rejecting.
       // Acceptance is not a new model turn and never licenses a blind retry.
       if (hostMessageResult && typeof hostMessageResult === "object" && !Array.isArray(hostMessageResult)
@@ -1052,6 +1086,11 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
 
   async function maybeStartBinding() {
     if (!hostInitialized || !identity || bindingStarted || timer !== null || tornDown || pageSuspended) return;
+    if (hostMessageRoute === "text-unavailable") {
+      el("binding").textContent = "Unavailable";
+      el("status").textContent = "Host does not advertise text messages. Queued work is preserved.";
+      return;
+    }
     if (performance.now() < bindRetryNotBefore) return scheduleNext();
     bindingStarted = true;
     el("binding").textContent = "Connecting";
@@ -1156,10 +1195,17 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
 
   request("ui/initialize", {
     protocolVersion: APP_PROTOCOL,
-    appInfo: { name: "webcodex-agent-continuation-app", title: "WebCodex Agent Continuation", version: "30.0.0" },
+    appInfo: { name: "webcodex-agent-continuation-app", title: "WebCodex Agent Continuation", version: "31.0.0" },
     appCapabilities: {},
-  }).then(() => {
+  }).then(result => {
     if (tornDown) return;
+    hostMessageRoute = selectHostMessageRoute(result);
+    el("host-route").textContent = ({
+      "standard-advertised": "MCP Apps · text advertised",
+      "standard-unverified": "MCP Apps · capability unknown",
+      "legacy-available": "ChatGPT compatibility · available",
+      "text-unavailable": "Text messages unavailable",
+    })[hostMessageRoute];
     hostInitialized = true;
     el("status").textContent = "Waiting for Agent connection…";
     notify("ui/notifications/initialized", {});

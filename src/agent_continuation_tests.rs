@@ -2808,6 +2808,7 @@ fn mcp_app_dispatch_grace_then_consume_promotes_and_polling_never_slides() {
     );
     assert_eq!(acquired["wake"]["wake_id"], wake_id);
     let wake_attempt_id = acquired["wake"]["attempt_id"].as_str().unwrap().to_string();
+    let claimed_lease = task_attempt_lease_expires_at(&fixture.db, &task_attempt_id);
     let (_, automatic_message) = prepare_mcp_app(
         &fixture.runtime,
         &fixture.receiver,
@@ -2831,10 +2832,8 @@ fn mcp_app_dispatch_grace_then_consume_promotes_and_polling_never_slides() {
     );
     assert!(host_ack.success, "{:?}", host_ack.output);
     let dispatch_grace_lease = task_attempt_lease_expires_at(&fixture.db, &task_attempt_id);
-    assert!(
-        dispatch_grace_lease > pre_takeover_lease,
-        "first accepted Host dispatch must establish the bounded scheduling grace"
-    );
+    assert!(pre_takeover_lease > claimed_lease, "Prepared establishes scheduling grace before the Host call");
+    assert_eq!(dispatch_grace_lease, pre_takeover_lease, "Host acceptance must not slide the Prepared grace");
     let host_ack_replay = fixture.runtime.agent_continuation_wake_finish(
         None,
         fixture.receiver.clone(),
@@ -3041,6 +3040,7 @@ fn mcp_app_delivery_unknown_gets_same_one_shot_dispatch_grace() {
         &binding,
     );
     let wake_attempt_id = acquired["wake"]["attempt_id"].as_str().unwrap().to_string();
+    let claimed_lease = task_attempt_lease_expires_at(&fixture.db, &task_attempt_id);
     let (_, automatic_message) = prepare_mcp_app(
         &fixture.runtime,
         &fixture.receiver,
@@ -3063,7 +3063,8 @@ fn mcp_app_delivery_unknown_gets_same_one_shot_dispatch_grace() {
     );
     assert!(unknown.success, "{:?}", unknown.output);
     let dispatch_grace = task_attempt_lease_expires_at(&fixture.db, &task_attempt_id);
-    assert!(dispatch_grace > pre_dispatch_lease);
+    assert!(pre_dispatch_lease > claimed_lease);
+    assert_eq!(dispatch_grace, pre_dispatch_lease);
     let replay = fixture.runtime.agent_continuation_wake_finish(
         None,
         fixture.receiver.clone(),
@@ -3429,6 +3430,41 @@ fn mcp_app_fifty_message_burst_coalesces_to_one_current_attempt() {
     assert_eq!(first["wake"]["attempt_id"], replay["wake"]["attempt_id"]);
     assert_eq!(replay["wake"]["replayed"], true);
     assert_eq!(count(&fixture.db, "wc_agent_wakes"), 1);
+}
+
+#[tokio::test]
+async fn unsupported_host_method_quarantines_only_exact_live_carrier() {
+    let fixture = mcp_continuation_fixture("unsupported-host");
+    let runtime = fixture.runtime.clone().with_model_workflow_policy(
+        crate::model_workflow::ModelWorkflowPolicy::from_values(None, Some("unattended")).unwrap(),
+    );
+    let r = &runtime;
+    let a = &fixture.receiver;
+    let e = &fixture.receiver_endpoint;
+    let g = fixture.receiver_generation;
+    let binding = bind_mcp_app(r, a, e, g);
+    post_fixture_message(&fixture, "durable pending work", "unsupported-first");
+    assert_eq!(listed_agent(r, a)["production_auto_resume_available"], true);
+    let acquired = acquire_mcp_app(r, a, e, g, &binding);
+    let w = acquired["wake"]["wake_id"].as_str().unwrap();
+    let attempt = acquired["wake"]["attempt_id"].as_str().unwrap();
+    prepare_mcp_app(r, a, e, g, &binding, w, attempt);
+    let finish = r.agent_continuation_wake_finish_for_window(None, None, a.clone(), e.clone(), g,
+        binding.clone(), w.into(), attempt.into(), "delivery_unknown".into(),
+        Some(webcodex_tool_contracts::tool_call::AgentHostDispatchIssue::Unsupported));
+    assert!(finish.success, "{:?}", finish.output);
+    assert_eq!(listed_agent(r, a)["production_auto_resume_available"], false);
+    assert_eq!(fixture.db.agent_wake(w).unwrap().unwrap().state, AgentWakeState::DeliveryUnknown);
+    assert!(acquire_mcp_app(r, a, e, g, &binding)["wake"].is_null());
+    let rebound = r.agent_continuation_bind(None, a.clone(), e.clone(), g, binding.clone());
+    assert!(rebound.success);
+    assert_eq!(listed_agent(r, a)["production_auto_resume_available"], false,
+        "same View cannot erase its explicit unsupported result");
+    let fresh = bind_mcp_app(r, a, e, g);
+    assert_ne!(fresh, binding);
+    assert_eq!(listed_agent(r, a)["production_auto_resume_available"], true);
+    assert_eq!(fixture.db.agent_wake(w).unwrap().unwrap().state, AgentWakeState::DeliveryUnknown,
+        "new carrier must not replay old unknown dispatch");
 }
 
 #[test]

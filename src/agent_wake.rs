@@ -191,6 +191,9 @@ enum EndpointContinuationCarrier {
         client_window_key: Option<String>,
         active_claim: Option<AgentWakeClaim>,
         dispatch_phase: Option<McpAppDispatchPhase>,
+        // Exact live carrier reported JSON-RPC method-not-found. Rebinding a
+        // genuinely different View may probe again; this View must not.
+        host_message_unsupported: bool,
     },
 }
 
@@ -216,7 +219,7 @@ impl EndpointContinuationCarrier {
             Self::Push(adapter) => adapter.production_auto_resume_available(),
             // A message channel is not evidence of confirmation-free execution.
             // This conservative projection does not suppress or replay delivery.
-            Self::McpApp { .. } => mcp_app_resume_mode.allows_unattended_claim(),
+            Self::McpApp { host_message_unsupported, .. } => !host_message_unsupported && mcp_app_resume_mode.allows_unattended_claim(),
         }
     }
 
@@ -485,6 +488,7 @@ impl AgentContinuationController {
                         client_window_key: client_window_key.clone(),
                         active_claim: None,
                         dispatch_phase: None,
+                        host_message_unsupported: false,
                     },
                 },
             );
@@ -647,6 +651,7 @@ impl AgentContinuationController {
                             client_window_key: current_window_key,
                             active_claim,
                             dispatch_phase,
+                            ..
                         } if current_binding_id == binding_id
                             && !mcp_app_window_conflicts(
                                 current_window_key.as_deref(),
@@ -724,6 +729,12 @@ impl AgentContinuationController {
         self.state
             .db
             .renew_agent_endpoint(principal, endpoint_id, controller_generation)?;
+
+        if self.state.bindings.lock().expect("Agent continuation registry mutex poisoned")
+            .get(agent_id).is_some_and(|binding| matches!(&binding.carrier,
+                EndpointContinuationCarrier::McpApp { host_message_unsupported: true, .. })) {
+            return Ok(None);
+        }
 
         let existing = {
             let bindings = self
@@ -902,6 +913,7 @@ impl AgentContinuationController {
         wake_id: &str,
         attempt_id: &str,
         dispatch_accepted: bool,
+        host_message_unsupported: bool,
     ) -> Result<McpAppWakeFinish, CommunicationStoreError> {
         let _transition = self
             .state
@@ -951,6 +963,13 @@ impl AgentContinuationController {
             )
         };
         self.set_mcp_app_dispatch_phase(agent_id, binding_id, wake_id, attempt_id, dispatch_phase)?;
+        if host_message_unsupported && !dispatch_accepted && wake.state != AgentWakeState::Consumed {
+            let mut bindings = self.state.bindings.lock().expect("Agent continuation registry mutex poisoned");
+            if let Some(EndpointContinuationBinding { carrier: EndpointContinuationCarrier::McpApp {
+                host_message_unsupported, .. }, .. }) = bindings.get_mut(agent_id) {
+                *host_message_unsupported = true;
+            }
+        }
         let state_changed =
             wake.state != AgentWakeState::Consumed && previous_phase != dispatch_phase;
         Ok(McpAppWakeFinish {
@@ -1540,6 +1559,7 @@ impl AgentContinuationController {
                 client_window_key: current_window_key,
                 active_claim,
                 dispatch_phase,
+                ..
             } if current_binding_id == binding_id
                 && !mcp_app_window_conflicts(current_window_key.as_deref(), client_window_key) =>
             {

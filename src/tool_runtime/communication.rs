@@ -1242,6 +1242,7 @@ impl ToolRuntime {
             &wake_id,
             &attempt_id,
             dispatch_accepted,
+            matches!(host_issue, Some(webcodex_tool_contracts::tool_call::AgentHostDispatchIssue::Unsupported)),
         ) {
             Ok(finished) => {
                 if !dispatch_accepted && finished.state_changed {

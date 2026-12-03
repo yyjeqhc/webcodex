@@ -50,30 +50,32 @@ const initDisplay = async (view, modes, displayMode = "inline") => {
     hostContext: { availableDisplayModes: modes, displayMode } });
 };
 
-test("PiP is requested only after an explicit action; returning inline never reopens automatically", async () => {
+test("fullscreen dedicated view is requested first; returning inline never reopens automatically", async () => {
   const view = app("mcp_agent_continuation_app.html");
-  assert.equal(JSON.stringify(view.sent[0].params.appCapabilities.availableDisplayModes), '["inline","fullscreen","pip"]');
-  await initDisplay(view, ["inline","pip"]);
+  assert.equal(JSON.stringify(view.sent[0].params.appCapabilities.availableDisplayModes), '["fullscreen","inline","pip"]');
+  await initDisplay(view, ["inline","fullscreen","pip"]);
   assert.equal(displayRequests(view).length, 0);
-  assert.equal(view.nodes["display-mode"].textContent, "Float window");
+  assert.equal(view.nodes["display-mode"].textContent, "Open full-screen view");
   view.toolInput(input);
   await flush();
   assert.equal(view.calls("bind_agent_continuation").length, 1, "display mode cannot block binding");
   view.nodes["display-mode"].onclick();
   await flush();
   assert.equal(displayRequests(view).length, 1);
-  assert.equal(displayRequests(view)[0].params.mode, "pip");
-  await view.reply(displayRequests(view)[0], { mode: "pip" });
+  assert.equal(displayRequests(view)[0].params.mode, "fullscreen");
+  await view.reply(displayRequests(view)[0], { mode: "fullscreen" });
   assert.equal(view.nodes["display-mode"].textContent, "Return inline");
+  assert.equal(view.document.body.getAttribute("data-display-mode"), "fullscreen");
   view.notification("ui/notifications/host-context-changed", { displayMode: "inline" });
   await flush();
   assert.equal(displayRequests(view).length, 1);
-  assert.equal(view.nodes["display-mode"].textContent, "Float window");
+  assert.equal(view.nodes["display-mode"].textContent, "Open full-screen view");
+  assert.equal(view.document.body.getAttribute("data-display-mode"), "inline");
   view.nodes["display-mode"].onclick();
   await flush();
   assert.equal(displayRequests(view).length, 2);
-  assert.equal(displayRequests(view)[1].params.mode, "pip");
-  await view.reply(displayRequests(view)[1], { mode: "pip" });
+  assert.equal(displayRequests(view)[1].params.mode, "fullscreen");
+  await view.reply(displayRequests(view)[1], { mode: "fullscreen" });
   view.nodes["display-mode"].onclick();
   await flush();
   assert.equal(displayRequests(view)[2].params.mode, "inline");
@@ -81,15 +83,17 @@ test("PiP is requested only after an explicit action; returning inline never reo
   assert.equal(view.calls("bind_agent_continuation").length, 1);
 });
 
-test("PiP refusal and unavailable modes preserve the inline Wake path", async () => {
+test("fullscreen refusal and unavailable modes preserve the inline Wake path", async () => {
   for (const modes of [undefined, ["inline"], ["inline","pip"]]) {
     const view = app("mcp_agent_continuation_app.html");
     await initDisplay(view, modes);
     if (modes?.includes("pip")) {
       assert.equal(displayRequests(view).length, 0, "PiP must not be requested without a user gesture");
+      assert.equal(view.nodes["display-mode"].textContent, "Float window");
       view.nodes["display-mode"].onclick();
       await flush();
       assert.equal(displayRequests(view).length, 1);
+      assert.equal(displayRequests(view)[0].params.mode, "pip");
       await view.reject(displayRequests(view)[0], {code:-32601,message:"unsupported"});
       assert.match(view.nodes["display-status"].textContent, /connection unchanged/);
     } else {
@@ -103,22 +107,13 @@ test("PiP refusal and unavailable modes preserve the inline Wake path", async ()
     await view.reply(view.calls("get_agent_continuation_state").at(-1), toolResult({agent_continuation: projection}));
     assert.ok(view.calls("acquire_agent_continuation_wake").length > 0);
   }
-  const view = app("mcp_agent_continuation_app.html");
-  await initDisplay(view, ["inline","pip"]);
-  view.nodes["display-mode"].onclick();
-  await flush();
-  view.notification("ui/notifications/host-context-changed", { displayMode:"inline" });
-  await view.reply(displayRequests(view)[0], {mode:"pip"});
-  assert.equal(view.nodes["display-mode"].textContent, "Float window");
-  assert.equal(view.nodes["display-status"].textContent, "");
 });
 
-test("fullscreen is the explicit fallback when Host does not offer PiP", async () => {
+test("fullscreen is the preferred dedicated view when PiP is unavailable", async () => {
   const view = app("mcp_agent_continuation_app.html");
   await initDisplay(view, ["inline","fullscreen"]);
   assert.equal(displayRequests(view).length, 0);
-  assert.equal(view.nodes["display-mode"].textContent, "Expand monitor");
-  assert.match(view.nodes["display-status"].textContent, /does not offer floating PiP/);
+  assert.equal(view.nodes["display-mode"].textContent, "Open full-screen view");
   view.nodes["display-mode"].onclick();
   await flush();
   assert.equal(displayRequests(view).length, 1);
@@ -129,18 +124,18 @@ test("fullscreen is the explicit fallback when Host does not offer PiP", async (
   await flush();
   assert.equal(displayRequests(view)[1].params.mode, "inline");
   await view.reply(displayRequests(view)[1], {mode:"inline"});
-  assert.equal(view.nodes["display-mode"].textContent, "Expand monitor");
+  assert.equal(view.nodes["display-mode"].textContent, "Open full-screen view");
 });
 
-test("Host may decline PiP and grant fullscreen instead", async () => {
+test("Host may decline fullscreen and grant PiP instead", async () => {
   const view = app("mcp_agent_continuation_app.html");
   await initDisplay(view, ["inline","fullscreen","pip"]);
   view.nodes["display-mode"].onclick();
   await flush();
-  assert.equal(displayRequests(view)[0].params.mode, "pip");
-  await view.reply(displayRequests(view)[0], {mode:"fullscreen"});
+  assert.equal(displayRequests(view)[0].params.mode, "fullscreen");
+  await view.reply(displayRequests(view)[0], {mode:"pip"});
   assert.equal(view.nodes["display-mode"].textContent, "Return inline");
-  assert.match(view.nodes["display-status"].textContent, /PiP was not granted.*fullscreen/);
+  assert.match(view.nodes["display-status"].textContent, /Fullscreen was not granted.*PiP instead/);
 });
 
 

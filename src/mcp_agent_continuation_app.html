@@ -8,7 +8,9 @@
 :root { color-scheme: light dark; font: 13px/1.45 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
 * { box-sizing: border-box; }
 body { margin: 0; padding: 12px; color: CanvasText; background: Canvas; }
-.card { display: grid; gap: 9px; }
+body[data-display-mode="fullscreen"] { min-height: 100vh; padding: clamp(20px, 4vh, 48px); }
+.card { display: grid; gap: 9px; width: min(100%, 960px); margin-inline: auto; }
+body[data-display-mode="fullscreen"] .card { align-content: start; gap: 16px; }
 .header { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
 h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
 .badge { padding: 2px 7px; border: 1px solid color-mix(in srgb, CanvasText 22%, transparent); border-radius: 999px; font-size: 11px; white-space: nowrap; }
@@ -27,6 +29,7 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
   <div class="header"><h1 id="agent">Agent</h1><span id="binding" class="badge">Connecting</span></div>
   <div class="summary">Queued inbox <b id="queued">0</b> · Wake <b id="wake">None</b></div>
   <div class="summary">Host route <b id="host-route">Detecting…</b></div>
+  <div class="summary">Dedicated view · Keep this ChatGPT tab in the foreground for live Host updates</div>
   <div id="waitSummary" class="summary" hidden>Wait <b id="waitState">Waiting</b> · matched <b id="waitMatches">0</b></div>
   <div id="status" class="status">Connecting…</div>
   <div class="display-controls"><button id="display-mode" type="button" hidden>Float window</button><span id="display-status" class="status" role="status"></span></div>
@@ -218,16 +221,19 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
   let displayRequestPending = false;
   let displayContextRevision = 0;
   let displayCapabilitiesKnown = false;
+  function nextDisplayMode() {
+    if (displayMode !== "inline") return "inline";
+    if (availableDisplayModes.includes("fullscreen")) return "fullscreen";
+    if (availableDisplayModes.includes("pip")) return "pip";
+    return null;
+  }
   function renderDisplayControls() {
     const button = el("display-mode");
-    const target = displayMode === "inline"
-      ? (availableDisplayModes.includes("pip") ? "pip"
-        : availableDisplayModes.includes("fullscreen") ? "fullscreen" : null)
-      : "inline";
+    const target = nextDisplayMode();
     button.hidden = !target || !availableDisplayModes.includes(target);
     button.disabled = displayRequestPending;
-    button.textContent = target === "pip" ? "Float window"
-      : target === "fullscreen" ? "Expand monitor" : "Return inline";
+    button.textContent = target === "fullscreen" ? "Open full-screen view"
+      : target === "pip" ? "Float window" : "Return inline";
   }
   function applyDisplayContext(context) {
     if (!context || typeof context !== "object") return;
@@ -244,6 +250,7 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
     }
     if (context.displayMode === "inline" || context.displayMode === "pip" || context.displayMode === "fullscreen") {
       displayMode = context.displayMode;
+      document.body.setAttribute("data-display-mode", displayMode);
       displayContextRevision++;
     }
     renderDisplayControls();
@@ -265,6 +272,8 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
           el("display-status").textContent = "PiP was not granted · opened fullscreen instead";
         } else if (mode === "pip") {
           el("display-status").textContent = "PiP is unavailable in this Host · staying inline";
+        } else if (mode === "fullscreen" && displayMode === "pip") {
+          el("display-status").textContent = "Fullscreen was not granted · opened PiP instead";
         } else {
           el("display-status").textContent = "Fullscreen was not granted · staying inline";
         }
@@ -277,10 +286,7 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
     }
   }
   el("display-mode").onclick = () => {
-    const target = displayMode === "inline"
-      ? (availableDisplayModes.includes("pip") ? "pip"
-        : availableDisplayModes.includes("fullscreen") ? "fullscreen" : null)
-      : "inline";
+    const target = nextDisplayMode();
     if (target) void requestDisplayMode(target);
   };
   renderDisplayControls();
@@ -1332,8 +1338,8 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
 
   request("ui/initialize", {
     protocolVersion: APP_PROTOCOL,
-    appInfo: { name: "webcodex-agent-continuation-app", title: "WebCodex Agent Continuation", version: "35.0.0" },
-    appCapabilities: { availableDisplayModes: ["inline", "fullscreen", "pip"] },
+    appInfo: { name: "webcodex-agent-continuation-app", title: "WebCodex Agent Continuation", version: "36.0.0" },
+    appCapabilities: { availableDisplayModes: ["fullscreen", "inline", "pip"] },
   }).then(result => {
     if (tornDown) return;
     hostMessageRoute = selectHostMessageRoute(result);
@@ -1351,9 +1357,9 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
     // Display-mode requests require an explicit user action. The Host is
     // authoritative: ChatGPT supports PiP; on mobile it may be presented as
     // fullscreen. Always reflect the actual mode returned by the Host.
-    if (displayCapabilitiesKnown && !availableDisplayModes.includes("pip")
-      && availableDisplayModes.includes("fullscreen") && displayMode === "inline") {
-      el("display-status").textContent = "This Host does not offer floating PiP · fullscreen fallback available";
+    if (displayCapabilitiesKnown && !availableDisplayModes.includes("fullscreen")
+      && availableDisplayModes.includes("pip") && displayMode === "inline") {
+      el("display-status").textContent = "This Host does not offer a full-screen view · floating PiP is the fallback";
     }
   })
     .catch(() => { if (!tornDown) el("status").textContent = "Connection unavailable"; });

@@ -10,7 +10,7 @@ fn bundled_app_registry_has_unique_exact_identities_and_stable_discovery() {
         "ui://webcodex/workbench/v9",
         "ui://webcodex/work-result/v39",
         "ui://webcodex/goal-plan/v13",
-        "ui://webcodex/agent-continuation/v35",
+        "ui://webcodex/agent-continuation/v36",
         "ui://webcodex/job-terminal-continuation/v4",
         "ui://webcodex/docx/v2",
     ];
@@ -94,6 +94,7 @@ fn bundled_app_registry_has_unique_exact_identities_and_stable_discovery() {
         "ui://webcodex/agent-continuation/v32",
         "ui://webcodex/agent-continuation/v33",
         "ui://webcodex/agent-continuation/v34",
+        "ui://webcodex/agent-continuation/v35",
         "ui://webcodex/job-terminal-continuation/v3",
         "ui://webcodex/job-terminal-continuation/v1",
         "ui://webcodex/job-terminal-continuation/v2",
@@ -208,7 +209,7 @@ fn bundled_app_registry_keeps_resource_csp_display_modes_and_cache_policy_separa
             } else if app.uri == MCP_AGENT_CONTINUATION_UI_RESOURCE_URI {
                 assert_eq!(
                     contents[0]["_meta"]["openai/ui"],
-                    json!({"availableDisplayModes": ["inline", "fullscreen", "pip"], "preferredDisplayMode": "inline"})
+                    json!({"availableDisplayModes": ["fullscreen", "inline", "pip"], "preferredDisplayMode": "fullscreen"})
                 );
             } else if matches!(
                 app.uri,

@@ -7,7 +7,7 @@ Gateway tools. This procedure is the dogfood/publication gate for future changes
 to continuation behavior or Host integration. It does not itself establish Host
 readiness or authorize deployment.
 
-The Agent View uses `ui://webcodex/agent-continuation/v25`. A valid ref-only
+The Agent View uses `ui://webcodex/agent-continuation/v36`. A valid ref-only
 presentation input waits for the initial Server result to resolve the exact
 identity; the ref itself never grants identity or authority. This fixes the
 previous initialization teardown when the Host delivered ref-only tool input
@@ -20,6 +20,10 @@ The [MCP Apps input notification](https://apps.extensions.modelcontextprotocol.i
 allows `arguments` to be omitted. Such notifications preserve an already
 selected identity or keep waiting for one, rather than tearing down the card.
 Explicit malformed or conflicting selectors still fail closed.
+
+## Dedicated foreground view
+
+The Agent Continuation App declares fullscreen as its preferred display mode and requests fullscreen before PiP when the Host offers both. This is a ChatGPT-hosted full-screen view, not a new top-level browser tab: MCP Apps exposes inline, fullscreen, and pip, but no API for creating a separate browser tab that inherits the active Host bridge. For a dedicated-tab workflow, open the ChatGPT conversation in its own browser tab and keep that tab in the foreground. A background browser tab can still be throttled; returning to the foreground triggers an immediate authoritative reconciliation, but display mode does not guarantee background Host scheduling. Durable Wake/Attempt state remains authoritative and ambiguous dispatches are never blindly resent.
 
 ## Local and Host evidence
 

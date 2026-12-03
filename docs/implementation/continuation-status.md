@@ -17,6 +17,29 @@ starting execution. Partial terminals retain their individual facts without
 per-Task controller Wakes; the final match creates one Wait Wake. Execution
 Wakes remain separate. Reconcile `delivery_unknown` without another blind send.
 
+## Message-scoped carriers
+
+Agent continuation v32 treats a View as replaceable, not a session-long Host.
+Viewport exit alone does not withdraw authority; viewport reentry and document
+resume prompt an immediate exact reconciliation when runnable. Browser freeze
+and BFCache suspension independently fence new dispatch. Teardown only unbinds
+the exact View, and the durable Wake remains Server-owned.
+
+After a successful atomic Goal handoff, stop using the predecessor Attempt;
+read the exact controller with `list_agent_identities(agent_id)` and directly
+present its current `agent_continuation_ref` once before the normal final reply.
+A newly mounted card may bind the same current Endpoint in the same authorized
+window. Do not rotate an Endpoint merely to refresh its View. Missing current
+ref, unavailable presentation or rejected binding is a blocker, not proof of
+resumption. No automatic resend after an uncertain dispatch.
+
+For live acceptance, test 30 consecutive exact consumed Wakes with each new
+card near the latest message; compare the original-card-only baseline. Repeat
+with scrolling the card out/in, background tabs, freeze/resume, and iframe
+unmount/remount. Record View lifecycle, generation, exact Wake consumption and
+absence of duplicate work. A headless fixture or successful bind alone cannot
+establish ChatGPT rendering or unattended scheduling behavior.
+
 ## ChatGPT acceptance
 
 Using an explicitly configured test controller, present its continuation card

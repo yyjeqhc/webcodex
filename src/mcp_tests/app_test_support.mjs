@@ -12,6 +12,7 @@ export function app(filename, { deliverToolMeta = true, deliverToolStructuredCon
   const listeners = new Map();
   const timers = new Map();
   const sent = [];
+  const intersectionObservers = new Set();
   const viewport = { scrollY: 0, innerHeight: 800, moves: [] };
   const selection = { value: null };
   let nextTimer = 1;
@@ -55,6 +56,7 @@ export function app(filename, { deliverToolMeta = true, deliverToolStructuredCon
   }
   const document = {
     hidden: false,
+    addEventListener,
     body: element("body"),
     documentElement: element("html"),
     getElementById: id => nodes[id] ||= Object.assign(element(), { documentNode: true }),
@@ -80,6 +82,11 @@ export function app(filename, { deliverToolMeta = true, deliverToolStructuredCon
     // behavior is covered by the browser harness.
     DOMMatrix: class DOMMatrix {},
     ResizeObserver: class ResizeObserver { observe() {} disconnect() {} },
+    IntersectionObserver: class IntersectionObserver {
+      constructor(callback) { this.callback = callback; }
+      observe(target) { this.target = target; intersectionObservers.add(this); }
+      disconnect() { intersectionObservers.delete(this); }
+    },
     performance: { now: () => nowMs },
     getSelection: () => selection.value,
     get scrollY() { return viewport.scrollY; },
@@ -144,6 +151,10 @@ export function app(filename, { deliverToolMeta = true, deliverToolStructuredCon
     async visibility(hidden) {
       document.hidden = hidden;
       emit("visibilitychange", {});
+      await flush();
+    },
+    async intersection(isIntersecting) {
+      for (const observer of intersectionObservers) observer.callback([{ target: observer.target, isIntersecting }]);
       await flush();
     },
     async lifecycle(method, persisted = false) {

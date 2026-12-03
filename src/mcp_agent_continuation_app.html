@@ -101,6 +101,9 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
   let endpointRecoveryRetryAt = 0;
   let bindRetryNotBefore = 0;
   let pageSuspended = false;
+  const suspensionReasons = new Set();
+  let viewportIntersection = null;
+  let viewportObserver = null;
   let bindingId = null;
   let timer = null;
   let coordinationInFlight = false;
@@ -1147,6 +1150,8 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
     if (timer !== null) clearTimeout(timer);
     timer = null;
 
+    viewportObserver?.disconnect();
+    viewportObserver = null;
     bridge.close();
   }
 
@@ -1169,32 +1174,77 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
     }
   });
 
+  function reconcileAfterLifecycleChange() {
+    if (tornDown || pageSuspended || coordinationInFlight) return;
+    if (timer !== null) clearTimeout(timer);
+    timer = null;
+    if (bindingId) void reconcile();
+    else void maybeStartBinding();
+  }
+
+  function setSuspension(reason, suspended) {
+    if (tornDown) return;
+    const wasSuspended = pageSuspended;
+    if (suspended) suspensionReasons.add(reason);
+    else suspensionReasons.delete(reason);
+    pageSuspended = suspensionReasons.size > 0;
+    if (pageSuspended) {
+      if (timer !== null) clearTimeout(timer);
+      timer = null;
+    } else if (wasSuspended) {
+      reconcileAfterLifecycleChange();
+    }
+  }
+
   addEventListener("visibilitychange", () => {
     timing("visibility");
     el("visibility").textContent = document.hidden ? "Background" : "Foreground";
-    if (timer !== null) clearTimeout(timer);
-    timer = null;
-    void reconcile();
+    reconcileAfterLifecycleChange();
   });
-  // pagehide.persisted is a reversible browser-cache suspension. Do not
-  // unbind or close the bridge on that path. beforeunload is not a reliable
-  // teardown signal (navigation can be cancelled).
+  // Offscreen is not equivalent to document.hidden or teardown. Continue
+  // polling while runnable, but re-read authoritative state immediately on
+  // reentry instead of depending on a throttled timer or stale lease.
+  if (typeof IntersectionObserver === "function") {
+    try {
+      viewportObserver = new IntersectionObserver(entries => {
+        if (tornDown) return;
+        for (const entry of entries) {
+          if (entry.target !== document.documentElement) continue;
+          const wasVisible = viewportIntersection;
+          viewportIntersection = entry.isIntersecting === true;
+          if (wasVisible === viewportIntersection) continue;
+          timing("viewport_intersection", { intersecting: viewportIntersection });
+          if (wasVisible === false && viewportIntersection) reconcileAfterLifecycleChange();
+        }
+      });
+      viewportObserver.observe(document.documentElement);
+    } catch (_) {
+      viewportObserver?.disconnect();
+      viewportObserver = null;
+    }
+  }
+  // Freeze and BFCache are independently reversible. Never resume dispatch
+  // while either reason remains active. A destroyed View cannot recover itself.
+  // beforeunload is not a reliable teardown signal: navigation may be cancelled.
+  document.addEventListener("freeze", () => {
+    timing("freeze");
+    setSuspension("freeze", true);
+  });
+  document.addEventListener("resume", () => {
+    timing("resume");
+    setSuspension("freeze", false);
+  });
   addEventListener("pagehide", event => {
     if (!event.persisted) return teardown();
-    pageSuspended = true;
-    if (timer !== null) clearTimeout(timer);
-    timer = null;
+    setSuspension("bfcache", true);
   });
   addEventListener("pageshow", event => {
-    if (!event.persisted || tornDown || !pageSuspended) return;
-    pageSuspended = false;
-    if (bindingId) void reconcile();
-    else void maybeStartBinding();
+    if (event.persisted) setSuspension("bfcache", false);
   });
 
   request("ui/initialize", {
     protocolVersion: APP_PROTOCOL,
-    appInfo: { name: "webcodex-agent-continuation-app", title: "WebCodex Agent Continuation", version: "31.0.0" },
+    appInfo: { name: "webcodex-agent-continuation-app", title: "WebCodex Agent Continuation", version: "32.0.0" },
     appCapabilities: {},
   }).then(result => {
     if (tornDown) return;

@@ -801,6 +801,63 @@ for (const invalid of ["old Endpoint", "old generation", "new generation", "proj
   });
 }
 
+test("out-of-viewport carrier immediately reconciles once on reentry without replacing identity", async () => {
+  const view = await boundView();
+  const initial = view.calls("get_agent_continuation_state")[0];
+  await view.intersection(true);
+  await view.reply(initial, toolResult({ agent_continuation: { ...projection, wake: null } }));
+  await view.intersection(false);
+  assert.equal(view.calls("get_agent_continuation_state").length, 1);
+  view.advanceTime(90000);
+  await view.intersection(true);
+  assert.equal(view.calls("get_agent_continuation_state").length, 2);
+  const recovered = view.calls("get_agent_continuation_state")[1];
+  assert.deepEqual(businessArgs(recovered), businessArgs(initial));
+  await view.reply(recovered, toolResult({ agent_continuation: projection }));
+  assert.equal(view.calls("acquire_agent_continuation_wake").length, 1);
+  await view.intersection(true);
+  assert.equal(view.calls("acquire_agent_continuation_wake").length, 1);
+  await view.teardown();
+  await view.intersection(false);
+  await view.intersection(true);
+  assert.equal(view.calls("get_agent_continuation_state").length, 2);
+  assert.equal(hostMessages(view).length, 0);
+});
+
+test("browser freeze and resume fence dispatch until both suspension reasons clear", async () => {
+  const view = await boundView();
+  const initial = view.calls("get_agent_continuation_state")[0];
+  await view.lifecycle("freeze");
+  await view.lifecycle("pagehide", true);
+  await view.reply(initial, toolResult({ agent_continuation: projection }));
+  await view.lifecycle("resume");
+  assert.equal(view.calls("get_agent_continuation_state").length, 1);
+  assert.equal(view.calls("acquire_agent_continuation_wake").length, 0);
+  await view.lifecycle("pageshow", true);
+  assert.equal(view.calls("get_agent_continuation_state").length, 2);
+  await view.reply(view.calls("get_agent_continuation_state")[1], toolResult({ agent_continuation: projection }));
+  assert.equal(view.calls("acquire_agent_continuation_wake").length, 1);
+  assert.equal(view.calls("unbind_agent_continuation").length, 0);
+  await view.teardown();
+});
+
+test("freeze during prepare never sends the prepared message after suspension", async () => {
+  const view = await boundView();
+  await view.reply(view.calls("get_agent_continuation_state")[0], toolResult({ agent_continuation: projection }));
+  await view.reply(view.calls("acquire_agent_continuation_wake")[0], toolResult({ wake }));
+  const preparation = view.calls("prepare_agent_continuation_wake")[0];
+  await view.lifecycle("freeze");
+  await view.reply(preparation, prepared());
+  assert.equal(hostMessages(view).length, 0);
+  await view.lifecycle("resume");
+  assert.equal(view.calls("get_agent_continuation_state").length, 2);
+  await view.reply(view.calls("get_agent_continuation_state")[1], toolResult({ agent_continuation: { ...projection, dispatch_observation: "dispatch_prepared" } }));
+  await view.reply(view.calls("acquire_agent_continuation_wake").at(-1), toolResult({ wake: { ...wake, dispatch_observation: "dispatch_prepared" } }));
+  assert.equal(hostMessages(view).length, 0);
+  assert.equal(view.calls("finish_agent_continuation_wake").at(-1).params.arguments.outcome, "delivery_unknown");
+  await view.teardown();
+});
+
 test("persisted page suspension preserves exact carrier and resumes polling without duplicate dispatch", async () => {
   const view = await boundView();
   const heartbeat = view.calls("get_agent_continuation_state")[0];

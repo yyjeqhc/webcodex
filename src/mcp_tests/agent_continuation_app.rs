@@ -373,7 +373,7 @@ async fn agent_continuation_direct_presentation_reauthorizes_without_binding_or_
 async fn agent_continuation_app_surface_is_sparse_app_only_without_rendering_bindings() {
     assert_eq!(
         MCP_AGENT_CONTINUATION_UI_RESOURCE_URI,
-        "ui://webcodex/agent-continuation/v31"
+        "ui://webcodex/agent-continuation/v32"
     );
     let (_temp, _db, adaptive) = continuation_runtime();
     let auth = continuation_auth("continuation-surface");
@@ -578,8 +578,11 @@ async fn agent_continuation_app_surface_is_sparse_app_only_without_rendering_bin
         "ui/message",
         "finish_agent_continuation_wake",
         "visibilitychange",
+        "IntersectionObserver",
+        "document.addEventListener(\"freeze\"",
+        "document.addEventListener(\"resume\"",
         "pagehide",
-        "beforeunload",
+        "pageshow",
         "ui/resource-teardown",
         "delivery_unknown",
     ] {
@@ -589,6 +592,7 @@ async fn agent_continuation_app_surface_is_sparse_app_only_without_rendering_bin
         );
     }
     for forbidden in [
+        "addEventListener(\"beforeunload\"",
         "localStorage",
         "console.log",
         "claim_fence",

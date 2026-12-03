@@ -3340,6 +3340,8 @@ fn endpoint_continuation_start_is_endpoint_independent_replay_safe_and_payload_f
         "checkpoint_goal(handoff_attempt_ref=attempt_ref from read_agent_task)",
         "Require successful atomic handoff",
         "No final reply instead of handoff",
+        "After handoff, list_agent_identities(agent_id); present_agent_continuation(current ref) once directly, then final reply",
+        "never rotate blindly",
         "heartbeat_agent_task_attempt",
         "active-turn proof",
     ] {
@@ -3358,7 +3360,7 @@ fn endpoint_continuation_start_is_endpoint_independent_replay_safe_and_payload_f
         );
     }
     assert!(
-        hint.chars().count() <= 1_024,
+        hint.chars().count() <= 1_280,
         "Task resume hint too long: {}",
         hint.chars().count()
     );

@@ -1,3 +1,4 @@
+use super::agent_task::EndpointLossKind;
 use super::agent_wake::{
     coalesce_agent_wake_for_delivery, reconcile_wakes_for_endpoint_loss, AgentWakeState,
 };
@@ -978,11 +979,24 @@ impl Database {
             let mut statement = transaction
                 .prepare(
                     "SELECT endpoint_id, controller_generation FROM wc_agent_endpoints
-                     WHERE agent_id = ?1 AND lifecycle = 'attached'",
+                     WHERE agent_id = ?1 AND lifecycle = 'attached'
+                     UNION
+                     SELECT ep.endpoint_id, ep.controller_generation
+                     FROM wc_agent_tasks t
+                     JOIN wc_agent_task_attempts a ON a.attempt_id = t.latest_attempt_id
+                         AND a.task_id = t.task_id
+                     JOIN wc_agent_task_endpoint_executions e ON e.attempt_id = a.attempt_id
+                         AND e.task_id = t.task_id
+                     JOIN wc_agent_endpoints ep ON ep.endpoint_id = e.endpoint_id
+                         AND ep.controller_generation = e.endpoint_controller_generation
+                     WHERE t.owner_principal_digest = ?3 AND t.owner_principal_kind = ?4
+                       AND t.assignee_agent_id = ?1 AND t.state = 'active'
+                       AND a.assignee_agent_id = ?1 AND a.state = 'active'
+                       AND a.lease_expires_at_unix_ms > ?2 AND ep.agent_id = ?1",
                 )
                 .map_err(store_error)?;
             let endpoints = statement
-                .query_map(params![input.agent_id], |row| {
+                .query_map(params![input.agent_id, now, principal.digest, principal.kind], |row| {
                     Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
                 })
                 .map_err(store_error)?
@@ -997,7 +1011,7 @@ impl Database {
                 previous_endpoint_id,
                 *previous_generation,
                 now,
-                true,
+                EndpointLossKind::ExplicitRevocation,
             )?;
         }
         transaction
@@ -1259,7 +1273,7 @@ impl Database {
             endpoint_id,
             expected_controller_generation,
             now,
-            true,
+            EndpointLossKind::LeaseExpired,
         )?;
         transaction
             .execute(
@@ -1388,7 +1402,7 @@ impl Database {
             endpoint_id,
             current.controller_generation,
             now,
-            true,
+            EndpointLossKind::ExplicitRevocation,
         )?;
         transaction
             .execute(
@@ -1593,7 +1607,7 @@ impl Database {
                 endpoint_id,
                 expected_controller_generation,
                 now,
-                false,
+                EndpointLossKind::BindingLost,
             )?;
         }
         transaction

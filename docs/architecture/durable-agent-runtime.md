@@ -894,10 +894,15 @@ renewals before expiry can support a multi-hour online turn through successive b
 Runner, Goal, Session, or Endpoint authority.
 
 This renewal depends only on durable Store truth, so a Server restart does not break an
-otherwise-current proof. Conversely, Endpoint loss/replacement advances the Attempt
-controller generation and clears the old carrier binding, so a stale model turn cannot
-renew even if it still knows the old Wake token. Expired, terminal, or superseded
-Attempts are never revived. Renewal occurs only through this explicit heartbeat
+otherwise-current proof. Natural Endpoint lease expiry and exact same-Window automatic
+carrier recovery do not revoke an already-consumed, unpinned Attempt. Its historical
+carrier binding is retained solely as active-turn lineage evidence; the expired Endpoint
+cannot accept new dispatches, and carrier recovery never extends the Attempt lease or
+creates another Attempt. Unconsumed and pinned executions remain fenced on durable
+Endpoint expiry. Explicit replacement or detach advances the Attempt controller
+generation and clears the carrier binding, including still-active consumed turns whose
+historical carrier already expired, so revoked turns cannot renew or hand off. Expired,
+terminal, or superseded TaskAttempts are never revived. Renewal occurs only through this explicit heartbeat
 mutation: consume replay, MCP App polling, Endpoint heartbeat, ClientWindow activity,
 Goal soft liveness, and ordinary model tool traffic never renew a TaskAttempt. The Goal
 / ClientWindow five-minute liveness signal remains observation evidence; only the separate fenced live-card recheck can create workflow-stall attention
@@ -1220,12 +1225,13 @@ Endpoint-backed cases below:
 | different Agent tries after expiry without reassignment | rejected; lease expiry does not transfer assignment |
 | authorized explicit reassignment, then new assignee starts | creates a new Attempt for the new current assignee |
 | Attempt 1 responds after Attempt 2 exists | Attempt 1 remains permanently stale |
-| Endpoint/carrier replacement inside one Attempt | old Attempt controller/binding is fenced |
+| Explicit Endpoint replacement/detach, including an expired historical carrier | old Attempt controller/binding is fenced |
 | CodingAgentRun dispatch response is uncertain | exact durable binding reconciles the authoritative run; no blind second run |
 | CodingAgentRun reaches terminal state | reconciliation terminalizes the exact current TaskAttempt once |
 | A4b TaskAttempt has no wake-capable Endpoint | work remains durable/pending; no Task failure and no fabricated Conversation Message |
 | A4b Wake is consumed | proves one resumed reasoning opportunity only; TaskAttempt remains active until exact completion |
-| A4b Endpoint E1 is replaced by E2 inside one Attempt | same Attempt/fence, incremented Attempt controller generation; old E1 turn is stale |
+| A4b Endpoint naturally expires and is automatically recovered after exact consumption | unpinned active turn retains its original Attempt fence and bounded lease; only that turn may hand off; E2 is a new transport carrier, not a new execution owner |
+| A4b Endpoint is replaced before consumption, or a pinned Endpoint expires | Attempt controller/binding is fenced; old transport may not grant new execution authority |
 | original continuation selector E1 has already advanced to expired E2 | same authorized Window can discover the authoritative chain and advance to E3 without reviving E1 |
 | A4b Host outcome is `delivery_unknown` after dispatch fence | no blind redispatch and no duplicate TaskAttempt |
 | Server restart | Agent Task/TaskAttempt truth and accepted replay identities survive; no second logical work item |

@@ -55,5 +55,5 @@ mod completion;
 mod endpoint_loss;
 pub(super) use endpoint_loss::{
     clear_endpoint_execution_bindings_for_endpoint_loss_in_transaction,
-    fence_agent_task_controllers_for_endpoint_loss,
+    fence_agent_task_controllers_for_endpoint_loss, EndpointLossKind,
 };

@@ -2,7 +2,7 @@ use super::agent_attention::{require_agent_attention_event_for_wake, AgentAttent
 use super::agent_task::{
     clear_endpoint_execution_bindings_for_endpoint_loss_in_transaction,
     fence_agent_task_controllers_for_endpoint_loss,
-    replace_agent_task_attempt_controller_in_transaction, AttemptAuthority,
+    replace_agent_task_attempt_controller_in_transaction, AttemptAuthority, EndpointLossKind,
     AGENT_TASK_ENDPOINT_DISPATCH_GRACE_MS, AGENT_TASK_ENDPOINT_TAKEOVER_LEASE_MS,
 };
 use super::agent_wait::{
@@ -2740,9 +2740,9 @@ pub(super) fn reconcile_wakes_for_endpoint_loss(
     endpoint_id: &str,
     controller_generation: i64,
     now: i64,
-    fence_task_controller: bool,
+    loss: EndpointLossKind,
 ) -> Result<(), CommunicationStoreError> {
-    if !fence_task_controller {
+    if loss == EndpointLossKind::BindingLost {
         reserve_prepared_agent_task_dispatch_grace_for_endpoint_loss(
             transaction,
             agent_id,
@@ -2751,13 +2751,14 @@ pub(super) fn reconcile_wakes_for_endpoint_loss(
             now,
         )?;
     }
-    if fence_task_controller {
+    if loss.fences_controller() {
         fence_agent_task_controllers_for_endpoint_loss(
             transaction,
             agent_id,
             endpoint_id,
             controller_generation,
             now,
+            loss,
         )?;
     }
     clear_endpoint_execution_bindings_for_endpoint_loss_in_transaction(
@@ -2766,7 +2767,7 @@ pub(super) fn reconcile_wakes_for_endpoint_loss(
         endpoint_id,
         controller_generation,
         now,
-        fence_task_controller,
+        loss,
     )?;
     transaction
         .execute(
@@ -2857,7 +2858,7 @@ fn expire_stale_endpoints(
             &endpoint_id,
             generation,
             now,
-            true,
+            EndpointLossKind::LeaseExpired,
         )?;
     }
     Ok(())

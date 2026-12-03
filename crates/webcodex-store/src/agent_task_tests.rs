@@ -3478,7 +3478,7 @@ fn prepared_task_wake_host_binding_loss_gets_one_shot_dispatch_grace() {
             &fixture.endpoint_id,
             fixture.endpoint_controller_generation,
             recovery_at,
-            false,
+            EndpointLossKind::BindingLost,
         )
         .unwrap();
         transaction.commit().unwrap();
@@ -3513,7 +3513,7 @@ fn prepared_task_wake_host_binding_loss_gets_one_shot_dispatch_grace() {
             &fixture.endpoint_id,
             fixture.endpoint_controller_generation,
             recovery_at + 60_000,
-            false,
+            EndpointLossKind::BindingLost,
         )
         .unwrap();
         transaction.commit().unwrap();
@@ -3806,6 +3806,99 @@ fn final_goal_checkpoint_atomically_yields_and_replays_after_reopen() {
         successor.attempt_id);
     assert_eq!(db.conn_for_tests().query_row("SELECT count(*) FROM wc_agent_task_attempts WHERE task_id=?1",
         [&fixture.task_id], |r| r.get::<_, i64>(0)).unwrap(), 2);
+}
+
+#[test]
+fn consumed_unpinned_turn_survives_expired_carrier_recovery_and_handoffs_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("consumed-turn-carrier-recovery.db");
+    let db = Database::open(&path).unwrap();
+    let owner = principal('0');
+    let fixture = dispatched_endpoint_takeover_fixture(&db, &owner, "carrier-recovery", wall_now_ms());
+    db.consume_agent_wake(
+        &owner, &fixture.assignee, &fixture.endpoint_id, fixture.endpoint_controller_generation,
+        &fixture.wake_id, &fixture.consume_token,
+    ).unwrap();
+    let original_lease = attempt_lease_expires_at(&db, &fixture.task_attempt_id);
+    let window_key = "a".repeat(64);
+    db.conn_for_tests().execute(
+        "UPDATE wc_agent_endpoints SET mcp_app_client_window_key=?2, lease_expires_at_unix_ms=0
+         WHERE endpoint_id=?1",
+        params![fixture.endpoint_id, window_key],
+    ).unwrap();
+
+    // Exercise the independent Server-takeover expiry path before the
+    // exact same-window carrier recovery.
+    let ownership = ServerInstanceGuard::acquire(&db).unwrap();
+    db.recover_agent_wakes_for_server_takeover(&ownership, wall_now_ms())
+        .unwrap();
+    let recovered = db.recover_expired_mcp_app_endpoint(
+        &owner, &fixture.assignee, &fixture.endpoint_id,
+        fixture.endpoint_controller_generation, &window_key,
+    ).unwrap();
+    let super::communication::McpAppEndpointRecovery::Replaced { endpoint, .. } = recovered else {
+        panic!("expired carrier must have one successor");
+    };
+    assert_eq!(endpoint.controller_generation, fixture.endpoint_controller_generation + 1);
+    assert_eq!(attempt_lease_expires_at(&db, &fixture.task_attempt_id), original_lease);
+    assert_eq!(
+        db.read_agent_task(&owner, &fixture.task_id).unwrap().summary.latest_attempt.unwrap().attempt_controller_generation,
+        fixture.task_attempt_controller_generation,
+        "automatic carrier recovery must not revoke a consumed unpinned turn"
+    );
+
+    db.heartbeat_agent_task_attempt_with_active_turn_proof_at(
+        &owner, &fixture.task_id, &fixture.task_attempt_id, &fixture.assignee,
+        &fixture.task_attempt_fence, fixture.task_attempt_controller_generation,
+        Some(&fixture.wake_id), Some(&fixture.consume_token), wall_now_ms(),
+    ).unwrap();
+    // The exact old turn remains the only active Attempt. Carrier recovery
+    // neither consumes another Wake nor starts another TaskAttempt.
+    assert_eq!(db.read_agent_task(&owner, &fixture.task_id).unwrap().summary.latest_attempt.unwrap().attempt_number, 1);
+    let handoff = || db.handoff_agent_task_endpoint_continuation(
+        &owner, &fixture.task_id, &fixture.task_attempt_id, &fixture.assignee,
+        &fixture.task_attempt_fence, fixture.task_attempt_controller_generation,
+    );
+    let next = handoff().unwrap();
+    assert!(next.state_changed);
+    assert_eq!(next.execution.wake_state, AgentWakeState::Pending);
+    let replay = handoff().unwrap();
+    assert!(replay.replayed);
+    assert_eq!(replay.execution.wake_id, next.execution.wake_id);
+    assert_eq!(db.read_agent_task(&owner, &fixture.task_id).unwrap().summary.latest_attempt.unwrap().attempt_number, 2);
+}
+
+#[test]
+fn explicit_replacement_revokes_consumed_turn_preserved_across_natural_expiry() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = Database::open(&temp.path().join("consumed-turn-explicit-revocation.db")).unwrap();
+    let owner = principal('0');
+    let fixture = dispatched_endpoint_takeover_fixture(&db, &owner, "carrier-revoke", wall_now_ms());
+    db.consume_agent_wake(
+        &owner, &fixture.assignee, &fixture.endpoint_id, fixture.endpoint_controller_generation,
+        &fixture.wake_id, &fixture.consume_token,
+    ).unwrap();
+    let window_key = "a".repeat(64);
+    db.conn_for_tests().execute(
+        "UPDATE wc_agent_endpoints SET mcp_app_client_window_key=?2, lease_expires_at_unix_ms=0
+         WHERE endpoint_id=?1",
+        params![fixture.endpoint_id, window_key],
+    ).unwrap();
+    db.recover_expired_mcp_app_endpoint(
+        &owner, &fixture.assignee, &fixture.endpoint_id,
+        fixture.endpoint_controller_generation, &window_key,
+    ).unwrap();
+    // Explicit replacement must revoke even a preserved turn whose historical
+    // carrier is already expired, rather than only the currently attached card.
+    attach_wake_endpoint(&db, &owner, &fixture.assignee, "ChatGPT", None, "explicit-replacement");
+    assert_eq!(
+        db.handoff_agent_task_endpoint_continuation(
+            &owner, &fixture.task_id, &fixture.task_attempt_id, &fixture.assignee,
+            &fixture.task_attempt_fence, fixture.task_attempt_controller_generation,
+        ).unwrap_err().code(),
+        "agent_task_attempt_stale"
+    );
+    assert_eq!(db.read_agent_task(&owner, &fixture.task_id).unwrap().summary.latest_attempt.unwrap().attempt_number, 1);
 }
 
 #[test]

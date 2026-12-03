@@ -1349,8 +1349,8 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
     void maybeStartBinding();
     applyDisplayContext(result?.hostContext);
     // Display-mode requests require an explicit user action. The Host is
-    // authoritative: ChatGPT currently grants fullscreen/inline, while
-    // other hosts may additionally grant the true floating PiP surface.
+    // authoritative: ChatGPT supports PiP; on mobile it may be presented as
+    // fullscreen. Always reflect the actual mode returned by the Host.
     if (displayCapabilitiesKnown && !availableDisplayModes.includes("pip")
       && availableDisplayModes.includes("fullscreen") && displayMode === "inline") {
       el("display-status").textContent = "This Host does not offer floating PiP · fullscreen fallback available";

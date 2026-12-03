@@ -82,6 +82,7 @@ describe("Runtime usability", () => {
     render(<RuntimeView client={{} as RuntimeV2Client} language="en" overview={overview} overviewAvailability="available" onOpenWork={vi.fn()} onUnauthorized={vi.fn()} />);
     expect(screen.getByText("Server configuration")).toBeTruthy();
     expect(screen.getByText("Shared key authentication")).toBeTruthy();
+    expect(screen.getByText("Loopback file import").nextElementSibling?.textContent).toBe("unknown");
     expect(screen.getByText("60 seconds")).toBeTruthy();
     expect(screen.getByText("Maximum synchronous wait")).toBeTruthy();
     expect(screen.getByText("10 seconds")).toBeTruthy();

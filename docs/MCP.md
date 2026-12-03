@@ -111,20 +111,45 @@ Read + Use, and run `webcodex share --tunnel openai`. ChatGPT uses Connection:
 Tunnel + No authentication; the temporary WebCodex Bearer stays local and is
 injected by the native Rust Tunnel client.
 
-For a long-lived **loopback-only** Server reached through OpenAI Secure Tunnel,
-ChatGPT host-file rewrites authenticated by the explicitly allowed local tunnel
-credential can be trusted by setting
-`WEBCODEX_MCP_TRUST_LOOPBACK_API_TOKEN_FILE_IMPORT=true`. Starting with v0.4.2,
-WebCodex Desktop writes this value by default for the local loopback Server it owns; an
-existing explicit value is never overwritten. The exception works only when
-`WEBCODEX_ADDR` resolves to loopback and the authenticated credential is either a
-normal user API token or the configured Server bootstrap credential used by the
-Desktop regular Tunnel. The regular Tunnel derives that credential from the local
-`WEBCODEX_TOKEN` configuration and injects it into its private native Tunnel
-authorization; users should not copy or expose that credential. Independent/network-
-accessible Servers remain off by default and must not use this as a substitute for
-OAuth.
+### Diagnosing attachment import through Secure Tunnel
 
+The regular OpenAI Tunnel injects its saved credential into the request to
+its fixed local MCP target. A new managed profile takes that credential from
+the Server bootstrap configuration. The standalone service uses its effective
+`WEBCODEX_TOKEN`. Control-plane credential rotation retains the saved local
+binding. ChatGPT's “No authentication” selection describes the Host side
+of the Tunnel. The Server classifies each authenticated request separately.
+
+Both legacy Desktop and persistent Environment setup enable
+`WEBCODEX_MCP_TRUST_LOOPBACK_API_TOKEN_FILE_IMPORT` for their managed local
+loopback Server. Setup resume and package upgrade backfill a missing setting
+in older Environment files. An explicit setting takes precedence, including
+`false`. A running Server reads its configuration at startup. The exception
+requires a loopback bind and a normal user API token or configured bootstrap
+credential. Independent Servers default to off.
+
+1. Read full `get_runtime_status` with `compact=false` and `summary_only=false`.
+   `effective_config.auth.loopback_file_import_enabled` reports the switch
+   captured by that Server process. A missing field or `null` means unknown.
+2. With operational audit access (`account:manage` for scoped credentials),
+   use `POST /api/audit/sessions` and `POST /api/audit/session`. Select the
+   `import_host_files` event by time and Project within a bounded
+   `events_limit`. Its `summary.host_file_import` contains the Server's
+   authentication and credential categories, source trust decision and reason,
+   and received reference shape. For example, `loopback_file_import_disabled`
+   identifies an eligible credential with the switch off. Older or absent rows
+   provide no evidence about the attempt. Payload tracing is unnecessary.
+3. Native ChatGPT MCP advertises `openai/fileParams` on the named tool.
+   The Host is expected to turn its selected strings into objects before the
+   request reaches the Server. An external Host Code Mode callable may expose
+   strings without performing that conversion. `received_refs=strings` means
+   strings reached WebCodex. `file_objects` means every item had the advertised
+   string ID and download URL. `malformed` means the supplied shape differed,
+   and `unknown` means the field was unavailable. Source trust is evaluated
+   separately. The provenance refusal occurs after argument deserialization
+   and before DNS or download. The actual Host surface and who populated the
+   objects remain unknown from this evidence. Only a successful import result establishes the
+   committed destination and digest.
 
 When a loopback-only Desktop Server is behind a local HTTP proxy and OpenAI
 attachment domains resolve to a proxy-managed fake IP, direct TLS connections

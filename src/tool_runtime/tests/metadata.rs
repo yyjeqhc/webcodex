@@ -2428,7 +2428,8 @@ async fn runtime_status_preserves_allowlisted_effective_config_across_projection
     );
     assert_eq!(config["tool_request_trace_mode"], "full");
     let auth = config["auth"].as_object().expect("effective auth object");
-    assert_eq!(auth.len(), 6, "effective auth facts must stay allowlisted");
+    assert_eq!(auth.len(), 7, "effective auth facts must stay allowlisted");
+    assert_eq!(auth["loopback_file_import_enabled"], Value::Null);
     assert_eq!(auth["shared_key_configured"], true);
     assert_eq!(auth["shared_key_enabled"], false);
     assert_eq!(auth["shared_key_remote_enabled"], false);

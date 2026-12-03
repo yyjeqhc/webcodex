@@ -67,10 +67,8 @@ fn ensure_desktop_server_defaults(path: &Path) -> DesktopResult<()> {
             "WEBCODEX_MCP_COMPACT_SCHEMAS={DESKTOP_MCP_COMPACT_SCHEMAS}"
         ));
     }
-    if !has_key("WEBCODEX_MCP_TRUST_LOOPBACK_API_TOKEN_FILE_IMPORT") {
-        additions.push(format!(
-            "WEBCODEX_MCP_TRUST_LOOPBACK_API_TOKEN_FILE_IMPORT={DESKTOP_MCP_TRUST_LOOPBACK_API_TOKEN_FILE_IMPORT}"
-        ));
+    if webcodex_core::server_environment::needs_managed_loopback_default(&content) {
+        additions.push(webcodex_core::server_environment::managed_loopback_file_import_setting());
     }
     if additions.is_empty() {
         return Ok(());

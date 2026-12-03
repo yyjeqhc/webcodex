@@ -407,6 +407,56 @@ pub(crate) fn read_legacy_source(path: &Path) -> SetupResultValue<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Append one generated assignment without replacing the operator's file or
+/// its installed service ACL. Until the activation byte is durable even a
+/// partial append is just a comment to both the new and the old Server.
+pub(crate) fn append_private_env_line(
+    path: &Path,
+    expected: &[u8],
+    line: &str,
+) -> SetupResultValue<()> {
+    use std::io::{Seek, SeekFrom};
+    let (first, tail) = line
+        .as_bytes()
+        .split_first()
+        .ok_or_else(SetupDiagnostic::io)?;
+    let separator = usize::from(!expected.ends_with(b"\n"));
+    let activation = expected.len() + separator;
+    if !first.is_ascii_uppercase()
+        || line.contains(['\n', '\r'])
+        || activation + line.len() + 1 > MAX_STATE_BYTES as usize
+    {
+        return Err(SetupDiagnostic::io());
+    }
+    validate_existing_private_directory(path.parent().ok_or_else(SetupDiagnostic::io)?)?;
+    let mut file = open_existing_private(path, true)?;
+    let mut current = Vec::new();
+    Read::by_ref(&mut file)
+        .take(MAX_STATE_BYTES + 1)
+        .read_to_end(&mut current)
+        .map_err(|_| SetupDiagnostic::io())?;
+    if current != expected {
+        return Err(SetupDiagnostic::new(
+            "server_configuration_changed",
+            "The Server configuration changed during setup",
+            "Inspect the current configuration before resuming",
+        ));
+    }
+    let mut append = || -> std::io::Result<()> {
+        if separator != 0 {
+            file.write_all(b"\n")?;
+        }
+        file.write_all(b"#")?;
+        file.write_all(tail)?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        file.seek(SeekFrom::Start(activation as u64))?;
+        file.write_all(std::slice::from_ref(first))?;
+        file.sync_all()
+    };
+    append().map_err(|_| SetupDiagnostic::io())
+}
+
 pub(crate) fn atomic_private_write(path: &Path, bytes: &[u8]) -> SetupResultValue<()> {
     let parent = path.parent().ok_or_else(SetupDiagnostic::io)?;
     ensure_private_directory(parent)?;

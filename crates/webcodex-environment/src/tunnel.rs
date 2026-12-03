@@ -2647,6 +2647,7 @@ mod tests {
         .unwrap();
         drop(lock);
         let saved = tunnel_profile_binding(&store, "chatgpt").unwrap();
+        assert!(saved.local_token.expose() == bootstrap_token(&store).unwrap().expose());
         assert_eq!(
             saved.proxy.as_ref().map(Secret::expose),
             Some("http://127.0.0.1:7890")

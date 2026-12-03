@@ -20,6 +20,7 @@ import { TraceSearch } from "../components/TraceSearch.js";
 import { PageHeader } from "../components/ui/PageHeader.js";
 
 const CONFIG_LABELS: Record<string, string> = {
+  "loopback_file_import_enabled": "Loopback file import",
   "shared_key_enabled": "Shared key authentication",
   "anonymous_enabled": "Anonymous access",
   "oauth2_enabled": "OAuth2 authentication",
@@ -188,9 +189,9 @@ export function RuntimeView({
                 <h3>{t("Authentication")}</h3>
                 <p>{t("Sign-in methods accepted by this server.")}</p>
                 <dl>
-                  {Object.entries(overview.effective_config.auth).map(([name, enabled]) => <div key={name}>
+                  {Object.entries({ loopback_file_import_enabled: null, ...overview.effective_config.auth }).map(([name, enabled]) => <div key={name}>
                     <dt title={"auth." + name}>{t(CONFIG_LABELS[name] || name)}</dt>
-                    <dd><span className="quiet-pill">{t(enabled ? "Enabled" : "Disabled")}</span></dd>
+                    <dd><span className="quiet-pill">{t(enabled == null ? "unknown" : enabled ? "Enabled" : "Disabled")}</span></dd>
                   </div>)}
                 </dl>
               </section>

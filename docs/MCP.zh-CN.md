@@ -313,15 +313,35 @@ share 的 Project Credential，并不是 PAT/OAuth/shared-key 的通用 query au
 Connection: Tunnel + No authentication；临时 WebCodex Bearer 留在本机，由
 原生 Rust Tunnel client 在内存中注入。
 
-对于通过 OpenAI Secure Tunnel 访问的长期 **loopback-only** Server，可以设置
-`WEBCODEX_MCP_TRUST_LOOPBACK_API_TOKEN_FILE_IMPORT=true`，从而信任由明确允许的本地 tunnel
-credential 认证的 ChatGPT host-file rewrite。WebCodex Desktop 自 v0.4.2 起会为它自己管理的
-本机 loopback Server 默认写入该值；已有显式配置不会被覆盖。该例外仅在 `WEBCODEX_ADDR`
-解析为 loopback，且当前 credential 是普通 user API token，或 Desktop regular Tunnel 使用的
-已配置 Server bootstrap credential 时生效。regular Tunnel 从本机 `WEBCODEX_TOKEN` 配置派生
-该 credential，并只把它注入原生 Tunnel 的固定本地 Authorization；用户不应复制或暴露该
-credential。独立/network-accessible Server 仍默认关闭，不应使用它替代 OAuth。
+### 诊断 Secure Tunnel 附件导入
 
+常规 OpenAI Tunnel 将已保存的本地凭据注入发往固定 MCP 目标的请求。新建受管
+profile 使用 Server 的 bootstrap 凭据，独立运行的 Tunnel 服务读取自身生效的
+`WEBCODEX_TOKEN`。轮换控制面凭据时保留原有本地绑定。
+ChatGPT 显示的“无认证”描述 Host 一侧的连接方式。Server 单独判断每次请求的身份。
+
+旧版 Desktop 和持久化 Environment 都为自己管理的本机 loopback Server 默认启用
+`WEBCODEX_MCP_TRUST_LOOPBACK_API_TOKEN_FILE_IMPORT`。恢复 setup 或升级安装包时会
+为缺少该设置的旧 Environment 补齐默认值。显式设置优先，包括 `false`。运行中的
+Server 在启动时读取配置。该例外要求 loopback 监听，且请求使用普通 user API token
+或已配置的 bootstrap 凭据。独立部署的 Server 默认关闭此例外。
+
+1. 调用完整的 `get_runtime_status`，设置 `compact=false` 和 `summary_only=false`。
+   `effective_config.auth.loopback_file_import_enabled` 是该 Server 进程启动时采集的
+   开关值。字段缺失或为 `null` 表示未知。
+2. 使用具有审计读取权限的身份（有 scope 的凭据需要 `account:manage`）查询
+   `POST /api/audit/sessions` 和 `POST /api/audit/session`。限制 `events_limit`，
+   按时间和 Project 找到 `import_host_files` 事件。`summary.host_file_import`
+   记录 Server 判定的认证类型、凭据类别、来源信任结果及原因，以及收到的参数形态。
+   例如 `loopback_file_import_disabled` 表示凭据类别符合要求、开关关闭。旧记录或
+   缺失的记录无法说明该次请求的具体情况。无需启用请求体追踪。
+3. 原生 ChatGPT MCP 在具名工具上声明 `openai/fileParams`，预期由 Host 在发出请求
+   前将选中的字符串转换为文件对象。外部 Host Code Mode callable 即使显示字符串数组，
+   也可能没有完成转换。`received_refs=strings` 表示 Server 收到字符串，
+   `file_objects` 表示每项都有声明的字符串 ID 和下载 URL，`malformed` 表示传入
+   形态不符合声明，`unknown` 表示未观察到该字段。来源信任独立判断。Server 在参数
+   反序列化之后、DNS 查询和下载之前返回 provenance 拒绝。真实 Host 调用方式和对象
+   由谁填充仍是未知。成功的导入结果才给出已提交的目标和摘要。
 
 如果仅监听 loopback 的 Desktop Server 通过本地 HTTP 代理访问外网，并且 OpenAI
 附件域名被代理 DNS 解析成 Fake-IP，可信 tunnel 已通过 Fake-IP 准入检查后，

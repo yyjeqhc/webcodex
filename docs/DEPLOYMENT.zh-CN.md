@@ -498,6 +498,11 @@ ChatGPT MCP host-file import 采用两级 trust。手动配置且有效的 OAuth
 
 对于绑定到 loopback、并通过 OpenAI Secure Tunnel 访问的 operator-controlled Server，还有一个独立的 local-only 例外。设置 `WEBCODEX_MCP_TRUST_LOOPBACK_API_TOKEN_FILE_IMPORT=true` 后，仅当请求由允许的本地 credential 认证时才信任 ChatGPT host-file rewrite：普通 user API token，或 Desktop regular Tunnel 使用的已配置 Server bootstrap credential。该 Tunnel 从本机 `WEBCODEX_TOKEN` 配置派生 credential 并私下完成注入；不要复制或暴露它。非 loopback bind 和其它 credential class 都会忽略该 flag；network-accessible Server 应保持未设置。
 
+旧版受管 loopback Environment 在升级或恢复 setup 时，如果缺少导入开关，会补入
+`WEBCODEX_SERVER_DEFAULTS=managed_loopback`。回滚后的旧版二进制忽略该默认配置标记。
+进程或 Server 配置文件中的显式导入开关优先，false 及无效值均关闭此例外。
+运行中的 Server 会报告实际解析的开关值。[附件导入诊断](MCP.zh-CN.md#诊断-secure-tunnel-附件导入)
+
 仅上述明确受信任的 loopback 来源，在 HTTPS 主机名匹配现有 OpenAI 附件域名白名单时，
 才允许 DNS 解析结果落入 RFC 2544/TUN Fake-IP 网段 `198.18.0.0/15`。
 其它内网或敏感地址仍被拒绝；OAuth 及远程可信客户端仍要求 DNS 结果为公网地址。

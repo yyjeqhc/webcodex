@@ -76,8 +76,7 @@ use tools::{
     add_stateless_workflow_recorder_metadata, mcp_host_file_import_trust_decision_from_state,
     mcp_host_file_import_trust_from_state, mcp_tools_list_payload_with_compact,
     mcp_tools_list_payload_with_compact_and_app, mcp_tools_list_payload_with_features_for_auth,
-    parse_mcp_invocation_envelope, take_last_mcp_host_file_import_trust_decision,
-    HostFileImportTrustReason, McpToolCallParams,
+    parse_mcp_invocation_envelope, HostFileImportTrustReason, McpToolCallParams,
 };
 
 /// Hard upper bound on a single MCP JSON-RPC dispatch, applied in `mcp_post`.
@@ -843,7 +842,7 @@ pub async fn mcp_post(req: &mut Request, depot: &mut Depot, res: &mut Response) 
 
     // Chat-window MCP tool calls must land in the action audit exactly like
     // the REST surface (they were previously invisible there). Summary-level
-    // only: tool name and project — never arguments or outputs. JSON-RPC
+    // only: identifiers and bounded classifications, never raw file arguments or outputs. JSON-RPC
     // notifications are acknowledged but never dispatched, so they must not be
     // represented as executed actions.
     let audit = if request.method == "tools/call" && request.id.is_some() {
@@ -864,6 +863,15 @@ pub async fn mcp_post(req: &mut Request, depot: &mut Depot, res: &mut Response) 
     } else {
         None
     };
+    let db = crate::auth::get_db(depot);
+    let import_decision = tools::host_file_import_decision_for_call(
+        tool_name.as_deref(),
+        auth.as_ref(),
+        Some(&authority_config),
+        db.as_deref(),
+    );
+    let import_summary =
+        import_decision.map(|decision| decision.audit_summary(auth.as_ref(), &request.params));
     let observed_goal_plan_id = goal_plan_observation_id(tool_name.as_deref(), &request.params);
     let build_audit_event = |success: bool,
                              status: StatusCode,
@@ -891,6 +899,12 @@ pub async fn mcp_post(req: &mut Request, depot: &mut Depot, res: &mut Response) 
             if let Some(job_trace) = correlation.job_audit_summary() {
                 summary["job_trace"] = job_trace;
             }
+            if let Some(import) = &import_summary {
+                summary["host_file_import"] = import.clone();
+            }
+            // Import errors from downstream transfers can contain a source
+            // name or ID. The bounded classifications are the audit evidence.
+            let error = error.filter(|_| import_summary.is_none());
             let mut event = ActionAuditRecord::new(tool.clone(), success, status)
                 .error(error)
                 .summary(summary)
@@ -940,14 +954,6 @@ pub async fn mcp_post(req: &mut Request, depot: &mut Depot, res: &mut Response) 
     let compact_schemas = runtime.runtime_info.mcp_compact_schemas;
     let server_mcp_apps_enabled = runtime.runtime_info.mcp_apps_enabled;
 
-    let config = crate::auth::get_config(depot);
-    let db = crate::auth::get_db(depot);
-    let host_file_import_trust = tools::host_file_import_trust_for_call(
-        tool_name.as_deref(),
-        auth.as_ref(),
-        config.as_deref(),
-        db.as_deref(),
-    );
     // Defense-in-depth backstop: every tool bounds its own agent/subprocess
     // waits at <= 124s, so this outer limit never preempts a legitimate inner
     // timeout. It only fires if a dispatch path hangs without a bound (the
@@ -982,7 +988,9 @@ pub async fn mcp_post(req: &mut Request, depot: &mut Depot, res: &mut Response) 
                     request,
                     auth.as_ref(),
                     protocol_era,
-                    host_file_import_trust,
+                    import_decision
+                        .map(|decision| decision.trust)
+                        .unwrap_or_default(),
                     window.identity.as_ref(),
                     Some(&mut guard),
                     Some(&mut model_ergonomics),

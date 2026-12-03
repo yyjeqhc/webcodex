@@ -1011,33 +1011,39 @@ fn read_project_artifact_stays_gateway_only_without_changing_generic_schema() {
 
 #[test]
 fn mcp_tools_list_exposes_host_file_params_for_conversation_import() {
-    let payload = mcp_tools_list_payload_with_compact(false);
-    let tool = payload["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|tool| tool["name"] == "import_host_files")
-        .expect("MCP conversation import tool");
+    for compact in [false, true] {
+        let payload = mcp_tools_list_payload_with_compact(compact);
+        let tool = payload["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "import_host_files")
+            .expect("MCP conversation import tool");
 
-    assert_eq!(
-        tool["_meta"]["openai/fileParams"],
-        json!(["openaiFileIdRefs"])
-    );
-    let refs = &tool["inputSchema"]["properties"]["openaiFileIdRefs"];
-    assert_eq!(refs["type"], "array");
-    assert_eq!(refs["minItems"], 1);
-    assert_eq!(refs["maxItems"], 10);
-    assert_eq!(
-        refs["items"]["required"],
-        json!(["download_url", "file_id"])
-    );
-    for property in ["download_url", "file_id", "mime_type", "file_name"] {
-        assert_eq!(refs["items"]["properties"][property]["type"], "string");
+        assert_eq!(
+            tool["_meta"]["openai/fileParams"],
+            json!(["openaiFileIdRefs"])
+        );
+        let refs = &tool["inputSchema"]["properties"]["openaiFileIdRefs"];
+        assert_eq!(refs["type"], "array");
+        assert_eq!(refs["minItems"], 1);
+        assert_eq!(refs["maxItems"], 10);
+        assert_eq!(
+            refs["items"]["required"],
+            json!(["download_url", "file_id"])
+        );
+        for property in ["download_url", "file_id", "mime_type", "file_name"] {
+            assert_eq!(refs["items"]["properties"][property]["type"], "string");
+        }
+        assert!(tool["description"]
+            .as_str()
+            .unwrap()
+            .contains("External Code Mode binding depends on its Host"));
+        assert!(tool["description"]
+            .as_str()
+            .unwrap()
+            .contains("host file-reference mechanism"));
     }
-    assert!(tool["description"]
-        .as_str()
-        .unwrap()
-        .contains("host file-reference mechanism"));
 }
 
 #[test]

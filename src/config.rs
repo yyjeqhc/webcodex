@@ -690,8 +690,15 @@ impl OAuth2Config {
                     client_ids
                 })
                 .unwrap_or_default();
+        use webcodex_core::server_environment::{
+            LOOPBACK_FILE_IMPORT, MANAGED_LOOPBACK, SERVER_DEFAULTS,
+        };
         let trust_loopback_api_token_mcp_file_import =
-            env_flag("WEBCODEX_MCP_TRUST_LOOPBACK_API_TOKEN_FILE_IMPORT").unwrap_or(false);
+            if std::env::var_os(LOOPBACK_FILE_IMPORT).is_some() {
+                env_flag(LOOPBACK_FILE_IMPORT).unwrap_or(false)
+            } else {
+                std::env::var(SERVER_DEFAULTS).is_ok_and(|profile| profile == MANAGED_LOOPBACK)
+            };
         let project_share_grant_id = std::env::var("WEBCODEX_OAUTH2_PROJECT_SHARE_GRANT_ID")
             .ok()
             .map(|value| value.trim().to_string())
@@ -962,6 +969,7 @@ mod tests {
         env.remove("WEBCODEX_OAUTH2_SHARED_KEY_BRIDGE");
         env.remove("WEBCODEX_OAUTH2_TRUSTED_MCP_FILE_CLIENT_IDS");
         env.remove("WEBCODEX_MCP_TRUST_LOOPBACK_API_TOKEN_FILE_IMPORT");
+        env.remove("WEBCODEX_SERVER_DEFAULTS");
 
         let cfg = OAuth2Config::from_env();
         assert!(!cfg.enabled);

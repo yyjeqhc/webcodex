@@ -113,6 +113,7 @@ export const RUNTIME_ZH_TEXT: Record<string, string> = {
   "Configuration is unavailable from this server version.": "此服务器版本未提供配置信息。",
   "Request tracing": "请求跟踪",
   "seconds": "秒",
+  "Loopback file import": "回环连接附件导入",
   "Shared key authentication": "共享密钥认证",
   "Anonymous access": "匿名访问",
   "OAuth2 authentication": "OAuth2 认证",

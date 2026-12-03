@@ -568,6 +568,13 @@ used by the regular Desktop Tunnel. That Tunnel derives the credential from the 
 The flag is ignored for non-loopback binds and all other credential classes; leave it
 unset on network-accessible Servers.
 
+A package upgrade or setup resume of an older managed loopback Environment adds
+`WEBCODEX_SERVER_DEFAULTS=managed_loopback` when the import setting is absent.
+Earlier binaries ignore this packaging fallback on rollback. An explicit import
+setting in the process or the Server file takes precedence, including false or
+an invalid value (fail closed). The running process reports the resolved switch.
+[Attachment import diagnostics](MCP.md#diagnosing-attachment-import-through-secure-tunnel)
+
 Only this explicitly trusted loopback provenance may accept a resolved IPv4 address
 in the RFC 2544 benchmark / TUN fake-IP pool (`198.18.0.0/15`), and only when the
 HTTPS hostname matches the existing OpenAI attachment-host allowlist. All other

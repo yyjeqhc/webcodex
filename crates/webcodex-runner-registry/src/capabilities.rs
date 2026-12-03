@@ -24,6 +24,7 @@ pub(crate) fn is_computer(feature: RunnerFeature) -> bool {
             | RunnerFeature::ComputerLetterShortcuts
             | RunnerFeature::ComputerKeyChords
             | RunnerFeature::ComputerWindowActivate
+            | RunnerFeature::ComputerMinimizedWindows
             | RunnerFeature::ComputerTextInput
     )
 }

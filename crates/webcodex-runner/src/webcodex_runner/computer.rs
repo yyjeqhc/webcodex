@@ -166,7 +166,21 @@ pub(crate) fn handle_computer_operation_with_runtime(
                 .and_then(|value| usize::try_from(value).ok())
                 .unwrap_or(MAX_WINDOWS)
                 .clamp(1, MAX_WINDOWS);
-            runtime.list_windows(limit)
+            let include_minimized = match payload.get("include_minimized") {
+                None => false,
+                Some(Value::Bool(value)) => *value,
+                _ => {
+                    return err_cmd(
+                        start,
+                        "invalid_request: include_minimized must be boolean".into(),
+                    )
+                }
+            };
+            if include_minimized {
+                runtime.list_windows_with_minimized(limit, true)
+            } else {
+                runtime.list_windows(limit)
+            }
         }
         RunnerComputerOperationKind::ListDisplays => {
             ensure_exact_payload_fields(&payload, &["limit"])

@@ -26,7 +26,7 @@
 npm install -g @yyjeqhc/webcodex
 ```
 
-支持 Linux x64、Linux arm64、macOS x64、macOS arm64、Windows x64 与 Windows arm64。Windows 支持 CLI + Runner、显式前台 Server，以及显式本机 `webcodex share --tunnel cloudflare|openai|none`。Windows x64 支持 managed Cloudflare 获取；固定版本 upstream 没有官方 Windows ARM64 artifact，因此 ARM64 使用 Cloudflare 时需要受信任的显式/`PATH` binary。原生 OpenAI Tunnel 支持 Windows x64/arm64。旧 `server install` / `runner install` 命令不托管 Windows 服务，仍可使用下文前台流程。新的 `environment` 配置默认使用 user scope，在 Windows 上由已登录用户的计划任务托管。显式 `--scope system` 才选择 SCM 服务，并要求 OS 授权与账户配置；已有环境保留其已保存范围和所有者。user scope 不保证登录前或注销后运行；参见[统一安装指南](unified-installation.zh-CN.md#服务与凭据)及待完成的原生验收。npm 包装器要求 Node.js 18 或更新。Linux x64 native artifact 以 glibc 2.17 或更新为兼容基线。
+支持 Linux x64、Linux arm64、macOS x64、macOS arm64、Windows x64 与 Windows arm64。Windows 支持 CLI + Runner、显式前台 Server，以及显式本机 `webcodex share --tunnel cloudflare|openai|none`。Windows x64 支持 managed Cloudflare 获取；Windows ARM64 在系统确认支持 x64 用户程序时使用相同的已验证 x64 组件。其他 ARM64 系统需要显式指定可信的兼容程序或将其加入 `PATH`。原生 OpenAI Tunnel 支持 Windows x64/arm64。旧 `server install` / `runner install` 命令不托管 Windows 服务，仍可使用下文前台流程。新的 `environment` 配置默认使用 user scope，在 Windows 上由已登录用户的计划任务托管。显式 `--scope system` 才选择 SCM 服务，并要求 OS 授权与账户配置；已有环境保留其已保存范围和所有者。user scope 不保证登录前或注销后运行；参见[统一安装指南](unified-installation.zh-CN.md#服务与凭据)及待完成的原生验收。npm 包装器要求 Node.js 18 或更新。Linux x64 native artifact 以 glibc 2.17 或更新为兼容基线。
 
 从源码构建：
 
@@ -152,6 +152,52 @@ WebSocket continuity，也不宣称 literal zero interruption。
 正在运行的 legacy direct-bind `webcodex.service`，第一次迁移属于单独的一次 migration
 boundary：installer 会 fail closed，避免与旧进程争抢地址。先停止 legacy Server，再用
 `--overwrite` 重新安装；这次首次迁移本身不保证无 gap。
+
+### 可选项目验证要求
+
+将 `WEBCODEX_PROJECT_QUALITY_POLICY_FILE` 设置为 Server 上由 operator
+管理的 JSON 文件绝对路径，文件应位于代理可写工作区之外。Server 在启动时
+加载文件，修改后需重启。未设置时，closeout 行为保持不变。无效配置会导致
+启动失败（文件上限为 64 KiB，最多 128 个项目条目）。
+
+通过已授权的 operator runtime 连接调用
+`list_runners(client_id="<runner-id>", include_projects=true, summary_only=false)`。
+在已连接 Runner 的完整 inventory（`runners[].projects[]`）中选择准确的已启用
+Project；如有需要，使用同一 client ID 和 `projects_next_offset` 继续分页。
+canonical Project ID 为 `agent:<client_id>:<project.id>`，将该条目的
+`root_fingerprint` 原样复制到 `expected_root_fingerprint`。若 inventory 不完整
+或 fingerprint 缺失，应等待 Runner 的当前 inventory，不要从路径推断 fingerprint。
+
+示例（请替换为已注册 Project 的 canonical ID 和根目录 fingerprint）：
+
+```json
+{
+  "projects": [
+    {
+      "project": "agent:runner:demo",
+      "expected_root_fingerprint": "wc_projroot_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "adapter": "rust",
+      "required": {"check": true, "test": {"min_tests": 10}}
+    }
+  ]
+}
+```
+
+选择项目 recipe 支持的显式 adapter（`rust`、`go`、`python` 或 `node`）。
+可要求 `check`、具有正数最低测试数量的 `test`，或两者。受管 closeout
+要求当前 attempt 中成功执行 typed `project_validate`，使用指定 adapter、
+根目录 cwd、默认 package scope，且无测试过滤条件。缺失、失败、过期、
+不可用、fence 未知或测试数量不足的证据都会阻止完成，即使调用者省略验证摘要。
+未跨越的 observed mutation fence 只满足执行证据要求，**不能**证明源码新鲜度；
+源码新鲜度仍为 unproven。注册根目录身份不匹配或不可用也会阻止 closeout。
+
+执行证据从相同 closeout revision 的有界保留 Session 历史读取，不依赖公开摘要的
+200 条事件限制。即使较早的 attempt 指令离开近期事件缓存，也可通过现有持久账本
+确认其身份。精确调用及终态结果必须保留在近期窗口中；可在同一 attempt 中重新
+运行所需验证以提供新证据。若 attempt 身份确实丢失或执行证据不完整，仍阻止完成。
+
+该功能不是自动运行测试、OS sandbox、commit/deploy gate，也不改变本地 CLI
+执行或显式放弃 Session 的行为。它复用现有 Runner 验证契约，无需 Runner 端配置。
 
 ### MCP Host timing profile
 
@@ -448,7 +494,7 @@ curl -fsS -X POST https://your-domain.example/api/oauth/clients/create \
 
 `allowed_scopes` 限制 OAuth client 最多可以请求哪些权限。WebCodex 新增 permission 时不会静默扩大已有 client。要修改现有 client，请把期望保留的完整、非空 allow-list 提交到 `POST /api/oauth/clients/update_scopes`。真实变化会让旧 OAuth grant 失效并要求重新授权；提交相同 canonical list 是 no-op。安全模型见[认证](AUTH_MODEL.zh-CN.md#oauth2)。
 
-ChatGPT MCP host-file import 采用两级 trust。正常 active authenticated OAuth client 只能从 OpenAI attachment host 导入：`files.oaiusercontent.com` 及其子域，以及严格匹配的 Sediment Azure Blob 账户 `oaisdmntpr<region>.blob.core.windows.net`；这些 URL 仍要求 HTTPS、public DNS resolution + address pinning、443 端口、无 userinfo、禁止 redirect，并继续受 bounded download 与 Project write policy 约束。只有当某个 client 还需要从任意 public HTTPS host 导入时，才把其精确 server-generated OAuth client id 配入 `WEBCODEX_OAUTH2_TRUSTED_MCP_FILE_CLIENT_IDS`，获得同样 SSRF 防护下的 Tier 1 扩展信任。重新创建 client 会生成新 id，但普通 OpenAI-host attachment import 不再因此失效；更新该设置只用于恢复更宽的 Tier 1 trust。Client display name 与 redirect URI 永远不能授予 Tier 1 trust。
+ChatGPT MCP host-file import 采用两级 trust。手动配置且有效的 OAuth client 只能从 OpenAI attachment host 导入：`files.oaiusercontent.com` 及其子域，以及严格匹配的 Sediment Azure Blob 账户 `oaisdmntpr<region>.blob.core.windows.net`；这些 URL 仍要求 HTTPS、public DNS resolution + address pinning、443 端口、无 userinfo、禁止 redirect，并继续受 bounded download 与 Project write policy 约束。只有当某个 client 还需要从任意 public HTTPS host 导入时，才把其精确 server-generated OAuth client id 配入 `WEBCODEX_OAUTH2_TRUSTED_MCP_FILE_CLIENT_IDS`，获得同样 SSRF 防护下的 Tier 1 扩展信任。重新创建 client 会生成新 id，但普通 OpenAI-host attachment import 不再因此失效；更新该设置只用于恢复更宽的 Tier 1 trust。Client display name 与 redirect URI 永远不能授予 Tier 1 trust。
 
 对于绑定到 loopback、并通过 OpenAI Secure Tunnel 访问的 operator-controlled Server，还有一个独立的 local-only 例外。设置 `WEBCODEX_MCP_TRUST_LOOPBACK_API_TOKEN_FILE_IMPORT=true` 后，仅当请求由允许的本地 credential 认证时才信任 ChatGPT host-file rewrite：普通 user API token，或 Desktop regular Tunnel 使用的已配置 Server bootstrap credential。该 Tunnel 从本机 `WEBCODEX_TOKEN` 配置派生 credential 并私下完成注入；不要复制或暴露它。非 loopback bind 和其它 credential class 都会忽略该 flag；network-accessible Server 应保持未设置。
 
@@ -459,9 +505,19 @@ DNS 地址固定、TLS 主机名校验、禁止代理与重定向、文件大小
 如果本机没有正确配置 TUN，该例外也不会让 Fake-IP 自动可达。
 
 用 `POST /api/oauth/clients/list` 与 `POST /api/oauth/clients/revoke` 列出与
-撤销 client。OAuth 使用 authorization-code 流程；动态 client 注册、OIDC 与
+撤销 client。OAuth 使用 authorization-code 流程；OIDC 与
 device-code 流程未实现。宿主提供 `offline_access` 时保持勾选——它是协议级
 refresh-token scope，不授予额外 WebCodex 权限。
+
+### 动态客户端注册
+
+要让 Gemini 或其他 OAuth 客户端自行注册，请在常规托管 Server 上设置 `WEBCODEX_OAUTH2_ENABLED=true`，将 `WEBCODEX_PUBLIC_URL` 设为公网 HTTPS 来源地址，并将 `WEBCODEX_OAUTH2_DCR_OWNER_USER_ID` 设为 `webcodex users list` 返回的已有用户的固定 `id`。使用该配置启动 Server 后，`/.well-known/oauth-authorization-server` 的元数据中会出现 `registration_endpoint`。默认关闭动态注册。
+
+`POST /oauth/register` 接受 RFC 7591 JSON，要求提供非空的 `redirect_uris` 数组。每次注册均分配新的客户端 ID，授权时精确匹配回调地址。机密客户端使用 `client_secret_basic`（默认）或 `client_secret_post`，公共客户端可指定 `none`。三种方式都要求授权码和 S256 PKCE。需要轮换刷新令牌的客户端应在 `grant_types` 中同时申请 `authorization_code` 和 `refresh_token`。注册时默认采用本地用户的标准权限，也可申请其中的子集。指定用户登录后才能授予权限。动态注册的客户端不会继承内部管理员权限。移除 DCR 配置或更改所有者、签发者后，旧注册在新配置下无法使用。可通过 `/api/oauth/clients/revoke` 永久撤销客户端。
+
+部分 OAuth 宿主会请求授权服务器元数据公布的全部权限，即使动态注册时仅获准了更窄的范围。对于动态注册的客户端，WebCodex 只会在已知权限中取请求权限与注册允许权限的交集，并在 Token 响应中返回实际授予的权限；未知权限、没有任何可授予 WebCodex 权限的请求仍会被拒绝。此处理不会扩大客户端或用户权限；手动配置的客户端继续执行严格权限匹配。
+
+注册请求上限为 16 KiB。Server 最多保留 128 个动态客户端。达到上限时，如果某个注册已满 24 小时或已被撤销，且相关授权记录均已清理，Server 可回收它。否则返回 HTTP 429。Desktop 托管的 Cloudflare 使用独立的 Profile 开关，默认关闭。临时 Project Share 使用自身的客户端配置流程。[Desktop Cloudflare 配置](MCP.zh-CN.md#desktop-cloudflare-配置)[Gemini 接入说明](MCP.zh-CN.md#gemini-网页端)
 
 ## MCP 接入
 

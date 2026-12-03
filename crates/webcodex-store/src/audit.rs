@@ -199,7 +199,8 @@ impl Database {
         job_ids_count: i64,
     ) -> anyhow::Result<()> {
         let mut conn = self.lock_connection(crate::StoreDomain::Audit);
-        let tx = conn.transaction()?;
+        // Reserve the writer before repairing window inventory.
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         crate::window_inventory::repair_dirty_for_event(&tx, event.client_window_key.as_deref())?;
         insert_action_event_on_conn(&tx, event)?;
         for link in workflow_links {

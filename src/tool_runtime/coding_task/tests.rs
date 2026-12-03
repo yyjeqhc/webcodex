@@ -202,6 +202,7 @@ fn output_guidance_preserves_unproven_validation_and_rejects_invalid_receipts() 
 
 fn resolved_agent(client_id: &str) -> ResolvedProject {
     ResolvedProject {
+        root_probe_deferred: false,
         input: "demo".to_string(),
         resolved_id: format!("agent:{client_id}:demo"),
         config: ProjectConfig {
@@ -210,6 +211,8 @@ fn resolved_agent(client_id: &str) -> ResolvedProject {
             allow_patch: true,
         },
         root_fingerprint: None,
+        runner_instance_id: "inst".into(),
+        runner_connected: true,
         registration_incarnation: None,
         knowledge_association: None,
     }

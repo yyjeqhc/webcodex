@@ -42,6 +42,8 @@ struct StoredProfiles {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TunnelProfileConfigSnapshot {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub oauth_dynamic_registration_enabled: bool,
     #[serde(default)]
     pub provider: webcodex_environment::TunnelProvider,
     #[serde(default)]
@@ -82,6 +84,8 @@ impl Default for TunnelConfig {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TunnelProfileRequest {
+    pub expected_target: Option<webcodex_environment::CloudflareProfileTarget>,
+    pub oauth_dynamic_registration_enabled: Option<bool>,
     #[serde(default)]
     pub provider: webcodex_environment::TunnelProvider,
     #[serde(default)]
@@ -237,6 +241,7 @@ impl TunnelConfig {
                     return None;
                 }
                 Some(TunnelProfileConfigSnapshot {
+                    oauth_dynamic_registration_enabled: false,
                     provider: webcodex_environment::TunnelProvider::Openai,
                     configuration_id: None,
                     id: profile.id.to_string(),
@@ -290,6 +295,8 @@ impl TunnelConfig {
     ) -> DesktopResult<TunnelProfileId> {
         if request.provider != webcodex_environment::TunnelProvider::Openai
             || request.cloudflare_token.is_some()
+            || request.expected_target.is_some()
+            || request.oauth_dynamic_registration_enabled.is_some()
         {
             return Err(DesktopError::new(
                 "cloudflare_environment_required",
@@ -441,6 +448,8 @@ impl TunnelConfig {
                 self.update_profile(
                     path,
                     TunnelProfileRequest {
+                        expected_target: None,
+                        oauth_dynamic_registration_enabled: None,
                         provider: webcodex_environment::TunnelProvider::Openai,
                         cloudflare_token: None,
                         id: Some(TunnelProfileId::DEFAULT.to_string()),
@@ -497,6 +506,19 @@ impl TunnelConfig {
         }
         let snapshots = webcodex_environment::tunnel_profile_snapshots(store)
             .map_err(|_| persistent_catalog_conflict())?;
+        self.ensure_observed_catalog_compatible(snapshots.iter())
+    }
+
+    pub(crate) fn ensure_observed_catalog_compatible<'a>(
+        &self,
+        snapshots: impl Iterator<Item = &'a webcodex_environment::TunnelProfileSnapshot> + Clone,
+    ) -> DesktopResult<()> {
+        if self.invalid {
+            return Err(persistent_catalog_conflict());
+        }
+        if self.original.is_none() {
+            return Ok(());
+        }
         for profile in &self.stored.profiles {
             let tunnel_id = match &profile.credentials {
                 Some(pair) => Some(pair.tunnel_id.clone()),
@@ -513,7 +535,7 @@ impl TunnelConfig {
             };
             let id = profile.id.to_string();
             let Some(snapshot) = snapshots
-                .iter()
+                .clone()
                 .find(|candidate| candidate.profile_id == id)
             else {
                 return Err(persistent_catalog_conflict());

@@ -29,6 +29,7 @@ fn native_connection_observations_survive_desktop_state_reads() {
     published.persistent_environment = Some("fixture-environment".into());
     published.connections.profiles = vec![TunnelConnectionSnapshot {
         config: TunnelProfileConfigSnapshot {
+            oauth_dynamic_registration_enabled: false,
             provider: webcodex_environment::TunnelProvider::Openai,
             configuration_id: None,
             id: TunnelProfileId::new().to_string(),
@@ -86,6 +87,8 @@ async fn connection_resume_uses_current_profile_preferences_without_enabling_sto
                 .update_profile(
                     &path,
                     TunnelProfileRequest {
+                        expected_target: None,
+                        oauth_dynamic_registration_enabled: None,
                         provider: webcodex_environment::TunnelProvider::Openai,
                         cloudflare_token: None,
                         id: None,
@@ -145,6 +148,7 @@ fn environment_profile(
     autostart: bool,
 ) -> webcodex_environment::TunnelProfileSnapshot {
     webcodex_environment::TunnelProfileSnapshot {
+        oauth_dynamic_registration_enabled: false,
         configuration_id: None,
         provider: webcodex_environment::TunnelProvider::Openai,
         ingress_port: None,
@@ -175,6 +179,7 @@ fn persistent_projection_preserves_cli_identity_and_surfaces_one_explicit_server
         configured_revision: 3,
         applied_revision: Some(2),
         server_restart_required: true,
+        diagnostic: None,
     };
     let projected = persistent_connection_projection(profile.clone(), Ok(pending));
     assert_eq!(projected.config.id, "work");
@@ -203,12 +208,64 @@ fn persistent_projection_preserves_cli_identity_and_surfaces_one_explicit_server
         configured_revision: 3,
         applied_revision: Some(3),
         server_restart_required: false,
+        diagnostic: None,
     };
     let running = persistent_connection_projection(profile, Ok(applied));
     assert!(!running.config.server_restart_required);
     assert_eq!(running.runtime.lifecycle, ConnectionLifecycle::Running);
     assert_eq!(running.runtime.health, ConnectionHealth::Healthy);
     assert!(running.runtime.ready);
+}
+
+#[test]
+fn persistent_display_preserves_completed_connections_and_clears_only_the_recovered_error() {
+    use webcodex_environment::{SetupDiagnostic, TunnelHostMode, TunnelRuntimeObservation};
+    let dir = tempfile::tempdir().unwrap();
+    let config = TunnelConfig::load(&dir.path().join("tunnels.json"), false);
+    let first = environment_profile(TunnelHostMode::Embedded, true);
+    let mut last = environment_profile(TunnelHostMode::Standalone, true);
+    last.profile_id = "last".into();
+    last.tunnel_id = "tunnel_last".into();
+    let ready = |profile: &webcodex_environment::TunnelProfileSnapshot| TunnelRuntimeObservation {
+        profile_id: profile.profile_id.clone(),
+        tunnel_id: profile.tunnel_id.clone(),
+        service_status: service_status(true),
+        host_mode: profile.host_mode,
+        autostart: true,
+        ready: true,
+        tunnel_ready: true,
+        local_mcp_ready: true,
+        configured_revision: 3,
+        applied_revision: Some(3),
+        server_restart_required: false,
+        diagnostic: None,
+    };
+    for stalled in [true, false] {
+        let outcome = if stalled {
+            Err(SetupDiagnostic::new(
+                "service_outcomeunknown",
+                "Probe incomplete",
+                "Inspect again",
+            ))
+        } else {
+            Ok(ready(&last))
+        };
+        let view = observed_connections(
+            &config,
+            Ok(vec![
+                (first.clone(), Ok(ready(&first))),
+                (last.clone(), outcome),
+            ]),
+        );
+        assert!(!view.config_error);
+        assert!(view.profiles[0].runtime.ready);
+        assert_eq!(view.profiles[1].runtime.ready, !stalled);
+        assert_eq!(
+            view.profiles[1].runtime.reason_code.as_deref(),
+            stalled.then_some("service_outcomeunknown")
+        );
+        assert_eq!(view.needs_attention, usize::from(stalled));
+    }
 }
 
 #[test]
@@ -226,6 +283,7 @@ fn persistent_projection_fails_closed_when_runtime_identity_differs_from_catalog
         configured_revision: 3,
         applied_revision: Some(3),
         server_restart_required: false,
+        diagnostic: None,
     };
     let projected = persistent_connection_projection(profile, Ok(observation));
     assert_eq!(projected.runtime.lifecycle, ConnectionLifecycle::Error);
@@ -234,6 +292,60 @@ fn persistent_projection_fails_closed_when_runtime_identity_differs_from_catalog
         Some(ConnectionError::StartFailed)
     );
     assert!(!projected.runtime.ready);
+}
+
+#[test]
+fn persistent_projection_preserves_binding_failure_instead_of_inventing_local_mcp_failure() {
+    for code in [
+        "tunnel_protected_history_binding_changed",
+        "tunnel_receipts_binding_changed",
+        "tunnel_archive_binding_changed",
+        "tunnel_restart_uncertain",
+    ] {
+        let profile = environment_profile(webcodex_environment::TunnelHostMode::Embedded, true);
+        let observation = webcodex_environment::TunnelRuntimeObservation {
+            profile_id: "work".into(),
+            tunnel_id: "tunnel_work".into(),
+            service_status: service_status(true),
+            host_mode: webcodex_environment::TunnelHostMode::Embedded,
+            autostart: true,
+            ready: false,
+            tunnel_ready: false,
+            local_mcp_ready: false,
+            configured_revision: 3,
+            applied_revision: Some(3),
+            server_restart_required: false,
+            diagnostic: Some(code.into()),
+        };
+        let projected = persistent_connection_projection(profile.clone(), Ok(observation.clone()));
+        assert_eq!(projected.runtime.reason_code.as_deref(), Some(code));
+        assert_eq!(
+            projected.runtime.last_error,
+            Some(ConnectionError::TunnelUnavailable)
+        );
+        assert!(!projected.runtime.ready);
+        assert_eq!(projected.runtime.local_mcp_ready, Some(false));
+
+        let mut stale_revision = observation.clone();
+        stale_revision.applied_revision = Some(2);
+        stale_revision.server_restart_required = true;
+        let pending = persistent_connection_projection(profile.clone(), Ok(stale_revision));
+        assert!(pending.runtime.reason_code.is_none());
+        assert!(pending.runtime.last_error.is_none());
+
+        let mut stopped = observation.clone();
+        stopped.service_status = service_status(false);
+        let stopped = persistent_connection_projection(profile, Ok(stopped));
+        assert!(stopped.runtime.reason_code.is_none());
+        assert!(!stopped.runtime.ready);
+
+        // Published older observations did not contain a diagnostic field.
+        let mut legacy = serde_json::to_value(&observation).unwrap();
+        legacy.as_object_mut().unwrap().remove("diagnostic");
+        let legacy: webcodex_environment::TunnelRuntimeObservation =
+            serde_json::from_value(legacy).unwrap();
+        assert!(legacy.diagnostic.is_none());
+    }
 }
 
 #[test]
@@ -251,6 +363,7 @@ fn disabled_server_owned_profile_is_not_misreported_as_failed_while_server_runs(
         configured_revision: 3,
         applied_revision: Some(3),
         server_restart_required: false,
+        diagnostic: None,
     };
     let projected = persistent_connection_projection(profile, Ok(observation));
     assert!(!projected.config.enabled);

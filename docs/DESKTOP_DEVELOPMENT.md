@@ -123,6 +123,64 @@ cargo test --locked -p webcodex --lib regular_tunnel_real_process_parent_eof_dur
 This tests the native notification and cleanup boundary, not an actual system
 reboot. Qualify installed autostart separately when doing a real Windows reboot.
 
+## Windows service observations
+
+Periodic status reads for Windows user services use Task Scheduler COM and
+query-only process handles. They do not start PowerShell, query WMI, or fall back
+to a shell after a native read fails. One local snapshot batches Server, Runner,
+and Tunnel probes through one scheduler connection; identical saved service
+specifications share one result. Embedded Tunnels continue to share their Server
+owner. A batch contains at most 18 probes (Server, Runner, and 16 profiles).
+
+Overlapping Desktop UI and tray refreshes can share a published snapshot.
+Each subsequent refresh reads current HTTP and service state, including after
+repeated authentication or Runner query failures. Within a refresh, Connections
+reuses the exact owner observations from local status, including per-owner errors.
+Each Tunnel still checks its own health file, PID and configured revision. The
+Desktop catalog can contain up to 64 profiles. Owners outside the 16-profile
+local status report are inspected separately.
+
+The process has one native observation worker and at most eight queued batches.
+The 55-second caller deadline includes queue time. The worker returns results in
+order as each probe completes. At the deadline only outstanding probes become
+unknown. An overdue RPC rejects further reads until it returns. Expired queued
+requests and late replies are discarded. A permanently blocked RPC requires a
+process restart to restore observation.
+
+Start, stop, restart, install and uninstall run their live prechecks and actions
+in the existing bounded PowerShell subprocess adapter, independently of the
+observation worker. Task identity checks cover the saved account/SID, definition,
+action, arguments and working directory. Live PID checks also verify the
+instance GUID, process creation time and direct host/child relationship.
+If the native command-line query via `NtQueryInformationProcess` is unavailable,
+the PID remains unconfirmed.
+
+Focused Windows checks (in addition to the frontend checks above):
+Constructing Desktop's `AppState` can still adopt the default Environment; a
+temporary Desktop state directory alone does not isolate it. The child process
+below points `APPDATA` / `LOCALAPPDATA` at new test directories without changing
+the invoking shell or system environment, or reading an installed Environment.
+
+```powershell
+cargo test --locked --profile dogfood -p webcodex-environment --lib service::windows_user
+cargo test --locked --profile dogfood -p webcodex-environment --lib local_status::tests
+powershell -NoLogo -NoProfile -NonInteractive -Command {
+  $testProfile = Join-Path $env:TEMP ('webcodex-observer-' + [guid]::NewGuid())
+  $env:APPDATA = Join-Path $testProfile 'Roaming'
+  $env:LOCALAPPDATA = Join-Path $testProfile 'Local'
+  New-Item -ItemType Directory -Path $env:APPDATA, $env:LOCALAPPDATA | Out-Null
+  cargo test --locked --profile dogfood --manifest-path apps/desktop/src-tauri/Cargo.toml --lib persistent_display
+  exit $LASTEXITCODE
+}
+if ($LASTEXITCODE -ne 0) { throw 'Desktop observation tests failed' }
+```
+
+When dogfooding this path, compare PowerShell process launches and event-log
+record growth over matched idle intervals, then verify explicit refresh and a
+real service transition. Process I/O write counters also include non-disk I/O;
+they are not physical SSD-write measurements. This change does not disable
+Windows Event Log, auditing, or PowerShell logging.
+
 ## Build the local WebCodex runtime
 
 Desktop debug builds look for the three binaries in the repository's

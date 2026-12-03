@@ -231,7 +231,7 @@ fn apply(
         ServiceOperation::Stop => ServiceManager::stop(spec).map_err(service_error),
         ServiceOperation::Restart => ServiceManager::restart(spec).map_err(service_error),
         ServiceOperation::Uninstall => {
-            let status = ServiceManager::inspect(spec).map_err(service_error)?;
+            let status = ServiceManager::inspect_for_control(spec).map_err(service_error)?;
             if status.running != Some(false) || status.ownership != service::Ownership::Owned {
                 return Err(SetupDiagnostic::new(
                     "service_stop_required",

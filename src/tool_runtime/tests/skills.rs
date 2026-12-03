@@ -16,8 +16,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use webcodex_core::runner_skill::{
     RunnerSkillDescriptor, RunnerSkillExecutionRequest, RunnerSkillListResponse,
-    RunnerSkillReadResponse, RunnerSkillRequest, RunnerSkillResolveResponse, RunnerSkillSource,
-    RUNNER_SKILL_EXECUTION_REQUEST_KIND, RUNNER_SKILL_RESPONSE_FORMAT,
+    RunnerSkillReadResponse, RunnerSkillRequest, RunnerSkillResolveResponse,
+    RunnerSkillResourceMetadata, RunnerSkillSource, RUNNER_SKILL_EXECUTION_REQUEST_KIND,
+    RUNNER_SKILL_RESPONSE_FORMAT,
 };
 
 fn write_skill(root: &Path, package: &str, name: &str, description: &str, body: &str) {
@@ -440,6 +441,7 @@ async fn call_kernel_with_fake_operator_store(
                         RunnerSkillRequest::List => "skill:list",
                         RunnerSkillRequest::Resolve { .. } => "skill:resolve",
                         RunnerSkillRequest::Read { .. } => "skill:read",
+                        RunnerSkillRequest::ResourceMetadata { .. } => "skill:resource_metadata",
                         _ => "skill:management",
                     }
                     .to_string(),
@@ -632,6 +634,43 @@ async fn call_kernel_with_fake_operator_store(
                             result
                         }
                     }
+                    RunnerSkillRequest::ResourceMetadata {
+                        skill_id,
+                        expected_source,
+                        path,
+                        expected_package_revision,
+                        expected_definition_revision,
+                    } => {
+                        let (skill, script) = match expected_source {
+                            RunnerSkillSource::Configured => {
+                                let state = state.configured.as_ref().unwrap();
+                                (configured_descriptor(state), &state.resource_text)
+                            }
+                            RunnerSkillSource::Managed => {
+                                let state = state.managed.as_ref().unwrap();
+                                (managed_descriptor(state), &state.resource_text)
+                            }
+                        };
+                        assert_eq!(skill.skill_id(), skill_id);
+                        if skill.package_revision() != expected_package_revision.as_deref() {
+                            (None, None, Some("skill_package_changed".to_string()))
+                        } else if skill.definition_revision() != expected_definition_revision {
+                            (None, None, Some("skill_definition_changed".to_string()))
+                        } else {
+                            let metadata = RunnerSkillResourceMetadata {
+                                format: RUNNER_SKILL_RESPONSE_FORMAT.to_string(),
+                                skill,
+                                path,
+                                sha256: format!("{:x}", Sha256::digest(script.as_bytes())),
+                                size_bytes: script.len(),
+                            };
+                            (
+                                Some(0),
+                                Some(serde_json::to_string(&metadata).unwrap()),
+                                None,
+                            )
+                        }
+                    }
                     other => panic!("unexpected Runner Skill request in read fixture: {other:?}"),
                 };
                 runtime
@@ -673,6 +712,10 @@ async fn call_kernel_with_fake_operator_store(
                         .map(|skill| skill.resource_text.clone()),
                 }
                 .expect("fake Runner package source for Skill execution");
+                assert_eq!(
+                    execution.expected_resource_sha256,
+                    format!("{:x}", Sha256::digest(script.as_bytes()))
+                );
                 let (exit_code, stdout, stderr) =
                     run_runner_skill_resource_request_locally(&request, &script);
                 complete_patch_agent_request(
@@ -2350,6 +2393,8 @@ async fn configured_skill_resource_executes_without_model_source_roundtrip_and_f
     let skill_id = "wc_skill_ExExExExExExExExExExEA".to_string();
     let definition_revision =
         "abababababababababababababababababababababababababababababababab".to_string();
+    // Older Runners return a full-file digest even when a read returns one page.
+    let script = "# padding\n".repeat(413) + "import sys\nprint('skill-ok:' + sys.argv[1])\n";
     let operator = Arc::new(Mutex::new(FakeOperatorSkillState {
         configured: Some(FakeConfiguredSkillState {
             skill_id: skill_id.clone(),
@@ -2357,7 +2402,7 @@ async fn configured_skill_resource_executes_without_model_source_roundtrip_and_f
             description: "Configured executable guidance".to_string(),
             definition_revision: definition_revision.clone(),
             definition_text: "configured definition".to_string(),
-            resource_text: "import sys\nprint('skill-ok:' + sys.argv[1])\n".to_string(),
+            resource_text: script.clone(),
             read_error: None,
             next_definition_revision_after_probe: None,
         }),
@@ -2395,10 +2440,7 @@ async fn configured_skill_resource_executes_without_model_source_roundtrip_and_f
     assert!(result.output["skill_package_revision"].is_null());
     assert_eq!(
         result.output["skill_sha256"],
-        format!(
-            "{:x}",
-            Sha256::digest(b"import sys\nprint('skill-ok:' + sys.argv[1])\n")
-        )
+        format!("{:x}", Sha256::digest(script.as_bytes()))
     );
     assert!(kinds.iter().any(|kind| kind == "skill:resolve"));
     assert!(kinds.iter().any(|kind| kind == "skill:read"));
@@ -2448,7 +2490,7 @@ async fn configured_skill_resource_executes_without_model_source_roundtrip_and_f
 }
 
 #[tokio::test]
-async fn run_skill_resource_denies_project_content_and_requires_managed_package_fence() {
+async fn run_skill_resource_denies_project_content_and_executes_fenced_managed_scripts() {
     let root = tempfile::tempdir().unwrap();
     write_skill(
         root.path(),
@@ -2467,6 +2509,7 @@ async fn run_skill_resource_denies_project_content_and_requires_managed_package_
             file_read: true,
             skill_runtime: true,
             skill_resource_execution: true,
+            skill_resource_metadata: true,
             shell: true,
             structured_process_argv: true,
             ..Default::default()
@@ -2528,7 +2571,7 @@ async fn run_skill_resource_denies_project_content_and_requires_managed_package_
             skill_key: "managed-exec".to_string(),
             name: "managed-exec".to_string(),
             description: "Managed executable guidance".to_string(),
-            package_revision,
+            package_revision: package_revision.clone(),
             definition_revision: managed_definition.clone(),
             resource_text: "print('managed')\n".to_string(),
         }),
@@ -2543,7 +2586,7 @@ async fn run_skill_resource_denies_project_content_and_requires_managed_package_
             "path": "scripts/probe.py",
             "expected_definition_revision": managed_definition
         }),
-        managed,
+        managed.clone(),
     )
     .await;
     assert!(!missing_package.success);
@@ -2553,6 +2596,78 @@ async fn run_skill_resource_denies_project_content_and_requires_managed_package_
     );
     assert_eq!(missing_package.output["command_started"], false);
     assert!(!missing_kinds.iter().any(|kind| kind == "skill:read"));
+    assert!(!missing_kinds
+        .iter()
+        .any(|kind| kind == "skill:resource_metadata"));
+
+    let args = json!({
+        "project": project, "skill_id": managed_id, "path": "scripts/probe.py",
+        "expected_definition_revision": managed_definition, "expected_package_revision": package_revision,
+        "timeout_secs": 30, "sync_wait_secs": 30,
+    });
+    let scripts =
+        [399, 400, 401, 415].map(|lines| "# padding\n".repeat(lines - 1) + "print('managed')\n");
+    let long_line = "#".repeat(webcodex_core::runner_skill::MAX_RUNNER_SKILL_READ_TEXT_BYTES + 1)
+        + "\nprint('managed')\n";
+    for script in scripts.into_iter().chain([long_line]) {
+        managed
+            .lock()
+            .unwrap()
+            .managed
+            .as_mut()
+            .unwrap()
+            .resource_text = script.clone();
+        let (run, kinds) = call_kernel_with_fake_operator_store(
+            &runtime,
+            client_id,
+            "run_skill_resource",
+            args.clone(),
+            managed.clone(),
+        )
+        .await;
+        assert!(run.success, "{:?}", run.error);
+        assert_eq!(run.output["skill_package_revision"], package_revision);
+        assert_eq!(
+            run.output["skill_sha256"],
+            format!("{:x}", Sha256::digest(script.as_bytes()))
+        );
+        assert!(run.output["stdout_tail"]
+            .as_str()
+            .unwrap()
+            .contains("managed"));
+        assert!(kinds.iter().any(|kind| kind == "skill:resource_metadata"));
+        assert!(!kinds.iter().any(|kind| kind == "skill:read"));
+        assert_eq!(
+            kinds
+                .iter()
+                .filter(|kind| *kind == RUNNER_SKILL_EXECUTION_REQUEST_KIND)
+                .count(),
+            1
+        );
+    }
+
+    // A malformed metadata response from a capable Runner must not downgrade to a read.
+    managed
+        .lock()
+        .unwrap()
+        .managed
+        .as_mut()
+        .unwrap()
+        .resource_text =
+        "#".repeat(webcodex_core::runner_skill::MAX_RUNNER_SKILL_RESOURCE_BYTES + 1);
+    let (invalid, kinds) = call_kernel_with_fake_operator_store(
+        &runtime,
+        client_id,
+        "run_skill_resource",
+        args,
+        managed,
+    )
+    .await;
+    assert_eq!(invalid.output["command_started"], false);
+    assert_eq!(invalid.output["failure_kind"], "skill_catalog_unavailable");
+    assert!(!kinds
+        .iter()
+        .any(|kind| kind == RUNNER_SKILL_EXECUTION_REQUEST_KIND || kind == "skill:read"));
 }
 
 fn skill_continuation(result: &ToolResult, project: &str, expected_limit: usize) -> Value {

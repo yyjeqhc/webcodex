@@ -13,8 +13,9 @@ use webcodex_core::runner_protocol::{
 };
 use webcodex_core::runner_skill::{
     RunnerSkillDescriptor, RunnerSkillExecutionRequest, RunnerSkillListResponse,
-    RunnerSkillReadResponse, RunnerSkillRequest, RunnerSkillResolveResponse, RunnerSkillSource,
-    RUNNER_SKILL_RESPONSE_FORMAT, RUNNER_SKILL_RESPONSE_MAX_BYTES,
+    RunnerSkillReadResponse, RunnerSkillRequest, RunnerSkillResolveResponse,
+    RunnerSkillResourceMetadata, RunnerSkillSource, MAX_RUNNER_SKILL_READ_TEXT_BYTES,
+    MAX_RUNNER_SKILL_RESOURCE_BYTES, RUNNER_SKILL_RESPONSE_FORMAT, RUNNER_SKILL_RESPONSE_MAX_BYTES,
 };
 
 const PYTHON_SKILL_WRAPPER: &str = r#"import os, sys
@@ -28,6 +29,71 @@ exec(compile(src, p, "exec"), g, g)
 "#;
 
 const SHELL_SKILL_WRAPPER: &str = "script=$(cat) || exit $?; eval \"$script\"";
+
+pub(super) struct SkillResource {
+    pub(super) skill: RunnerSkillDescriptor,
+    pub(super) path: String,
+    pub(super) bytes: Vec<u8>,
+}
+
+impl SkillResource {
+    fn execution_metadata(self) -> Result<RunnerSkillResourceMetadata, String> {
+        use sha2::{Digest, Sha256};
+        executable_resource_text(&self.bytes)?;
+        Ok(RunnerSkillResourceMetadata {
+            format: RUNNER_SKILL_RESPONSE_FORMAT.to_string(),
+            skill: self.skill,
+            path: self.path,
+            sha256: format!("{:x}", Sha256::digest(&self.bytes)),
+            size_bytes: self.bytes.len(),
+        })
+    }
+
+    pub(super) fn page(
+        self,
+        start_line: usize,
+        limit: usize,
+    ) -> Result<RunnerSkillReadResponse, String> {
+        use webcodex_workspace::file_read_range;
+        let read = file_read_range::read_page_from_with_budget(
+            self.bytes.as_slice(),
+            file_read_range::EffectiveRange::new(Some(start_line), Some(limit)),
+            MAX_RUNNER_SKILL_READ_TEXT_BYTES,
+        )
+        .map_err(|error| {
+            match error.reason {
+                file_read_range::ReadFileReason::InvalidUtf8 => {
+                    "skill_resource_unsupported_encoding"
+                }
+                file_read_range::ReadFileReason::RangeTooLarge => "skill_read_result_too_large",
+                _ => "skill_resource_unavailable",
+            }
+            .to_string()
+        })?;
+        Ok(RunnerSkillReadResponse {
+            format: RUNNER_SKILL_RESPONSE_FORMAT.to_string(),
+            skill: self.skill,
+            path: self.path,
+            sha256: read.sha256,
+            text: read.content,
+            start_line: read.start_line,
+            end_line: read.end_line,
+            returned_lines: read.returned_lines,
+            has_more: read.has_more,
+            next_start_line: read.next_start_line,
+        })
+    }
+}
+
+pub(super) fn executable_resource_text(bytes: &[u8]) -> Result<&str, String> {
+    if bytes.len() > MAX_RUNNER_SKILL_RESOURCE_BYTES {
+        return Err("skill_resource_too_large".to_string());
+    }
+    std::str::from_utf8(bytes)
+        .ok()
+        .filter(|text| !text.contains('\0'))
+        .ok_or_else(|| "skill_resource_unsupported_encoding".to_string())
+}
 
 struct PreparedSkillResourceExecution {
     target_path: PathBuf,
@@ -301,6 +367,23 @@ pub(crate) fn handle_runner_skill_request(
             expected_definition_revision.as_deref(),
         )
         .and_then(|response| serialize_bounded(response, "skill_response_invalid")),
+        RunnerSkillRequest::ResourceMetadata {
+            skill_id,
+            expected_source,
+            path,
+            expected_package_revision,
+            expected_definition_revision,
+        } => load_runner_skill_resource(
+            config,
+            &store,
+            &skill_id,
+            expected_source,
+            &path,
+            expected_package_revision.as_deref(),
+            Some(&expected_definition_revision),
+        )
+        .and_then(SkillResource::execution_metadata)
+        .and_then(|response| serialize_bounded(response, "skill_response_invalid")),
         RunnerSkillRequest::Versions {
             skill_key,
             offset,
@@ -461,37 +544,51 @@ fn read_runner_skill(
     expected_package_revision: Option<&str>,
     expected_definition_revision: Option<&str>,
 ) -> Result<RunnerSkillReadResponse, String> {
+    let response = load_runner_skill_resource(
+        config,
+        store,
+        skill_id,
+        expected_source,
+        path,
+        expected_package_revision,
+        expected_definition_revision,
+    )?
+    .page(start_line, limit)?;
+    response
+        .validate_for_request(skill_id, expected_source, path, start_line, limit)
+        .map_err(|_| "skill_response_invalid".to_string())?;
+    Ok(response)
+}
+
+fn load_runner_skill_resource(
+    config: &SkillsConfig,
+    store: &SkillStore,
+    skill_id: &str,
+    expected_source: RunnerSkillSource,
+    path: &str,
+    expected_package_revision: Option<&str>,
+    expected_definition_revision: Option<&str>,
+) -> Result<SkillResource, String> {
     let resolved = resolve_runner_skill(config, store, skill_id)?;
     require_resolved_source(resolved.as_ref(), expected_source)?;
-
-    let response = match expected_source {
-        RunnerSkillSource::Configured => configured_skills::read_resource(
-            config,
+    let resource = match expected_source {
+        RunnerSkillSource::Configured => {
+            configured_skills::load_resource(config, skill_id, path, expected_definition_revision)?
+                .1
+        }
+        RunnerSkillSource::Managed => store.load_resource(
             skill_id,
             path,
-            start_line,
-            limit,
-            expected_definition_revision,
-        )?,
-        RunnerSkillSource::Managed => store.read_resource(
-            skill_id,
-            path,
-            start_line,
-            limit,
             expected_package_revision,
             expected_definition_revision,
         )?,
     };
-    response
-        .validate_for_request(skill_id, expected_source, path, start_line, limit)
-        .map_err(|_| "skill_response_invalid".to_string())?;
-
     // The unified wire family must not allow a target to silently switch source
     // while the source-specific read is in flight. Re-resolve only identity/source;
     // managed revisions remain pinned exclusively by explicit caller expectations.
     let after = resolve_runner_skill(config, store, skill_id)?;
     require_resolved_source(after.as_ref(), expected_source)?;
-    Ok(response)
+    Ok(resource)
 }
 
 fn serialize_bounded<T: serde::Serialize>(value: T, invalid_code: &str) -> Result<String, String> {

@@ -537,6 +537,12 @@ fn mcp_tool_action_audit_ids(
         return None;
     }
     let mut ids = serde_json::Map::new();
+    if let Some(client_id) = &correlation.status_runner {
+        ids.insert(
+            "status_runner_sha256".into(),
+            Value::String(crate::action_audit_sessions::runner_digest(client_id)),
+        );
+    }
     if let Some(goal_id) = observed_goal_plan_id {
         ids.insert("goal_id".to_string(), Value::String(goal_id.to_string()));
     }
@@ -763,6 +769,11 @@ pub async fn mcp_post(req: &mut Request, depot: &mut Depot, res: &mut Response) 
                 return;
             }
         };
+    let text_json_compat = request_policy::text_json_compat(
+        req.headers(),
+        surface,
+        runtime.runtime_info.mcp_text_json_compat_enabled,
+    );
     let policy = policy_selection.effective;
     // Equal explicit profiles still have request-header provenance. Clone only
     // the lightweight view when policy or its diagnostic source differs; shared
@@ -980,6 +991,7 @@ pub async fn mcp_post(req: &mut Request, depot: &mut Depot, res: &mut Response) 
                     Some(&mut tool_correlation),
                     surface,
                     default_project.as_deref(),
+                    text_json_compat,
                 )),
             ),
         ),
@@ -1045,6 +1057,31 @@ pub async fn mcp_post(req: &mut Request, depot: &mut Depot, res: &mut Response) 
             return;
         }
     };
+
+    if tool_correlation.status_runner.is_some() {
+        // The local Tunnel sets its marker after filtering ingress headers. Only the
+        // authenticated Server operator on a loopback listener may assert this source.
+        let mut marker = req
+            .headers()
+            .get_all(webcodex_openai_tunnel::LOCAL_FORWARD_HEADER)
+            .iter();
+        let local_forward = authority_config.is_loopback_bound()
+            && marker.next().is_some_and(|v| v.as_bytes() == b"1")
+            && marker.next().is_none();
+        let eligible = auth.as_ref().is_some_and(|a| {
+            a.personal_user_id().is_some()
+                || a.managed_oauth_window_identity().is_some()
+                || (a.kind == crate::auth::AuthKind::Bootstrap && local_forward)
+        });
+        if !eligible
+            || !window
+                .identity
+                .as_ref()
+                .is_some_and(|w| w.source() == "openai-session")
+        {
+            tool_correlation.status_runner = None;
+        }
+    }
 
     let job_correlation = match &outcome {
         McpOutcome::Ok(body) => mcp_tool_job_audit_correlation(tool_name.as_deref(), body),
@@ -1138,6 +1175,12 @@ pub async fn mcp_post(req: &mut Request, depot: &mut Depot, res: &mut Response) 
                 .and_then(|r| r.get("structuredContent"))
                 .and_then(|s| s.get("success").or_else(|| s.get("ok")))
                 .and_then(|v| v.as_bool());
+            if tool_name.is_some()
+                && tool_success == Some(true)
+                && body["result"]["isError"] != true
+            {
+                crate::cloudflare_ingress::observe_successful_tool_call(depot);
+            }
             let audit_success = tool_success.unwrap_or(true);
             let mut audit_event = build_audit_event(
                 audit_success,
@@ -1389,6 +1432,7 @@ async fn handle_mcp_request_with_lifecycle(
         correlation_out,
         request_policy::McpSurface::Adaptive,
         None,
+        runtime.runtime_info.mcp_text_json_compat_enabled,
     )
     .await
 }
@@ -1407,6 +1451,7 @@ async fn handle_mcp_request_for_surface(
     correlation_out: Option<&mut crate::tool_runtime::ToolCallCorrelation>,
     surface: request_policy::McpSurface,
     default_project: Option<&str>,
+    text_json_compat: bool,
 ) -> McpOutcome {
     let server_mcp_apps_enabled =
         server_mcp_apps_enabled && surface != request_policy::McpSurface::Cli;
@@ -1573,6 +1618,7 @@ async fn handle_mcp_request_for_surface(
                 correlation_out,
                 surface,
                 default_project,
+                text_json_compat,
             )
             .await;
         }
@@ -1680,6 +1726,7 @@ pub(crate) async fn cli_call_with_model_for_test(
         None,
         request_policy::McpSurface::Cli,
         None,
+        runtime.runtime_info.mcp_text_json_compat_enabled,
     )
     .await;
     let McpOutcome::Ok(mut body) = outcome else {

@@ -23,6 +23,10 @@ use reqwest::{
 };
 use std::{fmt, future::Future, time::Duration};
 
+pub const OPENAI_CONTROL_PLANE: &str = "https://api.openai.com";
+/// Adapter-owned classification on the protected local hop, never an authorization header.
+pub const LOCAL_FORWARD_HEADER: &str = "x-webcodex-openai-tunnel";
+
 /// Secret header material is never included in Debug or error output.
 pub struct Credential(HeaderValue);
 impl Credential {
@@ -134,6 +138,23 @@ impl TunnelClient {
         Self::new_with_proxy(cp, target, policy, limits, ControlPlaneProxy::System)
     }
 
+    fn local_forward_headers(
+        cp: &ControlPlaneIdentity,
+        target: &FixedMcpTarget,
+    ) -> reqwest::header::HeaderMap {
+        let mut headers = reqwest::header::HeaderMap::new();
+        if cp.origin.origin().ascii_serialization() == OPENAI_CONTROL_PLANE
+            && target.credential.is_some()
+            && target.url.scheme() == "http"
+            && matches!(target.url.host_str(), Some("127.0.0.1" | "[::1]"))
+            && target.url.path() == "/mcp"
+            && target.url.query().is_none()
+        {
+            headers.insert(LOCAL_FORWARD_HEADER, HeaderValue::from_static("1"));
+        }
+        headers
+    }
+
     /// Construct an immutable profile without changing process-global proxy configuration.
     pub fn new_with_proxy(
         cp: ControlPlaneIdentity,
@@ -183,6 +204,7 @@ impl TunnelClient {
             .map_err(|_| Error::Configuration)?;
         // Local credentials never traverse an ambient proxy. Remote targets are explicit too.
         let mcp = builder()
+            .default_headers(Self::local_forward_headers(&cp, &target))
             .no_proxy()
             .build()
             .map_err(|_| Error::Configuration)?;
@@ -293,5 +315,61 @@ impl TunnelClient {
             return Err(Error::Configuration);
         }
         self.poller(stop, drain_timeout).await
+    }
+}
+
+#[cfg(test)]
+mod local_forward_tests {
+    use super::*;
+
+    #[test]
+    fn marker_requires_the_openai_control_plane_and_credentialed_loopback_mcp_target() {
+        for (origin, target, authenticated, marked) in [
+            (
+                OPENAI_CONTROL_PLANE,
+                "http://127.0.0.1:8787/mcp",
+                true,
+                true,
+            ),
+            (OPENAI_CONTROL_PLANE, "http://[::1]:8787/mcp", true, true),
+            (
+                "https://api.openai.com:9000",
+                "http://127.0.0.1:8787/mcp",
+                true,
+                false,
+            ),
+            (
+                "https://other.example",
+                "http://127.0.0.1:8787/mcp",
+                true,
+                false,
+            ),
+            (
+                OPENAI_CONTROL_PLANE,
+                "https://other.example/mcp",
+                true,
+                false,
+            ),
+            (
+                OPENAI_CONTROL_PLANE,
+                "http://127.0.0.1:8787/mcp",
+                false,
+                false,
+            ),
+        ] {
+            let credential = || Credential::bearer("fixture").unwrap();
+            let cp = ControlPlaneIdentity::new(origin, "fixture", credential()).unwrap();
+            let target = if authenticated {
+                FixedMcpTarget::new(target, credential())
+            } else {
+                FixedMcpTarget::unauthenticated(target)
+            }
+            .unwrap();
+            let headers = TunnelClient::local_forward_headers(&cp, &target);
+            assert_eq!(
+                headers.get(LOCAL_FORWARD_HEADER).map(HeaderValue::as_bytes),
+                marked.then_some(b"1".as_slice())
+            );
+        }
     }
 }

@@ -25,6 +25,28 @@ pub(crate) fn state_error() -> BrowserError {
     )
 }
 
+#[cfg(windows)]
+pub(crate) fn owner_recovery_required(path: &Path) -> BrowserError {
+    BrowserError::not_started(
+        "browser_state_owner_recovery_required",
+        format!(
+            concat!(
+                "Existing Browser state at {} has an unexpected Windows owner. ",
+                "No existing ownership or permissions were changed. ",
+                "Stop owned Browser sessions, inspect this exact path, and follow ",
+                "the safe manual recovery procedure in ",
+                "docs/architecture/browser-cdp-runtime.md."
+            ),
+            path.display()
+        ),
+    )
+}
+
+#[cfg(windows)]
+pub(crate) fn runner_is_elevated() -> BrowserResult<bool> {
+    windows::runner_is_elevated()
+}
+
 fn is_link(metadata: &std::fs::Metadata) -> bool {
     #[cfg(windows)]
     {
@@ -49,17 +71,34 @@ pub(crate) fn private_dir(path: &Path) -> BrowserResult<()> {
             Err(_) => return Err(state_error()),
         }
     }
-    let created = !path.exists();
-    if created {
+    let created = if path.exists() {
+        false
+    } else {
+        // Create ancestors separately, then require this exact final directory
+        // to be newly created. A concurrent creator must not be re-owned.
+        let parent = path.parent().ok_or_else(state_error)?;
+        let mut parent_builder = std::fs::DirBuilder::new();
+        parent_builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            parent_builder.mode(0o700);
+        }
+        parent_builder.create(parent).map_err(|_| state_error())?;
+        #[cfg(unix)]
         let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(true);
+        #[cfg(not(unix))]
+        let builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
             builder.mode(0o700);
         }
         builder.create(path).map_err(|_| state_error())?;
-    }
+        true
+    };
+    #[cfg(not(windows))]
+    let _ = created;
     let metadata = std::fs::symlink_metadata(path).map_err(|_| state_error())?;
     #[cfg(unix)]
     {
@@ -78,17 +117,17 @@ pub(crate) fn private_dir(path: &Path) -> BrowserResult<()> {
 
 pub(crate) fn private_file(path: &Path, create: bool) -> BrowserResult<File> {
     private_dir(path.parent().ok_or_else(state_error)?)?;
-    match std::fs::symlink_metadata(path) {
+    let created = match std::fs::symlink_metadata(path) {
         Ok(meta) if is_link(&meta) || !meta.is_file() => return Err(state_error()),
-        Ok(_) => {}
-        Err(error) if create && error.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(_) => false,
+        Err(error) if create && error.kind() == std::io::ErrorKind::NotFound => true,
         Err(_) => return Err(state_error()),
-    }
+    };
     let mut options = OpenOptions::new();
     options
         .read(true)
         .write(create)
-        .create(create)
+        .create_new(created)
         .truncate(false);
     #[cfg(unix)]
     {
@@ -118,7 +157,7 @@ pub(crate) fn private_file(path: &Path, create: bool) -> BrowserResult<File> {
         }
     }
     #[cfg(windows)]
-    windows::private_path(path, false)?;
+    windows::private_path(path, created)?;
     Ok(file)
 }
 

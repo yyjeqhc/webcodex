@@ -6,6 +6,7 @@ use super::{
     ToolCallOutcome, ToolCallRequest, ToolTransport,
 };
 use crate::auth::AuthContext;
+use crate::tool_runtime::session_tools::SessionAccess;
 use crate::tool_runtime::sessions::{
     self, strip_tool_call_expectation_metadata, SessionAckObservation, ToolCallRecorderMetadata,
     ToolCallStart,
@@ -40,12 +41,37 @@ impl PreparedInvocation {
     ) -> Result<Self, ToolCallOutcome> {
         let mut concrete_arguments =
             strip_tool_call_expectation_metadata(request.arguments.clone());
+        let session_message_resolution = (context.transport == ToolTransport::Mcp)
+            .then(|| recorder_metadata.session_message_resolution.clone())
+            .flatten();
+        let tool_scope = check_runtime_tool_scope(context.auth, &request.tool_name);
+        let resolution_scope = check_session_message_resolution_scope(
+            context.auth,
+            session_message_resolution.is_some(),
+        );
+        // A denied call may still record its denial under the transport's audit
+        // policy. Neither end of that call can establish a first Project binding.
+        let scopes_allow_binding = tool_scope.is_ok() && resolution_scope.is_ok();
+        let recorder_access = |requested_project| {
+            if scopes_allow_binding {
+                SessionAccess::for_business(&request.tool_name, requested_project, None)
+            } else {
+                SessionAccess::BoundTarget {
+                    requested_project: None,
+                }
+            }
+        };
         // A wrapper recording_session_id is authority-bearing internal context,
         // not a ledger address. Authorize it before any lifecycle/guard lookup,
         // project mismatch computation, provenance derivation, or ledger write.
         if let Some(recorder_session_id) = context.session_id {
             if let Err(mut result) = runtime
-                .authorize_session_target(recorder_session_id, &request.tool_name, context.auth)
+                .authorize_session_access(
+                    recorder_session_id,
+                    &request.tool_name,
+                    context.auth,
+                    recorder_access(request.arguments.get("project").and_then(Value::as_str)),
+                )
                 .await
             {
                 crate::tool_runtime::dispatch::decorate_structured_execution_prestart_denial(
@@ -74,9 +100,6 @@ impl PreparedInvocation {
                 .expect("authorized recording Session must exist");
             recorder_metadata.recording_session_authorized = true;
         }
-        let session_message_resolution = (context.transport == ToolTransport::Mcp)
-            .then(|| recorder_metadata.session_message_resolution.clone())
-            .flatten();
         if session_message_resolution.is_some() && context.session_id.is_none() {
             return Err(ToolCallOutcome::rejected(
                 ToolCallErrorStatus::InvalidArguments {
@@ -84,10 +107,7 @@ impl PreparedInvocation {
                 },
             ));
         }
-        if let Err(error_status) = check_session_message_resolution_scope(
-            context.auth,
-            session_message_resolution.is_some(),
-        ) {
+        if let Err(error_status) = resolution_scope {
             return Err(ToolCallOutcome::rejected(error_status));
         }
         if let Err(error) =
@@ -105,25 +125,27 @@ impl PreparedInvocation {
                     .unwrap_or(&recorder_metadata.ack_session_message_ids),
             )
         });
-        if collaboration_session_tool(&request.tool_name) {
-            if let (Some(recorder_session_id), Some(target_session_id)) = (
-                context.session_id,
-                collaboration_target_session_id(&request.tool_name, &concrete_arguments),
-            ) {
+        if collaboration_session_tool(&request.tool_name) && context.session_id.is_some() {
+            if let Some(target_session_id) =
+                collaboration_target_session_id(&request.tool_name, &concrete_arguments)
+                    .filter(|target| Some(*target) != context.session_id)
+            {
                 // Both ends of a cross-Session collaboration relationship must
                 // be independently authorized before comparing scope. This makes
                 // None/None safe while rejecting either mixed scoped/unscoped
                 // direction without any cross-project escape.
+                let recorder_project = recorder_metadata.recording_session_project.clone();
                 if let Err(result) = runtime
-                    .authorize_session_target(target_session_id, &request.tool_name, context.auth)
+                    .authorize_session_access(
+                        target_session_id,
+                        &request.tool_name,
+                        context.auth,
+                        recorder_access(recorder_project.as_deref()),
+                    )
                     .await
                 {
                     return Err(ToolCallOutcome::rejected_result(result));
                 }
-                let recorder_project = runtime
-                    .sessions
-                    .session_project(recorder_session_id)
-                    .expect("authorized recording Session must exist");
                 let target_project = runtime
                     .sessions
                     .session_project(target_session_id)
@@ -144,19 +166,19 @@ impl PreparedInvocation {
             }
         }
         let session_contract = sessions::session_tool_contract(&request.tool_name);
-        let recording_session_project_mismatch = match context.session_id {
-            Some(session_id) => {
-                runtime
-                    .recording_session_project_mismatch(
-                        session_id,
-                        &request.tool_name,
-                        &concrete_arguments,
-                        context.auth,
-                    )
-                    .await
-            }
-            None => None,
-        };
+        let recording_session_project_mismatch =
+            match recorder_metadata.recording_session_project.as_deref() {
+                Some(session_project) => {
+                    runtime
+                        .recording_session_project_mismatch(
+                            session_project,
+                            &concrete_arguments,
+                            context.auth,
+                        )
+                        .await
+                }
+                None => None,
+            };
         if let (Some(session_id), Some(mismatch)) = (
             context.session_id,
             recording_session_project_mismatch.as_ref(),
@@ -207,7 +229,7 @@ impl PreparedInvocation {
         // Session lifecycle/guards are enforced later from ToolCall::session_id().
 
         if !context.record_oauth_scope_denials {
-            if let Err(error_status) = check_runtime_tool_scope(context.auth, &request.tool_name) {
+            if let Err(error_status) = tool_scope {
                 return Err(ToolCallOutcome::rejected(error_status));
             }
         }
@@ -237,7 +259,7 @@ impl PreparedInvocation {
         );
 
         if context.record_oauth_scope_denials {
-            if let Err(error_status) = check_runtime_tool_scope(context.auth, &request.tool_name) {
+            if let Err(error_status) = tool_scope {
                 let error_message = match &error_status {
                     ToolCallErrorStatus::InsufficientScope { description, .. } => {
                         description.as_str()
@@ -478,7 +500,7 @@ impl ToolRuntime {
             return None;
         }
         if self
-            .authorize_session_target(&affinity.workflow_session_id, tool_name, auth)
+            .observe_bound_session_target(&affinity.workflow_session_id, tool_name, auth)
             .await
             .is_err()
         {
@@ -489,27 +511,28 @@ impl ToolRuntime {
 
     async fn recording_session_project_mismatch(
         &self,
-        session_id: &str,
-        _tool_name: &str,
+        session_project: &str,
         arguments: &Value,
         auth: Option<&AuthContext>,
     ) -> Option<session_context::SessionProjectMismatch> {
-        let session_project = self.sessions.session_project(session_id)??;
         let request_project = arguments
             .as_object()
             .and_then(|obj| obj.get("project"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|project| !project.is_empty())?;
+        if request_project == session_project {
+            return None;
+        }
         let resolved = self
-            .resolve_project_input_for_auth(request_project, auth)
+            .resolve_project_metadata_for_auth(request_project, auth)
             .await
             .ok()?;
         if session_project == resolved.resolved_id {
             return None;
         }
         Some(session_context::SessionProjectMismatch {
-            session_project,
+            session_project: session_project.to_owned(),
             request_project: resolved.resolved_id,
         })
     }

@@ -8,6 +8,63 @@ use std::sync::{
 };
 use std::thread;
 
+#[test]
+fn close_confirmation_uses_exact_complete_target_inventory() {
+    assert!(!target_absent(
+        &[json!({"id":"exact-target"}), json!({"id":"other"})],
+        "exact-target"
+    )
+    .unwrap());
+    assert!(target_absent(&[json!({"id":"exact-target-other"})], "exact-target").unwrap());
+    assert!(target_absent(&[], "exact-target").unwrap());
+    for malformed in [json!({}), json!({"id":null}), json!({"id":""})] {
+        assert!(target_absent(&[malformed], "exact-target").is_err());
+    }
+}
+
+#[test]
+fn close_confirmation_observes_until_exact_target_disappears() {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let mut observations = 0;
+    confirm_closed_target(deadline, |same_deadline| {
+        assert_eq!(same_deadline, deadline);
+        observations += 1;
+        Ok(observations == 3)
+    })
+    .unwrap();
+    assert_eq!(observations, 3);
+}
+
+#[test]
+fn close_confirmation_never_reports_success_on_failed_or_expired_observation() {
+    let mut observations = 0;
+    let error = confirm_closed_target(Instant::now() + Duration::from_secs(1), |_| {
+        observations += 1;
+        Err(BrowserError::not_started(
+            "fixture_observation_failed",
+            "fixture read failed",
+        ))
+    })
+    .unwrap_err();
+    assert_eq!(observations, 1);
+    assert_eq!(error.execution_state, ExecutionState::OutcomeUnknown);
+    assert_eq!(error.kind, "page_close_unconfirmed");
+    assert_eq!(error.recovery_action, Some("pages"));
+
+    let error = confirm_closed_target(Instant::now(), |_| {
+        panic!("expired deadline dispatched a read")
+    })
+    .unwrap_err();
+    assert_eq!(error.execution_state, ExecutionState::OutcomeUnknown);
+    assert_eq!(error.recovery_action, Some("pages"));
+
+    let error = confirm_closed_target(Instant::now() + Duration::from_millis(25), |_| Ok(false))
+        .unwrap_err();
+    assert_eq!(error.kind, "page_close_unconfirmed");
+    assert_eq!(error.execution_state, ExecutionState::OutcomeUnknown);
+    assert_eq!(error.recovery_action, Some("pages"));
+}
+
 fn accept_until(listener: &TcpListener, deadline: Instant) -> TcpStream {
     listener.set_nonblocking(true).unwrap();
     loop {

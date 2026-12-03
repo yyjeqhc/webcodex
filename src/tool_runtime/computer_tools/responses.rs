@@ -23,6 +23,7 @@ pub(super) struct ComputerResponseContext<'a> {
     pub(super) client_id: &'a str,
     pub(super) kind: &'static str,
     pub(super) list_limit: Option<usize>,
+    pub(super) include_minimized: bool,
     pub(super) expected_surface_id: Option<&'a str>,
     pub(super) accessibility_bounds: Option<(usize, usize)>,
     pub(super) expected_application_id: Option<String>,
@@ -49,6 +50,7 @@ pub(super) fn validate_computer_response(
         client_id,
         kind,
         list_limit,
+        include_minimized,
         expected_surface_id,
         accessibility_bounds,
         expected_application_id,
@@ -68,7 +70,7 @@ pub(super) fn validate_computer_response(
     } = context;
     match kind {
         "computer_list_windows" => {
-            validate_window_list(output, list_limit.unwrap_or(MAX_WINDOWS))
+            validate_window_list(output, list_limit.unwrap_or(MAX_WINDOWS), include_minimized)
         }
         "computer_list_applications" => {
             validate_application_list(output, list_limit.unwrap_or(MAX_APPLICATIONS))

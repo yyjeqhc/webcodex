@@ -323,6 +323,7 @@ impl DesktopOperationKind {
 pub enum DesktopOperationPhase {
     Running,
     Cancelling,
+    Overdue,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -427,6 +428,11 @@ pub struct DesktopStateSnapshot {
     pub readiness: ReadinessSnapshot,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_error: Option<crate::error::DesktopError>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub component_errors:
+        std::collections::BTreeMap<crate::error::ErrorComponent, crate::error::DesktopError>,
+    #[serde(default)]
+    pub state_generation: u64,
     pub project: Option<ProjectSelection>,
     pub binaries: Option<BinaryInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -463,6 +469,8 @@ impl Default for DesktopStateSnapshot {
             topology: None,
             readiness: ReadinessSnapshot::default(),
             runtime_error: None,
+            component_errors: std::collections::BTreeMap::new(),
+            state_generation: 0,
             project: None,
             binaries: None,
             powershell_runtime: None,
@@ -580,10 +588,25 @@ pub struct EnvironmentSetupSnapshot {
     pub configured: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum LocalSetupTarget {
+    Fresh,
+    Pending { environment_id: String },
+    Legacy { fingerprint: String },
+}
+
+#[derive(serde::Serialize)]
+pub struct LocalMigrationPreview {
+    pub fingerprint: String,
+    pub resuming: bool,
+}
+
 /// Transient native IPC input; never persisted or logged.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnvironmentInput {
+    pub expected_local_target: Option<LocalSetupTarget>,
     /// New personal environments default to user scope; saved/migrated ones keep their namespace.
     pub service_scope: Option<webcodex_environment::service::ServiceScope>,
     pub mode: String,

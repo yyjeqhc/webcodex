@@ -15,6 +15,7 @@ pub(super) fn validate_surface(value: &Value, expected_id: Option<&str>) -> Resu
         "height",
         "focused",
         "active",
+        "minimized",
     ];
     if object.keys().any(|key| !allowed.contains(&key.as_str())) {
         return Err("surface contains unsupported fields".to_string());
@@ -53,6 +54,14 @@ pub(super) fn validate_surface(value: &Value, expected_id: Option<&str>) -> Resu
             .is_some_and(|value| value.is_boolean() || value.is_null())
         {
             return Err(format!("{field} must be boolean or null"));
+        }
+    }
+    // Optional for interoperability with earlier Runners. A minimized
+    // surface must never be advertised as focused or active.
+    if let Some(minimized) = value.get("minimized") {
+        let minimized = minimized.as_bool().ok_or("minimized must be boolean")?;
+        if minimized && (value["focused"] != false || value["active"] != false) {
+            return Err("minimized surface cannot be focused or active".to_string());
         }
     }
     Ok(())
@@ -214,7 +223,11 @@ pub(super) fn validate_display_list(output: Value, limit: usize) -> ToolResult {
     ToolResult::ok(output)
 }
 
-pub(super) fn validate_window_list(output: Value, limit: usize) -> ToolResult {
+pub(super) fn validate_window_list(
+    output: Value,
+    limit: usize,
+    include_minimized: bool,
+) -> ToolResult {
     let windows = match output.get("windows").and_then(Value::as_array) {
         Some(windows) if windows.len() <= limit && windows.len() <= MAX_WINDOWS => windows,
         _ => {
@@ -224,10 +237,14 @@ pub(super) fn validate_window_list(output: Value, limit: usize) -> ToolResult {
             )
         }
     };
-    if let Some(error) = windows
-        .iter()
-        .find_map(|surface| validate_surface(surface, None).err())
-    {
+    if let Some(error) = windows.iter().find_map(|surface| {
+        if surface.get("minimized").is_some() != include_minimized {
+            return Some(
+                "Runner window metadata does not match the negotiated request".to_string(),
+            );
+        }
+        validate_surface(surface, None).err()
+    }) {
         return computer_error("invalid_runner_response", &error);
     }
     let count = output.get("count").and_then(Value::as_u64);

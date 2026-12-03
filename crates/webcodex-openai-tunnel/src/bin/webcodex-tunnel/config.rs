@@ -2,6 +2,7 @@ use std::{collections::BTreeMap, io::Read, net::SocketAddr, path::PathBuf, time:
 use webcodex_openai_tunnel::{
     policy::{DeadlinePolicy, Limits},
     ControlPlaneIdentity, Credential, FixedMcpTarget, OperatorEnqueueCutoff, TunnelClient,
+    OPENAI_CONTROL_PLANE,
 };
 
 pub const HELP: &str = "webcodex-tunnel: standalone Secure MCP Tunnel client
@@ -187,14 +188,14 @@ impl Config {
             return Err("status requires the actual health port, not port zero");
         }
         let base = if informational {
-            "https://api.openai.com".into()
+            OPENAI_CONTROL_PLANE.into()
         } else {
             setting(
                 &options,
                 "--control-plane.base-url",
                 "CONTROL_PLANE_BASE_URL",
             )?
-            .unwrap_or_else(|| "https://api.openai.com".into())
+            .unwrap_or_else(|| OPENAI_CONTROL_PLANE.into())
         };
         let tunnel = if informational {
             String::new()

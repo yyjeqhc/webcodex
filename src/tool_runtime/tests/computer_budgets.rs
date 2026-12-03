@@ -11,6 +11,93 @@ use sha2::{Digest, Sha256};
 const DISPLAY_ID: &str = "display_iavN7wEjRWeJq83v";
 
 #[tokio::test]
+async fn minimized_surface_metadata_is_negotiated_for_computer_and_browser() {
+    for supports_minimized in [false, true] {
+        for browser in [false, true] {
+            for receipt_matches in [false, true] {
+                let client_id = "minimized-contract";
+                let runtime = runtime_with_agent_project(client_id);
+                let auth = open_auth_context();
+                register_agent_projects_for_auth(
+                    &runtime,
+                    client_id,
+                    &auth,
+                    RunnerCapabilities {
+                        computer_observe: true,
+                        browser_observe: true,
+                        browser_surface_handoff: true,
+                        computer_minimized_windows: supports_minimized,
+                        ..Default::default()
+                    },
+                    vec![registered_project("agent-proj", "/tmp/agent-proj")],
+                )
+                .await;
+                let call = if browser {
+                    ToolCall::from_tool_name("observe_browser", json!({"action":"surface","client_id":client_id,"browser_id":"browser_test"})).unwrap()
+                } else {
+                    ToolCall::from_tool_name(
+                        "observe_computer",
+                        json!({"action":"windows","client_id":client_id,"limit":1}),
+                    )
+                    .unwrap()
+                };
+                let task = tokio::spawn({
+                    let runtime = runtime.clone();
+                    let auth = auth.clone();
+                    async move {
+                        if browser {
+                            runtime.dispatch_browser_tool(call, Some(&auth)).await
+                        } else {
+                            runtime.dispatch_computer_tool(call, Some(&auth)).await
+                        }
+                    }
+                });
+                let request = wait_for_runner_request_for_client(&runtime, client_id).await;
+                assert_eq!(
+                    request.kind,
+                    if browser {
+                        "browser_surface"
+                    } else {
+                        "computer_list_windows"
+                    }
+                );
+                let payload: Value =
+                    serde_json::from_str(request.stdin.as_deref().unwrap()).unwrap();
+                assert_eq!(
+                    payload.get("include_minimized"),
+                    supports_minimized.then_some(&Value::Bool(true))
+                );
+                let mut surface = json!({"surface_id":"surface_test","application":"Example","title":"Window","width":1280,"height":720,"focused":false,"active":false});
+                if supports_minimized == receipt_matches {
+                    surface["minimized"] = json!(true);
+                }
+                let output = if browser {
+                    json!({"ok":true,"execution_state":"completed","result":surface})
+                } else {
+                    json!({"windows":[surface],"count":1,"truncated":false})
+                };
+                runtime
+                    .runner_registry
+                    .complete(RunnerResultRequest {
+                        exit_code: Some(0),
+                        stdout: Some(output.to_string()),
+                        duration_ms: Some(1),
+                        ..runner_result_request(
+                            client_id.to_string(),
+                            format!("inst-{client_id}"),
+                            request.request_id,
+                        )
+                    })
+                    .await
+                    .unwrap();
+                let result = task.await.unwrap();
+                assert_eq!(result.success, receipt_matches, "{result:?}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn computer_subtree_dispatch_rejects_old_runner_scope_and_filters_fresh_matches() {
     for finder in [false, true] {
         for receipt in [None, Some("element_other"), Some("element_root")] {

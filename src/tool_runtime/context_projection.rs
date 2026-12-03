@@ -245,12 +245,12 @@ impl ToolRuntime {
             if link.project.as_deref() != Some(project.as_str()) {
                 continue;
             }
-            let Ok(resolved) = self.resolve_project_input_for_auth(&project, auth).await else {
+            let Ok(resolved) = self.resolve_project_metadata_for_auth(&project, auth).await else {
                 continue;
             };
             if resolved.resolved_id != project
                 || self
-                    .authorize_session_target(&session_id, "read_session_handoff", auth)
+                    .observe_bound_session_target(&session_id, "read_session_handoff", auth)
                     .await
                     .is_err()
             {

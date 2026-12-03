@@ -312,6 +312,7 @@ fn response_context(kind: &'static str) -> ComputerResponseContext<'static> {
         client_id: "msi",
         kind,
         list_limit: None,
+        include_minimized: false,
         expected_surface_id: Some("surface_test"),
         accessibility_bounds: None,
         expected_application_id: Some(APPLICATION_ID.to_string()),
@@ -1976,9 +1977,40 @@ fn computer_window_list_validator_rejects_more_than_requested_limit() {
             "truncated": false
         }),
         1,
+        false,
     );
     assert!(!result.success);
     assert_eq!(result.output["error_kind"], "invalid_runner_response");
+}
+
+#[test]
+fn computer_window_list_validator_accepts_minimized_metadata_without_focus() {
+    let mut entry = surface("surface_minimized");
+    entry["minimized"] = json!(true);
+    entry["focused"] = json!(false);
+    entry["active"] = json!(false);
+    let receipt = |entry| {
+        validate_window_list(
+            json!({"windows": [entry], "count": 1, "truncated": false}),
+            1,
+            true,
+        )
+    };
+    assert!(
+        !validate_window_list(
+            json!({"windows": [entry.clone()], "count": 1, "truncated": false}),
+            1,
+            false
+        )
+        .success
+    );
+    assert!(!receipt(surface("surface_legacy")).success);
+    assert!(receipt(entry.clone()).success);
+    entry["focused"] = json!(true);
+    assert!(!receipt(entry.clone()).success);
+    entry["focused"] = json!(false);
+    entry["minimized"] = json!("true");
+    assert!(!receipt(entry).success);
 }
 
 #[test]

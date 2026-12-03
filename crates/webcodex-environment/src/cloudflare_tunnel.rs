@@ -19,8 +19,19 @@ pub enum TunnelProvider {
     CloudflareQuick,
 }
 
+/// The Environment and profile incarnation displayed to an interactive editor.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CloudflareProfileTarget {
+    pub environment_id: String,
+    pub configuration_id: Option<String>,
+}
+
 /// Write-only credentials. None retains this exact profile's saved token.
 pub struct CloudflareTunnelProfileRequest<'a> {
+    pub expected_target: Option<&'a CloudflareProfileTarget>,
+    /// Omit on edit to preserve the saved policy. New profiles default to disabled.
+    pub oauth_dynamic_registration_enabled: Option<bool>,
     pub profile_id: &'a str,
     pub name: Option<&'a str>,
     pub host_mode: TunnelHostMode,
@@ -33,6 +44,7 @@ pub struct CloudflareTunnelProfileRequest<'a> {
 
 /// Private launch input, deliberately neither serializable nor Debug-printable.
 pub struct CloudflareTunnelRuntimeProfile {
+    pub oauth_dynamic_registration_enabled: bool,
     pub profile_id: String,
     pub configuration_id: String,
     pub provider: TunnelProvider,
@@ -535,6 +547,7 @@ pub(crate) fn snapshot(
         )
     })?;
     Ok(TunnelProfileSnapshot {
+        oauth_dynamic_registration_enabled: profile.oauth_dynamic_registration_enabled,
         profile_id: profile.profile_id.clone(),
         configuration_id: profile.effective_configuration_id(),
         provider: profile.provider.clone(),
@@ -597,6 +610,7 @@ pub fn cloudflare_tunnel_profile(
         .effective_configuration_id()
         .expect("Cloudflare configuration identity");
     Ok(CloudflareTunnelRuntimeProfile {
+        oauth_dynamic_registration_enabled: profile.oauth_dynamic_registration_enabled,
         local_target: format!("http://127.0.0.1:{ingress_port}"),
         local_server_url,
         bootstrap_token,
@@ -634,6 +648,8 @@ pub fn cloudflare_tunnel_profiles(
 // SCM read only its dedicated work directory rather than the user's catalog.
 #[derive(Serialize, Deserialize)]
 struct RuntimeBinding {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    oauth_dynamic_registration_enabled: bool,
     profile_id: String,
     #[serde(default)]
     configuration_id: String,
@@ -661,6 +677,7 @@ pub fn materialize_cloudflare_tunnel_profiles(
     let mut ids = Vec::new();
     for profile in profiles {
         let binding = RuntimeBinding {
+            oauth_dynamic_registration_enabled: profile.oauth_dynamic_registration_enabled,
             profile_id: profile.profile_id.clone(),
             configuration_id: profile.configuration_id,
             provider: profile.provider,
@@ -845,6 +862,7 @@ pub fn load_cloudflare_tunnel_materialization(
         }
     };
     Ok(CloudflareTunnelRuntimeProfile {
+        oauth_dynamic_registration_enabled: binding.oauth_dynamic_registration_enabled,
         profile_id: binding.profile_id,
         configuration_id: binding.configuration_id,
         provider: binding.provider,
@@ -1033,17 +1051,39 @@ fn desired_ingress_port(store: &EnvironmentStore, requested: Option<u16>) -> Set
     Ok(port)
 }
 
+/// A newly installed user Server can accept a later interactive connection
+/// without interrupting other clients. This only binds a second loopback
+/// listener. Admission still requires a configured profile and verified attempt.
+pub(crate) fn prepare_user_ingress(store: &EnvironmentStore) -> SetupResultValue<()> {
+    let port = desired_ingress_port(store, None)?;
+    if cloudflare_ingress_port(store)?.is_none() {
+        store.write_json(
+            "server/cloudflare-ingress.json",
+            &IngressConfiguration { port },
+        )?;
+    }
+    crate::tunnel::ensure_server_tunnel_environment(store)
+}
+
 fn updated_record(
     existing: Option<&TunnelRecord>,
     request: &CloudflareTunnelProfileRequest<'_>,
     name: String,
     token_changed: bool,
 ) -> SetupResultValue<(TunnelRecord, bool)> {
+    let oauth_dynamic_registration_enabled = request
+        .oauth_dynamic_registration_enabled
+        .unwrap_or_else(|| {
+            existing.is_some_and(|profile| profile.oauth_dynamic_registration_enabled)
+        });
     let runtime_changed = existing.is_none_or(|profile| {
-        profile.autostart != request.autostart || profile.provider != request.provider
+        profile.oauth_dynamic_registration_enabled != oauth_dynamic_registration_enabled
+            || profile.autostart != request.autostart
+            || profile.provider != request.provider
     }) || token_changed;
     let profile = match existing {
         Some(saved) => TunnelRecord {
+            oauth_dynamic_registration_enabled,
             configuration_id: saved.configuration_id.clone(),
             profile_id: saved.profile_id.clone(),
             provider: request.provider.clone(),
@@ -1064,6 +1104,7 @@ fn updated_record(
             started: saved.started,
         },
         None => TunnelRecord {
+            oauth_dynamic_registration_enabled,
             configuration_id: Some(uuid::Uuid::new_v4().to_string()),
             profile_id: request.profile_id.to_owned(),
             provider: request.provider.clone(),
@@ -1117,6 +1158,17 @@ impl NativeEnvironment {
             .iter()
             .position(|profile| profile.profile_id == request.profile_id);
         let existing = index.map(|index| &profiles[index]);
+        if let Some(target) = request.expected_target {
+            if target.environment_id != environment.environment_id
+                || target.configuration_id
+                    != existing.and_then(TunnelRecord::effective_configuration_id)
+            {
+                return Err(invalid(
+                    "tunnel_revision_stale",
+                    "The selected Environment or Cloudflare profile changed",
+                ));
+            }
+        }
         match (existing, request.expected_revision) {
             (Some(profile), Some(expected)) if expected == profile.revision.max(1) => {}
             (None, None) => {}
@@ -1205,7 +1257,7 @@ impl NativeEnvironment {
         // Inspect exact owners before changing runtime capability files.
         let standalone = tunnel_service_spec(store, &environment, request.profile_id)?;
         let standalone_status =
-            service::ServiceManager::inspect(&standalone).map_err(service_error)?;
+            service::ServiceManager::inspect_for_control(&standalone).map_err(service_error)?;
         if request.host_mode == TunnelHostMode::Standalone
             && !request.autostart
             && standalone_status.ownership != service::Ownership::Absent
@@ -1213,7 +1265,8 @@ impl NativeEnvironment {
             return Err(invalid("cloudflare_standalone_selection", "Stop and uninstall the Cloudflare service before saving it as an unselected alternative"));
         }
         let server = service_spec(store, &environment, service::Component::Server)?;
-        let server_status = service::ServiceManager::inspect(&server).map_err(service_error)?;
+        let server_status =
+            service::ServiceManager::inspect_for_control(&server).map_err(service_error)?;
         let server_running = server_status.ownership == service::Ownership::Owned
             && server_status.running == Some(true);
         let owner_status = if request.host_mode == TunnelHostMode::Embedded {
@@ -1314,6 +1367,12 @@ impl NativeEnvironment {
                 return Err(invalid("tunnel_profile_recovery_required", "The previous Cloudflare binding could not be restored after an interrupted catalog update"));
             }
             return Err(error);
+        }
+        // A user-owned Windows Server reads these protected files on each
+        // control request. SCM bindings retain the stopped-service ACL path.
+        #[cfg(windows)]
+        if environment.request.service_scope == service::ServiceScope::User {
+            materialize_cloudflare_tunnel_profiles(store)?;
         }
         let running = owner_status.ownership == service::Ownership::Owned
             && owner_status.running == Some(true);

@@ -425,7 +425,7 @@ impl ToolRuntime {
                         Err(error) => return browser_session_selector_error(error),
                     };
                 if let Err(result) = self
-                    .authorize_session_target(&session_id, "control_browser", auth)
+                    .authorize_session_target(&session_id, "control_browser", None, auth)
                     .await
                 {
                     return result;
@@ -477,7 +477,7 @@ impl ToolRuntime {
                         Err(error) => return browser_session_selector_error(error),
                     };
                 if let Err(result) = self
-                    .authorize_session_target(&session_id, "control_browser", auth)
+                    .authorize_session_target(&session_id, "control_browser", None, auth)
                     .await
                 {
                     return result;
@@ -881,7 +881,7 @@ impl ToolRuntime {
         &self,
         client_id: &str,
         kind: &'static str,
-        payload: Value,
+        mut payload: Value,
         auth: Option<&AuthContext>,
         effect: bool,
         recovery: BrowserRecoveryContext,
@@ -986,6 +986,11 @@ impl ToolRuntime {
                 false,
                 None,
             );
+        }
+        let include_minimized =
+            kind == "browser_surface" && client.supports(RunnerFeature::ComputerMinimizedWindows);
+        if include_minimized {
+            payload["include_minimized"] = json!(true);
         }
         if requires_element_action_admission
             && !client.supports(RunnerFeature::BrowserElementActionAdmission)
@@ -1185,6 +1190,22 @@ impl ToolRuntime {
                     )
                 };
             };
+            if kind == "browser_surface" {
+                let state = result.get("minimized");
+                if state.is_some() != include_minimized
+                    || state.is_some_and(|value| !value.is_boolean())
+                    || (state == Some(&Value::Bool(true))
+                        && (result["focused"] != false || result["active"] != false))
+                {
+                    return browser_error(
+                        "invalid_runner_response",
+                        "Runner surface metadata does not match the negotiated request",
+                        "not_started",
+                        false,
+                        None,
+                    );
+                }
+            }
             let Some(object) = result.as_object_mut() else {
                 return browser_error(
                     "invalid_runner_response",

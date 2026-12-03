@@ -26,7 +26,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.5.0"
+version = "0.5.1"
 license = "Apache-2.0"
 edition = "2021"
 
@@ -82,6 +82,7 @@ futures-util = "0.3"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["raw_value"] }
 serde_urlencoded = "0.7"
+urlencoding = "2"
 uuid = { version = "1", features = ["v4"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -120,6 +121,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
+    "Win32_System_LibraryLoader",
     "Win32_System_Threading",
 ] }
 
@@ -156,7 +158,6 @@ rusqlite = { version = "0.40.2", features = ["bundled"] }
 webcodex-store = { path = "crates/webcodex-store", features = ["root-test-support"] }
 webcodex-tool-contracts = { path = "crates/webcodex-tool-contracts", features = ["root-test-support"] }
 webcodex-workflow-session = { path = "crates/webcodex-workflow-session", features = ["root-test-support"] }
-urlencoding = "2"
 salvo = { version = "0.93", default-features = false, features = ["test"] }
 # Self-signed cert generation for QUIC integration tests. Uses the `ring`
 # provider that is already in the dependency tree (via quinn-proto), so it

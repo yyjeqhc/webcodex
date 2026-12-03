@@ -32,7 +32,7 @@ If the same behavior remains after recreation, add the steps to [issue #955](htt
 
 ## ChatGPT: temporary `share`
 
-Explicit `share` is supported on Linux, macOS, and Windows and owns a temporary single-project environment for that foreground run. Windows x64 can use the managed default Cloudflare Quick Tunnel; Windows ARM64 needs a trusted explicit/PATH `cloudflared` because the pinned Cloudflare release publishes no official ARM64 artifact. Native OpenAI Tunnel supports both Windows x64 and arm64.
+Explicit `share` is supported on Linux, macOS, and Windows and owns a temporary single-project environment for that foreground run. Windows x64 can use the managed default Cloudflare Quick Tunnel; Windows ARM64 uses the same verified x64 asset when Windows reports x64 user-mode support. Other ARM64 systems need a compatible trusted explicit/PATH `cloudflared`. Native OpenAI Tunnel supports both Windows x64 and arm64.
 
 For the default temporary public path, WebCodex reuses an explicit/PATH `cloudflared` or downloads its pinned verified managed copy automatically, then run:
 
@@ -65,6 +65,32 @@ server), treat that as a Host/conversation admission problem until proven
 otherwise. If the Host refuses to dispatch `get_runtime_status`, that text is not a
 WebCodex tool result. Verify the Server/Runner independently before changing
 credentials or Runner configuration; see [Troubleshooting](TROUBLESHOOTING.md).
+
+## Gemini web app
+
+On a regular self-hosted Server with a public HTTPS origin, an operator can enable [OAuth dynamic client registration](DEPLOYMENT.md#dynamic-client-registration). In Gemini, open **Settings → Gemini Apps Developer Mode → Create new**, enter the public `https://your-domain.example/mcp` URL, and leave the advanced client ID and secret fields empty. Continue to the WebCodex sign-in page, enter the designated user's PAT there, and review the callback and scopes before allowing access. Gemini displays the discovered tools under **Available actions**. [Google's custom app instructions](https://developers.google.com/connected-apps/mcp/dev-mode/usage)
+
+### Desktop Cloudflare setup
+
+In Desktop, use **Connections → Connect Gemini** for Quick setup or choose a fixed address. Follow the [Desktop steps](desktop-guide.md#connect-gemini-on-the-web) to authorize Gemini. The CLI instructions below are for isolated diagnostics.
+
+Use a persistent Desktop Environment with private Server authentication, a connected Runner belonging to its managed user, and a Cloudflare Quick or Named profile. In an isolated test Environment, add `--oauth-dcr true` to the local `webcodex environment configure-tunnel` command when creating the profile. For a profile already saved in Desktop, use its exact ID and current revision. For the example below, set `TEST_ENVIRONMENT` to the test Environment directory. Replace `trial` with the saved profile ID and `N` with its `configured_revision` or the revision returned by the initial save.
+
+```sh
+webcodex environment cloudflare-status trial --environment-dir "$TEST_ENVIRONMENT" --json
+webcodex environment configure-tunnel trial --environment-dir "$TEST_ENVIRONMENT" \
+  --expected-revision N --oauth-dcr true --json
+```
+
+Apply the returned start/restart action. For an embedded profile with autostart off, run `webcodex environment cloudflare-start trial --environment-dir "$TEST_ENVIRONMENT" --expected-revision N --json` with the **new** revision. Named requires its remote hostname to forward to the dedicated Cloudflare local target. Wait for `cloudflare-status` to report a running profile and its HTTPS `public_origin`. Fetch `/.well-known/oauth-authorization-server` at that origin and check that `registration_endpoint` points to its own `/oauth/register`. The profile supplies the owner and issuer. The regular Server's `WEBCODEX_OAUTH2_DCR_OWNER_USER_ID` applies only to that Server's listener. [Cloudflare profile and routing setup](CLOUDFLARE_CONNECTIONS.md#configure-and-connect)
+
+Enter the ready origin plus `/mcp` in Gemini's Developer Mode. Select **Dynamic Client Registration** if prompted. Sign in on the WebCodex origin with the profile owner's user PAT, review the callback and delegated scopes, and approve. Verify **Available actions**, then request the Runtime status and inspect the successful call in Gemini's **Event Log**. Registration alone issues client credentials. MCP requires an access token obtained through authorization and S256 PKCE. Desktop’s profile editor also exposes this switch. [Google's Developer Mode instructions](https://developers.google.com/connected-apps/mcp/dev-mode/usage)
+
+Quick requires fresh registration and consent after each new tunnel attempt. Update the MCP URL if its hostname changes. Named retains registrations and unexpired grants across restarts with the same owner and origin. Replacing either, or deleting and recreating the profile, retires the old authority. To close access immediately, stop the profile. To retire its dynamic clients, save `--oauth-dcr false` and apply that configuration. To revoke one client, use the private authenticated `/api/oauth/clients/revoke` endpoint. Each listener accepts its own grants. The coding scopes are bounded by the local-user profile and the owner's delegated scopes.
+
+Registration accepts at most 16 KiB per request and up to 16 dynamic clients per entry **in the current authorization epoch**, within the database-wide limit of 128 retained clients across all epochs. Quick reconnects rotate the epoch, freeing the new attempt's per-entry slots without reactivating old registrations or tokens. Historical registrations still count toward the global limit. At capacity, a revoked client or one at least 24 hours old can be reclaimed after its grant rows are gone. Otherwise the endpoint returns HTTP 429 with `temporarily_unavailable`. Anonymous callers share the entry quota, so one caller can occupy its slots. Forwarded IP headers have no effect on the quota.
+
+Manual Cloudflare OAuth and temporary OAuth Project Share use their provisioned credentials in Gemini's **Additional settings**. The OpenAI Secure MCP Tunnel client continues to inject its protected local credential on its dedicated path. The Cloudflare tunnel token is used by cloudflared. Enter only the owner PAT on the WebCodex login page. WebCodex rotates refresh tokens. Google's optional Persistent Linking profile expects a reusable refresh token. [Google's OAuth guide](https://developers.google.com/connected-apps/mcp/oauth)
 
 ## Claude and other MCP clients
 
@@ -546,7 +572,9 @@ For standard-client command failures (`isError=true`, `tool_failure=false`, and 
 
 Ordinary clients retain standard MCP `isError` behavior. For requests whose `_meta["io.modelcontextprotocol/clientInfo"].name` is exactly `openai-mcp` (any version), the MCP adapter applies an **OpenAI structured-failure compatibility projection**: WebCodex-owned canonical `ToolResult` failures use `isError=false`, while `structuredContent.success=false` remains authoritative and the complete output/error is preserved. The current OpenAI Host promotes `isError=true` to an exception without exposing `structuredContent`; this projection preserves machine-actionable failure and recovery data and can be removed when that Host behavior changes. JSON-RPC/protocol errors remain errors, and upstream third-party MCP/Plugin passthrough results retain provider semantics.
 
-Some MCP hosts do not expose `structuredContent` to the model. This has been observed with Claude Custom Connector even when WebCodex successfully executes the tool and returns the complete structured result. Operators serving such a host can explicitly set `WEBCODEX_MCP_TEXT_JSON_COMPAT=true`. Ordinary runtime tool results then keep `structuredContent` canonical while also serializing that same JSON value into `content[0].text`. The option is off by default because the duplicate representation increases response/model-context size; protocol-native image/resource framing and the existing App-only compatibility paths remain unchanged.
+Gemini may expose only the text of a tool result to the model. On the Adaptive surface, a `tools/call` request with the HTTP header `User-Agent: Google` receives the complete `structuredContent` JSON in `content[0].text` for ordinary WebCodex tools. The adapter checks the current request, including calls without `_meta`. This header selects only the text format. ChatGPT, other clients and requests without a User-Agent receive the usual concise text by default.
+
+Leave `WEBCODEX_MCP_TEXT_JSON_COMPAT` unset or set it to `false` for automatic selection. Set it to `true` to force the JSON text copy for ordinary tool results across clients, for example when serving a Claude Custom Connector that hides structured results. Native images, resource links, App-specific content and third-party passthrough use their own framing.
 
 Recovery fields in a result describe the next safe **explicit** call. They never grant authority and never trigger a hidden retry. In particular, an uncertain outcome must be reconciled before repeating an effect.
 

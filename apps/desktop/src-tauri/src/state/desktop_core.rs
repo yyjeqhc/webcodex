@@ -24,7 +24,7 @@ pub struct DesktopCore {
 impl DesktopCore {
     fn new(data_dir: PathBuf, resource_dir: PathBuf) -> DesktopResult<Self> {
         let activity = ActivityLog::with_lifecycle(&data_dir);
-        let config_path = data_dir.join("desktop-state.json");
+        let config_path = data_dir.join(DESKTOP_STATE_FILE);
         // Keep Diagnostics usable if migration fails; admission below prevents
         // replacing the operator's files with a default configuration.
         let (mut config, configuration_issue) = match load_config(&config_path, &activity) {
@@ -126,19 +126,35 @@ impl DesktopCore {
             return None;
         }
         let identity = identity_from_config(&self.config)?;
-        let webcodex = self.adapter.binaries().ok()?.webcodex.clone();
-        Some(ChatGptActivityProbe { identity, webcodex })
+        // A reopened persistent Environment can be ready before this Desktop
+        // process has resolved its CLI. Resolve on the captured adapter outside
+        // the core lock instead of treating an empty binary cache as no activity.
+        Some(ChatGptActivityProbe {
+            identity,
+            adapter: self.adapter.clone(),
+            runtime_source: self.config.runtime_binary_source.clone(),
+            runtime_selection_revision: self.config.runtime_selection_revision,
+        })
     }
 
     fn apply_chatgpt_activity_observation(
         &mut self,
-        expected_identity: &ProjectRuntimeIdentity,
-        last_meaningful_activity_at_ms: Option<i64>,
+        probe: &ChatGptActivityProbe,
+        observation: DesktopResult<Option<i64>>,
     ) -> DesktopResult<DesktopStateSnapshot> {
         if !self.snapshot.readiness.runtime_ready
-            || identity_from_config(&self.config).as_ref() != Some(expected_identity)
+            || identity_from_config(&self.config).as_ref() != Some(&probe.identity)
+            || self.config.runtime_binary_source != probe.runtime_source
+            || self.config.runtime_selection_revision != probe.runtime_selection_revision
         {
             return Ok(self.publish_snapshot());
+        }
+        // Only publish a checked observation. In particular, a failed query is
+        // not evidence that the current Project has never been used by ChatGPT.
+        let last_meaningful_activity_at_ms = observation?;
+        self.adapter = probe.adapter.clone();
+        if let Ok(binaries) = self.adapter.binaries() {
+            self.snapshot.binaries = Some(binaries.info());
         }
         let last_meaningful_activity_at_ms = last_meaningful_activity_at_ms.max(
             self.snapshot
@@ -286,12 +302,17 @@ impl DesktopCore {
     }
 
     fn publish_snapshot(&mut self) -> DesktopStateSnapshot {
+        self.project_connections();
+        self.publish_projected_snapshot()
+    }
+
+    fn publish_projected_snapshot(&mut self) -> DesktopStateSnapshot {
         self.snapshot.mcp_providers = self.mcp_providers.snapshot(self.mcp_applied_revision);
         self.snapshot.coding_agents = self
             .coding_agents
             .snapshot(self.coding_agents_applied_revision);
-        self.project_connections();
         self.snapshot.current_operation = None;
+        self.snapshot.state_generation = self.snapshot.state_generation.saturating_add(1);
         self.snapshot.activity_sequence = self.activity.latest_sequence();
         apply_openai_tunnel_configuration(
             &mut self.snapshot,
@@ -426,6 +447,16 @@ impl DesktopCore {
         };
         self.config.tunnel_proxy = TunnelProxyConfig { mode, custom_url };
         self.save_config().await?;
+        if self.config.persistent_environment.is_some() {
+            let proxy = effective_tunnel_proxy(&self.config.tunnel_proxy)?;
+            let store = environment::store()?;
+            let native = webcodex_environment::NativeEnvironment::new()
+                .map_err(environment::desktop_error)?;
+            let secret_proxy = proxy.url.map(webcodex_environment::Secret::new);
+            let _ = native
+                .update_openai_tunnel_proxies(&store, secret_proxy.as_ref())
+                .map_err(environment::desktop_error)?;
+        }
         self.get_state().await
     }
 
@@ -1262,7 +1293,11 @@ impl DesktopCore {
         cancellation: &CancellationContext,
     ) -> DesktopResult<Option<MachineEventReceiver>> {
         cancellation.check()?;
-        let mut supervisor = self.supervisor.lock().await;
+        let mut supervisor = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => return Err(cancelled_error()),
+            supervisor = self.supervisor.lock() => supervisor,
+        };
         cancellation.check()?;
         supervisor.spawn_owned(kind, command, machine_stdout).await
     }

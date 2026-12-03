@@ -1882,6 +1882,7 @@ mod tests {
             SessionGuards::default(),
         );
         let resolved = ResolvedProject {
+            root_probe_deferred: false,
             input: "agent:size:demo".to_string(),
             resolved_id: "agent:size:demo".to_string(),
             config: ProjectConfig {
@@ -1890,6 +1891,8 @@ mod tests {
                 allow_patch: true,
             },
             root_fingerprint: None,
+            runner_instance_id: "inst".into(),
+            runner_connected: true,
             registration_incarnation: None,
             knowledge_association: None,
         };

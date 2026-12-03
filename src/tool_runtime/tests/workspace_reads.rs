@@ -4,6 +4,7 @@ use std::time::Duration;
 
 fn resolved() -> ResolvedProject {
     ResolvedProject {
+        root_probe_deferred: false,
         input: "short-alias".into(),
         resolved_id: "agent:runner:project".into(),
         config: crate::projects::ProjectConfig {
@@ -12,6 +13,8 @@ fn resolved() -> ResolvedProject {
             allow_patch: true,
         },
         root_fingerprint: Some("root-incarnation".into()),
+        runner_instance_id: "inst".into(),
+        runner_connected: true,
         registration_incarnation: None,
         knowledge_association: None,
     }

@@ -6,6 +6,8 @@ Desktop starts and maintains the local WebCodex runtime; you describe the work i
 
 For contributor workflows—frontend/Tauri development, source runtime resolution, NSIS/DMG packaging, and native smoke tests—see [Desktop development](DESKTOP_DEVELOPMENT.md).
 
+On a fresh installation, click **Get started**. Desktop prepares this computer under your signed-in account, observes both services and opens Connections. Add folders later in **Projects**. Open **Settings → Runtime and services** for alternate roles, custom binaries and service controls. [Windows acceptance checklist](desktop-windows-acceptance.md)
+
 ## Runtime project inventory
 
 **Projects** shows Runtime Projects observed on the current Runner, including Git branches, active Sessions, and recent activity. **Add local folder** is an optional shortcut for explicitly authorizing and registering another folder on this computer, not a prerequisite for model-driven work. Runtime Project identity remains the authorization, routing, persistence, audit, and Session boundary, but it is not a Desktop setup resource that users need to maintain.
@@ -67,21 +69,21 @@ Upgrading a legacy Desktop-owned environment preserves its Server, Runner identi
 
 ## First use
 
-1. Launch WebCodex Desktop and choose **Create main node** or **Join main node**. Ordinary creation runs separate Server and local Runner services; ordinary joining connects this computer’s Runner to an existing Server. An initial Project is optional; skipping it keeps the Runner enabled. Confirm setup before persistent services or system authorization are requested; merely opening Desktop never binds a fresh machine to a local Server.
-2. Start describing work in ChatGPT. When a request identifies a workspace path, the runtime resolves or registers that Project automatically within the Runner's allowed scope. Later launches observe saved persistent services rather than silently restarting stopped components.
+1. On a new computer, click **Get started** to prepare one local Server and Runner under your signed-in account. You do not need an initial Project. Settings retains alternate setup roles and service controls.
+2. Open **Connect an AI app**, **Projects**, or the overview. Once an AI app is connected, describe the work there. When a request identifies a workspace path, the runtime resolves or registers that Project automatically within the Runner's allowed scope. Later launches observe saved persistent services rather than silently restarting stopped components.
 3. **Projects** shows Runtime Projects that have appeared. To add a local folder manually, choose **Add local folder**, select it, and confirm **Authorize and add folder**. This explicitly adds access to that folder and its subfolders through the existing local Runner; Server and Tunnel credentials are reused. Viewer-only connections cannot add local folders.
 4. Configure **OpenAI Secure Tunnel** only when external ChatGPT reachability is needed. Tunnel setup controls connectivity; it does not define Project authority.
 5. A real observed project call verifies prior client use, not current host presence.
 
-For **Join main node**, enter a direct Server URL reachable from this computer and a one-time pairing code in the protected input. ChatGPT uses OpenAI Tunnel separately; a Tunnel address or the main node’s loopback URL is not the additional Runner’s endpoint. You do not need the main node’s Tunnel key or bootstrap credential. Saved connections reuse their identity. **Advanced** retains explicit Server-only and viewer-only setup; reopening setup preserves an existing environment’s role and startup ownership.
+For **Connect to another computer**, enter a direct Server URL reachable from this computer and a one-time pairing code in the protected input. ChatGPT uses OpenAI Tunnel separately; a Tunnel address or the main node’s loopback URL is not the additional Runner’s endpoint. You do not need the main node’s Tunnel key or bootstrap credential. Saved connections reuse their identity. **Advanced** retains explicit Server-only and viewer-only setup; reopening setup preserves an existing environment’s role and startup ownership.
 
-For temporary sharing of one project, expand **Advanced**, choose Quick Share and a connection provider. Quick Share keeps its own explicit project selection and temporary lifecycle.
+For temporary sharing of one project, open **All setup options → Advanced**, choose Quick Share and a connection provider. Quick Share keeps its own explicit project selection and temporary lifecycle.
 
 ## Add another device
 
 On a saved local Server environment, open **Projects → Add device** (also available before any device has appeared). Opening the dialog does not issue a code. Supply a Server URL reachable from the other machine, then explicitly choose **Create invitation**. The existing Core and Server authorization decide whether issuance is allowed; the advertised URL never selects the issuance target. No listener, firewall or service settings are changed.
 
-The ten-minute, single-use code is masked by default. **Show code** and each copy action require a click. Install WebCodex on the other machine, choose **Join main node**, and enter that URL and code. Its initial Project can be skipped. Closing the dialog, changing environment or ending the local display period clears the displayed code; closing does not revoke the Server invitation. Failed or uncertain requests are not retried automatically.
+The ten-minute, single-use code is masked by default. **Show code** and each copy action require a click. Install WebCodex on the other machine, choose **Connect to another computer**, and enter that URL and code. Its initial Project can be skipped. Closing the dialog, changing environment or ending the local display period clears the displayed code; closing does not revoke the Server invitation. Failed or uncertain requests are not retried automatically.
 
 Choose **View devices and projects** to refresh the existing authorized inventory. Invitation creation, a Runner appearing online, and a real ChatGPT Project read are separate observations. Projects remain on their owning machines; identical names and paths are distinguished by Runner and Project identities.
 
@@ -104,6 +106,37 @@ Activity separates **Tool calls**, **Workflow Sessions**, and **Service events**
 
 Home and the sidebar show the **Local Runner** status and count locally ready Tunnels without claiming current ChatGPT presence. Project session counts describe open sessions. On platforms without native permission probing, desktop access settings explain the missing probe and point to desktop sign-in and the Projects session status; missing permission evidence does not imply unavailable desktop tools.
 
+## Connect ChatGPT
+
+Open **Connections → Connect ChatGPT**, enter the OpenAI Tunnel ID and API key, and click **Save**. The app-specific form keeps the provider and local Server ownership selected; optional name and startup settings are under **Advanced**. The advanced **Add connection** editor remains available for custom configuration. If saving shows **Restart Server**, apply the saved settings using that explicit action and wait for the connection to become ready. Saving credentials alone does not prove that the Tunnel or ChatGPT is connected.
+
+In ChatGPT, add or connect WebCodex using the same Tunnel ID and choose no authentication. Keep the API key in Desktop. See the [installation guide](desktop-install.md) for the current ChatGPT creation steps. **Using ChatGPT** asks ChatGPT to call `get_runtime_status` with the local Runner’s exact `client_id`. Return to the guide to see when the Server last completed a matching check. This works without a default Project. With a default Project, the guide also asks ChatGPT to read a file and shows Project activity separately.
+
+For the default Full local setup, the guide labels a successful check **on this local Server**. The regular OpenAI Tunnel forwards the request with the Server’s protected bootstrap credential. Desktop checks its saved loopback Server binding and your current access to the exact Runner. This timestamp applies across the Server’s Tunnels and carries no user or profile identity. Checks authenticated with a personal credential or managed-user OAuth are labeled **for this account**. The guide displays the more recent authorized check. After upgrading an older Tunnel or Server, repeat the read-only check to record the required source and target. [Account-based connections](MCP.md#oauth2)
+
+## Connect Gemini on the web
+
+Desktop must first establish and verify a Cloudflare HTTPS tunnel. The exact **public MCP address**, for example `https://<your-actual-quick-host>.trycloudflare.com/mcp`, appears in the Gemini connection card only after verification. If the card says **No verified public MCP address yet**, check its reason and start/recover the Cloudflare connection first. Do not paste `http://127.0.0.1:<local-port>` or an unrelated Server homepage into Gemini. Manual OAuth client credentials in Advanced settings are not needed for Gemini DCR.
+
+Open **Connections → Connect Gemini**. ChatGPT (OpenAI Secure Tunnel) and Gemini (Cloudflare + OAuth) can stay connected to the same local WebCodex Server simultaneously. If Desktop detects an existing local setup, click **Check existing setup**. Desktop checks ownership, project inventory, legacy bindings and active work before recording a migration. Review the service interruption before choosing **Save and switch services**. An interrupted migration uses its saved recovery record; if an earlier attempt left no installed background services, Desktop offers **Clear unfinished record and recheck**. On a new computer, choose **Prepare this computer → Get started**. Both paths return to Gemini. For a remote Server, configure Gemini on its host or obtain the MCP address from its owner.
+
+1. Click **Connect Gemini**. Desktop reuses the selected Cloudflare profile or creates a Quick connection, enables app registration and starts it. An interactive start can install the pinned, SHA-256-verified component. Wait for the verified address. Older Servers may need one explicit restart to load the private ingress listener.
+2. Click **Copy MCP address** and **Open Gemini**. In Gemini on the web, go to **Settings → Connected Apps → Custom apps**, add the address and click **Next**. Some accounts show Connected Apps under Personal Intelligence. Follow the redirect to WebCodex, check the address, use **Copy WebCodex sign-in credential** in Desktop, confirm the clipboard action and paste it only into that WebCodex sign-in page. This is the connection owner’s user credential. Approve the requested access. Gemini's form needs only the MCP address.
+3. Type `@` in Gemini, select the app and ask “Show my WebCodex Runtime status.” Desktop shows observed OAuth use and successful MCP tool calls on this run separately. Continue using the tools in chat. Gemini may ask you to confirm write actions. [Google’s custom app guide](https://support.google.com/gemini/answer/17209137)
+
+For a **long-term connection**, open **Other Cloudflare connections → Use a fixed address**. Select an existing Named connection to reuse its credentials. For a new one, enter the Cloudflare Tunnel ID, fixed HTTPS origin and Tunnel token, choose the Server or a separate service as owner, and select the startup preference. In Cloudflare, route the hostname to the local forwarding target under **Advanced connection settings**. One Cloudflare connection can be active per Server. When switching, stop the active connection and explicitly select which one starts automatically in its editor.
+
+| What you see | How to continue |
+| --- | --- |
+| Owner or Runner unavailable | Open Runtime settings and check the local Server and its owner’s Runner. If `cloudflared` is missing, click **Connect Gemini** to download a verified binary automatically, or install version 2025.4.0 or later manually and start the connection again. |
+| Sign-in information temporarily unavailable | Leave the connection running. WebCodex automatically checks the public sign-in metadata again. |
+| Address pending or fixed address unreachable | Wait for startup and public verification. For Named, check the Cloudflare hostname route against the displayed local forwarding target, then reconnect. If copying fails, select and copy the address shown. |
+| Custom apps missing | [Google’s guide](https://support.google.com/gemini/answer/17209137) says you must be in the US, be at least 18, use a personal Google Account, and have Gemini History enabled. It lists English as the supported language. Users have reported that custom apps also work in other regions and with non-English interfaces. Check whether Custom apps appears in your Gemini account. |
+| Sign-in canceled or authorization pending | Reopen the app in Gemini, finish authorization and request Runtime status. For debugging, inspect the Event Log in Developer Mode. [Google’s debugging guide](https://developers.google.com/connected-apps/mcp/dev-mode/usage) |
+| Window closed or tunnel restarted | Persistent services run independently. Reopening Desktop reads the current status. After stopping and rebuilding Quick, copy the new address, add it in Gemini and authorize again. Named retains valid grants for the same configuration, owner and fixed origin. |
+
+To pause access, click **Stop** in Desktop. To unlink the app from Google, open its details in Gemini’s Connected Apps and click **Disconnect**. To revoke all dynamically registered clients for this connection, edit it in Desktop, turn off **Allow automatic OAuth client registration**, save and apply the configuration. [Google’s disconnection instructions](https://support.google.com/gemini/answer/17209137)
+
 ## Connections and recovery
 
 Connection cards show observed Tunnel and local MCP reachability. Failures include a specific reason and a shortcut to proxy settings, Runtime, or diagnostics. The page shows the current network route; failure guidance uses the failed attempt’s proxy evidence and never changes routes automatically.
@@ -112,7 +145,7 @@ Use **Add Connection** or a connection card’s **Edit** button to enter the Tun
 
 Saving and reconnecting are separate outcomes. A failed replacement reports **Configuration saved, but the tunnel needs recovery**: retry the connection rather than re-entering the saved key. Unconfirmed process cleanup retains ownership for retry instead of claiming the old process stopped. Quick Share keeps its temporary lifecycle; changed credentials apply on its next start.
 
-A real observed project call verifies prior client use, not current host presence. No observed call or unavailable observation is **unverified**, not proof that ChatGPT is disconnected.
+The guide timestamps the last matching Runner check and shows meaningful Project activity separately. Both describe past use. An empty or unavailable history leaves the connection **unverified**. Current Host presence is unknown.
 
 | Situation | Next action |
 | --- | --- |

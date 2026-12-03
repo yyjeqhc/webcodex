@@ -130,7 +130,7 @@ impl NativeEnvironment {
         }
         let profile = &mut profiles[profile_index];
         if profile.host_mode == TunnelHostMode::Embedded {
-            let server = service::ServiceManager::inspect(&service_spec(
+            let server = service::ServiceManager::inspect_for_control(&service_spec(
                 store,
                 &record,
                 service::Component::Server,
@@ -144,9 +144,10 @@ impl NativeEnvironment {
                 ));
             }
         }
-        let standalone =
-            service::ServiceManager::inspect(&tunnel_service_spec(store, &record, profile_id)?)
-                .map_err(service_error)?;
+        let standalone = service::ServiceManager::inspect_for_control(&tunnel_service_spec(
+            store, &record, profile_id,
+        )?)
+        .map_err(service_error)?;
         if standalone.ownership != service::Ownership::Absent {
             return Err(SetupDiagnostic::new("tunnel_host_busy", "Uninstall the standalone Tunnel service before changing its host", "Stop it cleanly and uninstall only the exact named Tunnel service; credentials are retained"));
         }

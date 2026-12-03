@@ -257,6 +257,12 @@ pub(super) fn validate_snapshot(
     if let Err(error) = validate_surface(surface, Some(expected_surface_id)) {
         return computer_error("invalid_runner_response", &error);
     }
+    if surface.get("minimized").is_some() {
+        return computer_error(
+            "invalid_runner_response",
+            "Runner snapshot surface contains unnegotiated minimized metadata",
+        );
+    }
     let surface_width = surface.get("width").and_then(Value::as_u64).unwrap_or(0);
     let surface_height = surface.get("height").and_then(Value::as_u64).unwrap_or(0);
     let width = output.get("width").and_then(Value::as_u64).unwrap_or(0);

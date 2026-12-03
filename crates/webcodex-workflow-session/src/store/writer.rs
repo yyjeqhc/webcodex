@@ -47,6 +47,14 @@ impl LedgerWriterGuard {
         write_mutex: Arc<Mutex<()>>,
         window: Duration,
     ) -> Option<Arc<Self>> {
+        Self::spawn_with_timing(inner, write_mutex, window, Duration::from_millis(250))
+    }
+    fn spawn_with_timing(
+        inner: Arc<Mutex<SessionStoreInner>>,
+        write_mutex: Arc<Mutex<()>>,
+        window: Duration,
+        retry_backoff: Duration,
+    ) -> Option<Arc<Self>> {
         let generation = inner.lock().ok()?.sessions.generation;
         let shared = Arc::new(LedgerWriterShared {
             state: Mutex::new(LedgerWriterState {
@@ -60,7 +68,7 @@ impl LedgerWriterGuard {
         let thread_shared = Arc::clone(&shared);
         let join = std::thread::Builder::new()
             .name("session-sqlite-writer".into())
-            .spawn(move || writer_loop(thread_shared, inner, write_mutex, window))
+            .spawn(move || writer_loop(thread_shared, inner, write_mutex, window, retry_backoff))
             .ok()?;
         Some(Arc::new(Self {
             shared,
@@ -166,10 +174,24 @@ impl Drop for LedgerWriterGuard {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct BatchError {
+    message: String,
+    retryable_acquisition: bool,
+}
+impl BatchError {
+    fn permanent(message: String) -> Self {
+        Self {
+            message,
+            retryable_acquisition: false,
+        }
+    }
+}
+
 pub(super) fn persist_batch(
     inner: &Arc<Mutex<SessionStoreInner>>,
     write_mutex: &Arc<Mutex<()>>,
-) -> (u64, Result<u64, String>, f64, f64) {
+) -> (u64, Result<u64, BatchError>, f64, f64) {
     persist_batch_observed(inner, write_mutex, |_| {})
 }
 
@@ -177,7 +199,7 @@ fn persist_batch_observed(
     inner: &Arc<Mutex<SessionStoreInner>>,
     write_mutex: &Arc<Mutex<()>>,
     after_snapshot: impl FnOnce(&[SessionWrite]),
-) -> (u64, Result<u64, String>, f64, f64) {
+) -> (u64, Result<u64, BatchError>, f64, f64) {
     let _write = write_mutex.lock().expect("Session writer mutex poisoned");
     {
         let mut inner = inner.lock().expect("Session store mutex poisoned");
@@ -241,18 +263,27 @@ fn persist_batch_observed(
     if let Ok(writes) = &writes {
         after_snapshot(writes);
     }
-    let committed = writes.and_then(|writes| {
+    let committed = writes.map_err(BatchError::permanent).and_then(|writes| {
         let database = database.as_ref().expect("persistent batch has database");
         let cold = writes
             .iter()
             .map(|write| database.cold(write))
             .collect::<std::io::Result<Vec<_>>>()
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| BatchError::permanent(error.to_string()))?;
         let bytes = if writes.is_empty() {
             0
         } else {
             database.write(&writes).map_err(|error| {
-                super::bound_summary_string(&format!("Session persistence failed: {error}"))
+                let retryable_acquisition = error.kind() == std::io::ErrorKind::WouldBlock;
+                let prefix = if retryable_acquisition {
+                    "Session persistence temporarily busy:"
+                } else {
+                    "Session persistence failed:"
+                };
+                BatchError {
+                    message: super::bound_summary_string(&format!("{prefix} {error}")),
+                    retryable_acquisition,
+                }
             })?
         };
         Ok((bytes, writes, cold))
@@ -263,7 +294,7 @@ fn persist_batch_observed(
         .map_err(Clone::clone);
     let mut inner = inner.lock().expect("Session store mutex poisoned");
     if let Some(state) = inner.persistence.as_mut() {
-        state.last_persist_error = result.as_ref().err().cloned();
+        state.last_persist_error = result.as_ref().err().map(|error| error.message.clone());
     }
     if let Ok((_, writes, cold)) = committed {
         for (write, mut cold) in writes.iter().zip(cold) {
@@ -301,7 +332,10 @@ fn writer_loop(
     inner: Arc<Mutex<SessionStoreInner>>,
     write_mutex: Arc<Mutex<()>>,
     window: Duration,
+    retry_backoff: Duration,
 ) {
+    let mut automatic_retries = 0;
+    let mut retry_generation = None;
     loop {
         {
             let mut state = shared.state.lock().expect("Session writer state poisoned");
@@ -329,14 +363,26 @@ fn writer_loop(
         state.write_attempts = state.write_attempts.saturating_add(1);
         state.attempted_generation = generation;
         let notifications = generation.saturating_sub(state.writes_completed);
+        if retry_generation != Some(generation) {
+            retry_generation = Some(generation);
+            automatic_retries = 0;
+        }
+        let mut retry_delay = None;
         match &result {
             Ok(_) => {
+                automatic_retries = 0;
                 state.writes_completed = generation;
                 if state.dirty_generation <= generation {
                     state.dirty_since = None;
                 }
             }
-            Err(_) => state.failed_attempts = state.failed_attempts.saturating_add(1),
+            Err(error) => {
+                state.failed_attempts = state.failed_attempts.saturating_add(1);
+                if !state.shutdown && automatic_retries < 2 && error.retryable_acquisition {
+                    automatic_retries += 1;
+                    retry_delay = Some(retry_backoff * automatic_retries);
+                }
+            }
         }
         state.last_attempt = Some(WriteAttemptObservation {
             success: result.is_ok(),
@@ -348,6 +394,21 @@ fn writer_loop(
         });
         shared.cvar.notify_all();
         shared.completed.notify_waiters();
+        if let Some(delay) = retry_delay {
+            // Explicit flush and shutdown set dirty_since and notify this Condvar.
+            // Ordinary mutations may also make a newer batch eligible.
+            let deadline = Instant::now() + delay;
+            while !state.shutdown && state.dirty_since.is_none() {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                state = shared.cvar.wait_timeout(state, remaining).unwrap().0;
+            }
+            if state.dirty_generation > state.writes_completed {
+                state.dirty_since.get_or_insert_with(Instant::now);
+                state.flush_generation = state.flush_generation.max(state.dirty_generation);
+            }
+        }
     }
 }
 

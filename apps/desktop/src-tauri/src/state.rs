@@ -1,7 +1,9 @@
 mod cloudflare_connections;
 mod coding_agents;
 mod connections;
-pub use cloudflare_connections::{CloudflareConnectionRequest, CloudflareConnectionResponse};
+pub use cloudflare_connections::{
+    CloudflareConnectionRequest, CloudflareConnectionResponse, GeminiConnectionRequest,
+};
 mod diagnostics;
 mod environment;
 mod environment_invitation;
@@ -9,6 +11,8 @@ pub use environment_invitation::{InvitationRequest, InvitationResponse};
 mod managed_instructions;
 mod mcp_providers;
 mod operation_completion;
+#[cfg(test)]
+mod operation_lifecycle_tests;
 mod path_inventory;
 pub use path_inventory::{ExportInventoryRequest, OpenInventoryRequest};
 #[cfg(all(test, windows, desktop_native_smoke))]
@@ -20,9 +24,13 @@ mod reconfiguration_tests;
 mod runner_capability_grant;
 mod runtime_shell;
 #[cfg(test)]
+mod runtime_status_tests;
+#[cfg(test)]
 mod shutdown_tests;
 mod ssh_resources;
 pub(crate) mod updates;
+#[cfg(windows)]
+pub(crate) mod windows_user_task;
 mod workspace;
 mod workspace_settings;
 use crate::activity::{ActivityEventKind, ActivityLevel, ActivityLog};
@@ -61,6 +69,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::sync::Mutex;
 
+const OPERATION_SLOT_TIMEOUT: Duration = Duration::from_secs(30);
 const SERVER_READY_TIMEOUT: Duration = Duration::from_secs(20);
 const STALE_LOOPBACK_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const RUNNER_READY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -71,6 +80,7 @@ const READINESS_CLEANUP_SLACK: Duration = Duration::from_secs(2);
 const SHUTDOWN_OPERATION_WAIT: Duration = Duration::from_secs(5);
 #[cfg(windows)]
 pub(crate) const SESSION_SHUTDOWN_BUDGET: Duration = Duration::from_secs(4);
+const DESKTOP_STATE_FILE: &str = "desktop-state.json";
 const DESKTOP_STATE_MAX_BYTES: u64 = 256 * 1024;
 const DESKTOP_SERVER_ENV_MAX_BYTES: u64 = 256 * 1024;
 const DESKTOP_MCP_HOST_PROFILE: &str = "host_code_mode";
@@ -81,10 +91,12 @@ static NEXT_STATE_TEMP_ID: AtomicU64 = AtomicU64::new(1);
 
 type SharedSupervisor = Arc<Mutex<ProcessSupervisor>>;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct ChatGptActivityProbe {
     identity: ProjectRuntimeIdentity,
-    webcodex: PathBuf,
+    adapter: WebCodexAdapter,
+    runtime_source: crate::runtime_selection::RuntimeSource,
+    runtime_selection_revision: u64,
 }
 
 pub struct AppState {
@@ -96,6 +108,8 @@ pub struct AppState {
     supervisor: SharedSupervisor,
     activity: ActivityLog,
     operations: OperationController,
+    refresh_lock: tokio::sync::Mutex<()>,
+    runner_settings_reader: Arc<Mutex<()>>,
     shutdown_signal: CancellationSignal,
     shutdown_started: AtomicBool,
     shutdown_complete: CancellationSignal,

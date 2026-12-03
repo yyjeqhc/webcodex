@@ -500,6 +500,20 @@ impl Database {
                     tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN admin_authority INTEGER NOT NULL DEFAULT 0 CHECK(admin_authority IN (0, 1));"))?;
                 }
             }
+            if !table_columns(&tx, "oauth_clients")?
+                .iter()
+                .any(|name| name == "dynamic_registration")
+            {
+                tx.execute_batch(
+                    "ALTER TABLE oauth_clients ADD COLUMN dynamic_registration TEXT
+                    CHECK(dynamic_registration IS NULL OR
+                        owner_user_id IS NOT NULL);",
+                )?;
+            }
+            tx.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_oauth_clients_dynamic ON oauth_clients(created_at)
+                WHERE dynamic_registration IS NOT NULL;",
+            )?;
             if !table_columns(&tx, "pairing_codes")?
                 .iter()
                 .any(|column| column == "runner_capabilities")
@@ -611,6 +625,11 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_action_events_window_meaningful_completed
                 ON action_events(client_window_key, window_ended_at_ms DESC, event_id DESC)
                 WHERE window_meaningful = 1 AND window_started_at_ms IS NOT NULL AND window_ended_at_ms IS NOT NULL;
+
+            CREATE INDEX IF NOT EXISTS idx_action_events_chatgpt_check
+                ON action_events(principal_user_id, json_extract(ids_json, '$.status_runner_sha256'), window_ended_at_ms DESC)
+                WHERE operation='get_runtime_status' AND client_window_source='openai-session'
+                  AND json_valid(ids_json) AND status='success';
 
             CREATE INDEX IF NOT EXISTS idx_action_events_recent_peer
                 ON action_events(principal_correlation_kind, principal_correlation_id,
@@ -1007,7 +1026,7 @@ fn validate_supported_domain_schemas(conn: &Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn table_columns(conn: &Connection, table: &str) -> anyhow::Result<Vec<String>> {
+pub(crate) fn table_columns(conn: &Connection, table: &str) -> anyhow::Result<Vec<String>> {
     let mut stmt = conn.prepare(&format!("PRAGMA table_info({})", table))?;
     let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
     let mut cols = Vec::new();

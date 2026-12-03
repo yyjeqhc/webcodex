@@ -69,4 +69,5 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_Security",
     "Win32_System_Pipes",
     "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
 ] }

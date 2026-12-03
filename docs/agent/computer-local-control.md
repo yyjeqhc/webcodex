@@ -27,6 +27,14 @@ on up to sixteen connected displays without activation or pointer interception a
 requests Windows capture exclusion. Actual capture exclusion and full-screen
 appearance depend on the Windows compositor and capture provider.
 
+With the negotiated `computer_minimized_windows` Runner capability, Windows window discovery and owned Browser surface resolution include exactly identified
+minimized windows (`minimized: true`, not focused or active). Discovery is read-only.
+When authorized, explicit `activate_window` may restore that surface; re-observe
+after restoration before screenshot or native input. Minimized surfaces cannot be
+captured or used for UIA/keyboard input, and identity changes fail closed.
+The Server sends `include_minimized: true` only to supporting Runners; legacy requests retain the visible-only inventory and original receipt fields. Browser user handoff still requires a non-minimized surface. CDP can continue
+independently when native window interaction is unnecessary.
+
 ## Execution and recovery
 
 `webcodex-computer-control` owns the local gate and bounded management protocol;

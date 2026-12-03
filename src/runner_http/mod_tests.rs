@@ -1,7 +1,5 @@
 use super::*;
-use crate::runner_protocol::{
-    RunnerCapabilities, RunnerPollRequest, RunnerProjectSummary, RunnerRegisterRequest,
-};
+use crate::runner_protocol::{RunnerCapabilities, RunnerProjectSummary, RunnerRegisterRequest};
 use crate::runner_protocol::{
     RUNNER_ENVELOPE_MAX_BYTES, RUNNER_PROTOCOL_GENERATION_V2,
     RUNNER_PROTOCOL_GENERATION_V2_BASELINE_CAPABILITY_NAMES,
@@ -88,6 +86,7 @@ fn oauth_bridge_auth_context(hash: &str, scopes: Vec<&str>) -> crate::auth::Auth
 
 fn project_summary(id: &str, path: &str) -> RunnerProjectSummary {
     RunnerProjectSummary {
+        deferred_root_path: None,
         registration_incarnation: None,
         id: id.to_string(),
         name: Some(id.to_string()),

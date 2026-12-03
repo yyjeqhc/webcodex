@@ -181,7 +181,7 @@ pub struct RuntimeInfo {
     /// Same startup-snapshot semantics as [`Self::mcp_compact_schemas`].
     pub mcp_apps_enabled: bool,
     pub(crate) mcp_tool_exposure: crate::mcp::tool_exposure::ToolExposureConfig,
-    /// Effective MCP text-JSON compatibility projection captured at Runtime
+    /// Deployment-wide MCP text-JSON compatibility override captured at Runtime
     /// construction. Ordinary tool-result framing must not re-read ambient env.
     pub mcp_text_json_compat_enabled: bool,
 }
@@ -1688,8 +1688,8 @@ fn sanitized_policy_summary(policy: Option<&crate::runner_protocol::RunnerPolicy
     match policy {
         Some(p) => json!({
             "allow_raw_shell": p.allow_raw_shell,
-            "allow_cwd_anywhere": p.allow_cwd_anywhere,
-            "allowed_roots": p.allowed_roots,
+            "allow_cwd_anywhere": p.file_access.allow_cwd_anywhere,
+            "allowed_roots": p.file_access.allowed_roots,
             "max_timeout_secs": p.max_timeout_secs,
             "max_output_bytes": p.max_output_bytes,
         }),

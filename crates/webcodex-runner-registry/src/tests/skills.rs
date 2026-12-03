@@ -70,6 +70,30 @@ async fn skill_enqueue_requires_exact_instance_and_independent_runtime_managemen
         EnqueueRunnerSkillError::RunnerChanged { .. }
     ));
 
+    let metadata_error = registry
+        .enqueue_runner_skill_typed(
+            "skill-runner",
+            "instance-a",
+            RunnerSkillRequest::ResourceMetadata {
+                skill_id: "wc_skill_qqqqqqqqqqqqqqqqqqqqqg".to_string(),
+                expected_source: webcodex_core::runner_skill::RunnerSkillSource::Configured,
+                path: "scripts/check.py".to_string(),
+                expected_package_revision: None,
+                expected_definition_revision: "a".repeat(64),
+            },
+            Some(&auth),
+            "test".to_string(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        metadata_error,
+        EnqueueRunnerSkillError::UnsupportedCapability {
+            capability: "skill_resource_metadata",
+            ..
+        }
+    ));
+
     let management_error = registry
         .enqueue_runner_skill_typed(
             "skill-runner",

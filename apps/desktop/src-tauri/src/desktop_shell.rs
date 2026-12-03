@@ -10,6 +10,8 @@ use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_autostart::ManagerExt as _;
 
 pub const MAIN_WINDOW_LABEL: &str = "main";
+pub const FLOATING_MONITOR_WINDOW_LABEL: &str = "floating-monitor";
+static FLOATING_MONITOR_WINDOW_LOCK: Mutex<()> = Mutex::new(());
 pub const NAVIGATE_EVENT: &str = "desktop:navigate";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -242,6 +244,52 @@ pub fn hide_main_window(app: &AppHandle) -> DesktopResult<()> {
     })?;
     window.hide().map_err(window_error)?;
     sync_dock_icon(app);
+    Ok(())
+}
+
+pub async fn show_floating_monitor(app: AppHandle) -> DesktopResult<()> {
+    let (completion, completed) = tokio::sync::oneshot::channel();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = FLOATING_MONITOR_WINDOW_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let result = match app.get_webview_window(FLOATING_MONITOR_WINDOW_LABEL) {
+            Some(window) => Ok(window),
+            None => tauri::WebviewWindowBuilder::new(
+                &app,
+                FLOATING_MONITOR_WINDOW_LABEL,
+                tauri::WebviewUrl::App("index.html".into()),
+            )
+            .title("WebCodex Monitor")
+            .inner_size(420.0, 580.0)
+            .min_inner_size(340.0, 420.0)
+            .resizable(true)
+            .always_on_top(true)
+            .visible(false)
+            .center()
+            .build()
+            .map_err(window_error),
+        };
+        if let Err(error) = app.run_on_main_thread(move || {
+            let result = result.and_then(|window| show_existing(&window));
+            let _ = completion.send(result);
+        }) {
+            report_window_error(&window_error(error));
+        }
+    });
+    completed.await.map_err(|_| {
+        DesktopError::new(
+            "desktop_window_unavailable",
+            "The floating WebCodex monitor could not be opened",
+            "Close the monitor and try again.",
+        )
+    })?
+}
+
+pub fn hide_floating_monitor(app: &AppHandle) -> DesktopResult<()> {
+    if let Some(window) = app.get_webview_window(FLOATING_MONITOR_WINDOW_LABEL) {
+        window.hide().map_err(window_error)?;
+    }
     Ok(())
 }
 

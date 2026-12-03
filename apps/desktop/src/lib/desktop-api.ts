@@ -18,6 +18,9 @@ import type { CloudflareConnectionRequest, CloudflareConnectionStatus, Cloudflar
 import type { CodingAgentRequest, SshRegisterRequest, SshResourcesSnapshot, SshMutationResult, RunnerCapabilityAuthorizationSnapshot } from "../models/runner-capabilities";
 
 export const desktopApi = {
+  showMainWindow: () => invoke<void>("desktop_shell_show_main_window"),
+  showFloatingMonitor: () => invoke<void>("desktop_shell_show_floating_monitor"),
+  hideFloatingMonitor: () => invoke<void>("desktop_shell_hide_floating_monitor"),
   shellRestoreOnly: () => invoke<boolean>("desktop_shell_restore_only"),
   shellBootstrapComplete: () => invoke<void>("desktop_shell_bootstrap_complete"),
   readDesktopNavigation: () => invoke<unknown>("read_desktop_navigation"),

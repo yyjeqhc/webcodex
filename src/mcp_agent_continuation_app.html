@@ -217,17 +217,30 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
   let availableDisplayModes = [];
   let displayRequestPending = false;
   let displayContextRevision = 0;
+  let displayCapabilitiesKnown = false;
   function renderDisplayControls() {
     const button = el("display-mode");
-    const target = displayMode === "pip" ? "inline" : "pip";
-    button.hidden = !availableDisplayModes.includes(target);
+    const target = displayMode === "inline"
+      ? (availableDisplayModes.includes("pip") ? "pip"
+        : availableDisplayModes.includes("fullscreen") ? "fullscreen" : null)
+      : "inline";
+    button.hidden = !target || !availableDisplayModes.includes(target);
     button.disabled = displayRequestPending;
-    button.textContent = target === "pip" ? "Float window" : "Return inline";
+    button.textContent = target === "pip" ? "Float window"
+      : target === "fullscreen" ? "Expand monitor" : "Return inline";
   }
   function applyDisplayContext(context) {
     if (!context || typeof context !== "object") return;
     if (Array.isArray(context.availableDisplayModes)) {
-      availableDisplayModes = context.availableDisplayModes.filter(mode => mode === "inline" || mode === "pip");
+      availableDisplayModes = context.availableDisplayModes.filter(mode =>
+        mode === "inline" || mode === "fullscreen" || mode === "pip");
+      displayCapabilitiesKnown = true;
+      if (!availableDisplayModes.includes("pip") && availableDisplayModes.includes("fullscreen")
+        && displayMode === "inline" && !displayRequestPending) {
+        el("display-status").textContent = "This Host does not offer floating PiP · fullscreen fallback available";
+      } else if (availableDisplayModes.includes("pip")) {
+        el("display-status").textContent = "";
+      }
     }
     if (context.displayMode === "inline" || context.displayMode === "pip" || context.displayMode === "fullscreen") {
       displayMode = context.displayMode;
@@ -244,8 +257,18 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
       const result = await request("ui/request-display-mode", { mode });
       if (tornDown) return;
       // A newer Host context notification takes precedence over a late reply.
-      if (revision === displayContextRevision) applyDisplayContext({ displayMode: result?.mode });
-      el("display-status").textContent = displayMode === mode ? "" : "Display mode not granted";
+      if (revision === displayContextRevision) {
+        applyDisplayContext({ displayMode: result?.mode });
+        if (displayMode === mode) {
+          el("display-status").textContent = "";
+        } else if (mode === "pip" && displayMode === "fullscreen") {
+          el("display-status").textContent = "PiP was not granted · opened fullscreen instead";
+        } else if (mode === "pip") {
+          el("display-status").textContent = "PiP is unavailable in this Host · staying inline";
+        } else {
+          el("display-status").textContent = "Fullscreen was not granted · staying inline";
+        }
+      }
     } catch (_) {
       if (!tornDown) el("display-status").textContent = "Display mode unavailable · connection unchanged";
     } finally {
@@ -253,7 +276,13 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
       if (!tornDown) renderDisplayControls();
     }
   }
-  el("display-mode").onclick = () => void requestDisplayMode(displayMode === "pip" ? "inline" : "pip");
+  el("display-mode").onclick = () => {
+    const target = displayMode === "inline"
+      ? (availableDisplayModes.includes("pip") ? "pip"
+        : availableDisplayModes.includes("fullscreen") ? "fullscreen" : null)
+      : "inline";
+    if (target) void requestDisplayMode(target);
+  };
   renderDisplayControls();
 
   function nextAppCallId() {
@@ -1303,8 +1332,8 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
 
   request("ui/initialize", {
     protocolVersion: APP_PROTOCOL,
-    appInfo: { name: "webcodex-agent-continuation-app", title: "WebCodex Agent Continuation", version: "34.0.0" },
-    appCapabilities: { availableDisplayModes: ["inline", "pip"] },
+    appInfo: { name: "webcodex-agent-continuation-app", title: "WebCodex Agent Continuation", version: "35.0.0" },
+    appCapabilities: { availableDisplayModes: ["inline", "fullscreen", "pip"] },
   }).then(result => {
     if (tornDown) return;
     hostMessageRoute = selectHostMessageRoute(result);
@@ -1319,9 +1348,13 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
     notify("ui/notifications/initialized", {});
     void maybeStartBinding();
     applyDisplayContext(result?.hostContext);
-    // One initial attempt only. Respect Host refusal and user dismissal;
-    // subsequent display changes require the explicit button.
-    if (displayMode === "inline" && availableDisplayModes.includes("pip")) void requestDisplayMode("pip");
+    // Display-mode requests require an explicit user action. The Host is
+    // authoritative: ChatGPT currently grants fullscreen/inline, while
+    // other hosts may additionally grant the true floating PiP surface.
+    if (displayCapabilitiesKnown && !availableDisplayModes.includes("pip")
+      && availableDisplayModes.includes("fullscreen") && displayMode === "inline") {
+      el("display-status").textContent = "This Host does not offer floating PiP · fullscreen fallback available";
+    }
   })
     .catch(() => { if (!tornDown) el("status").textContent = "Connection unavailable"; });
 })();

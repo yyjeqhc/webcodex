@@ -15,14 +15,17 @@ Goal Plan 和 Runtime Console 将**续接条件**与 Host 派发、新回合证�
 
 ## 消息级载体
 
-Agent continuation v32 将 View 视为可替换的消息级载体，而非永久在线的会话 Host。
+Agent continuation v33 将 View 视为可替换的消息级载体，而非永久在线的会话 Host。
 离开视口本身不撤销权限；重新进入视口、页面恢复运行时立即核对精确状态。
 浏览器冻结与 BFCache 暂停分别限制新派发。卸载只解除确切 View 的绑定，
 持久化 Wake 仍由 Server 持有。
 
-Goal 原子 Handoff 成功后停止使用前任 Attempt；通过 `list_agent_identities(agent_id)`
-读取确切控制者，使用其当前 `agent_continuation_ref` 直接展示一次新卡片，再正常结束回合。
+Goal 原子 Handoff 成功后停止使用前任 Attempt；直接使用返回的
+`agent_continuation_ref` 在最新消息中展示一次新卡片，再正常结束回合。
+仅旧版 Server 未返回此字段时，先通过 `list_agent_identities(agent_id)` 读取确切控制者。
+显式 null 表示当前没有可用展示引用，不改变已提交的 Handoff。
 新挂载的卡片可在同一已授权 Window 内绑定同一个当前 Endpoint。
+旧 View 收到权威 `view_superseded` 成功观察后永久停止轮询，不解绑新载体，也不续租旧载体。
 不得仅为刷新 View 而轮换 Endpoint；缺少当前引用、不能展示或绑定被拒绝均是阻塞，
 而非恢复证明。派发结果未知时不得自动重发。
 

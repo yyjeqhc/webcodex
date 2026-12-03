@@ -10,7 +10,7 @@ fn bundled_app_registry_has_unique_exact_identities_and_stable_discovery() {
         "ui://webcodex/workbench/v9",
         "ui://webcodex/work-result/v39",
         "ui://webcodex/goal-plan/v13",
-        "ui://webcodex/agent-continuation/v32",
+        "ui://webcodex/agent-continuation/v33",
         "ui://webcodex/job-terminal-continuation/v4",
         "ui://webcodex/docx/v2",
     ];
@@ -91,6 +91,7 @@ fn bundled_app_registry_has_unique_exact_identities_and_stable_discovery() {
         "ui://webcodex/agent-continuation/v28",
         "ui://webcodex/agent-continuation/v29",
         "ui://webcodex/agent-continuation/v30",
+        "ui://webcodex/agent-continuation/v32",
         "ui://webcodex/job-terminal-continuation/v3",
         "ui://webcodex/job-terminal-continuation/v1",
         "ui://webcodex/job-terminal-continuation/v2",

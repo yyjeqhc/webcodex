@@ -788,7 +788,21 @@ impl ToolRuntime {
                 if let Some(controller) = self.agent_continuations.as_ref() {
                     controller.schedule_agent(&reference.assignee_agent_id);
                 }
-                serialized_goal_success(result)
+                // Presentation is intentionally outside the committed handoff:
+                // an unavailable carrier must not undo or retry that transition.
+                let presentation_ref = if auth.has_scope(SCOPE_COMMUNICATION_READ)
+                    && result.goal.summary.lifecycle == GoalLifecycle::Active
+                    && result.goal.controller_agent_id.as_deref() == Some(reference.assignee_agent_id.as_str())
+                {
+                    self.current_agent_continuation_ref(&principal, &reference.assignee_agent_id, None)
+                } else {
+                    None
+                };
+                let mut output = serialized_goal_success(result);
+                if output.success {
+                    output.output["agent_continuation_ref"] = json!(presentation_ref);
+                }
+                output
             }
             Err(error) => goal_error(error, RecoveryKind::Reconcile),
         }

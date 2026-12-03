@@ -123,6 +123,7 @@ pub(crate) struct McpAppHostBindingObservation {
 pub(crate) enum McpAppBindingState {
     Bound(McpAppHostBindingObservation),
     RestartRecovery,
+    SupersededView,
 }
 
 fn validate_mcp_app_binding_id(binding_id: &str) -> Result<(), CommunicationStoreError> {
@@ -667,6 +668,17 @@ impl AgentContinuationController {
                                     .map(|claim| claim.attempt.attempt_id.clone()),
                                 dispatch_phase: *dispatch_phase,
                             })
+                        }
+                        EndpointContinuationCarrier::McpApp {
+                            binding_id: current_binding_id,
+                            client_window_key: Some(current_window_key),
+                            ..
+                        } if current_binding_id != binding_id
+                            && client_window_key == Some(current_window_key.as_str()) =>
+                        {
+                            // A new message-scoped View in this authorized
+                            // Window owns the carrier. Do not renew the old one.
+                            return Ok(McpAppBindingState::SupersededView);
                         }
                         _ => return Err(stale_host_binding()),
                     }

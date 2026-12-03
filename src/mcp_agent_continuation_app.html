@@ -720,6 +720,14 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
     if (!selector) return null;
     const response = await callTool("get_agent_continuation_state", exactArgsFor(selector, { binding_id: bindingId }));
     if (tornDown || !snapshotIsCurrent(selector)) return null;
+    if (toolCallSucceeded(response) && outputOf(response)?.view_superseded === true) {
+      // This exact old View has been fenced by a newer same-Window card.
+      // Retire it permanently; even reentry must not reclaim the carrier.
+      teardown(false);
+      el("binding").textContent = "Superseded";
+      el("status").textContent = "Continuation moved to a newer card.";
+      return null;
+    }
     const projection = projectionOf(response);
     if (!toolCallSucceeded(response) || !projection || !acceptIdentity(projection)) {
       const structured = structuredOf(response);
@@ -1142,10 +1150,10 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
     });
   }
 
-  function teardown() {
+  function teardown(unbind = true) {
     timing("teardown");
     if (tornDown) return;
-    bestEffortUnbind();
+    if (unbind) bestEffortUnbind();
     tornDown = true;
     if (timer !== null) clearTimeout(timer);
     timer = null;
@@ -1244,7 +1252,7 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
 
   request("ui/initialize", {
     protocolVersion: APP_PROTOCOL,
-    appInfo: { name: "webcodex-agent-continuation-app", title: "WebCodex Agent Continuation", version: "32.0.0" },
+    appInfo: { name: "webcodex-agent-continuation-app", title: "WebCodex Agent Continuation", version: "33.0.0" },
     appCapabilities: {},
   }).then(result => {
     if (tornDown) return;

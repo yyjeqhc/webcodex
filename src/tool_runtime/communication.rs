@@ -603,8 +603,18 @@ impl ToolRuntime {
         if agent.active_endpoint_count != 1 || agent.current_controller_generation < 1 {
             return None;
         }
+        self.current_agent_continuation_ref(principal, &agent.agent_id, Some(agent.current_controller_generation))
+    }
+
+    /// Read the exact current live carrier; a ref is a presentation selector, not authority.
+    pub(super) fn current_agent_continuation_ref(
+        &self,
+        principal: &CommunicationPrincipal,
+        agent_id: &str,
+        expected_generation: Option<i64>,
+    ) -> Option<String> {
         let db = self.communication_db.as_ref()?;
-        let live = match db.current_live_continuation_endpoint(principal, &agent.agent_id) {
+        let live = match db.current_live_continuation_endpoint(principal, agent_id) {
             Ok(live) => live,
             Err(error) => {
                 tracing::warn!(
@@ -615,10 +625,10 @@ impl ToolRuntime {
             }
         };
         let (endpoint_id, generation) = live?;
-        if generation != agent.current_controller_generation {
+        if expected_generation.is_some_and(|expected| generation != expected) {
             return None;
         }
-        self.issue_agent_continuation_ref(principal, &agent.agent_id, &endpoint_id, generation)
+        self.issue_agent_continuation_ref(principal, agent_id, &endpoint_id, generation)
     }
 
     fn resolve_agent_continuation_selector(
@@ -1040,6 +1050,11 @@ impl ToolRuntime {
             crate::agent_wake::McpAppBindingState::Bound(observation) => (Some(observation), None),
             crate::agent_wake::McpAppBindingState::RestartRecovery => {
                 (None, Some("host_binding_missing_in_process"))
+            }
+            crate::agent_wake::McpAppBindingState::SupersededView => {
+                // Successful, bounded observation: Hosts may erase business
+                // error payloads. No new binding, heartbeat or dispatch.
+                return ToolResult::ok(json!({"view_superseded": true}));
             }
         };
         let bootstrap = match db.bootstrap_agent_conversation(

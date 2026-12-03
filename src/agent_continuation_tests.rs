@@ -1366,6 +1366,44 @@ fn mcp_app_restart_recovery_fingerprint_fences_replaced_and_unbound_views() {
 }
 
 #[test]
+fn newer_same_window_card_retires_old_view_without_rotating_endpoint() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = Arc::new(Database::open(&temp.path().join("card-refresh.db")).unwrap());
+    let runtime = runtime_with_db(db.clone());
+    let agent = create_agent(&runtime, "card-refresh-agent", "Card Refresh Agent",
+        "card refresh", "card-refresh-label", "card-refresh-create");
+    let (endpoint, generation) = attach(&runtime, &agent, "card-refresh-endpoint");
+    let window = crate::client_window::ClientWindow::for_test("card-refresh-window");
+    let foreign = crate::client_window::ClientWindow::for_test("card-refresh-other");
+    let mut previous: Option<String> = None;
+    // New message Views replace the same generation; old Views never renew it.
+    for binding in ["wc_host_binding_qqqqqqqqqqqqqqqqqqqqqg",
+                    "wc_host_binding_EREREREREREREREREREREQ",
+                    "wc_host_binding_mZmZmZmZmZmZmZmZmZmZmQ"] {
+        let fresh = runtime.agent_continuation_bind_for_window(None, Some(&window),
+            agent.clone(), endpoint.clone(), generation, binding.into());
+        assert!(fresh.success, "{:?}", fresh.output);
+        if let Some(old) = previous {
+            let retired = runtime.agent_continuation_state_for_window(None, Some(&window),
+                agent.clone(), endpoint.clone(), generation, old.clone());
+            assert!(retired.success, "{:?}", retired.output);
+            assert_eq!(retired.output, serde_json::json!({"view_superseded": true}));
+            let denied = runtime.agent_continuation_state_for_window(None, Some(&foreign),
+                agent.clone(), endpoint.clone(), generation, old.clone());
+            assert!(!denied.success);
+            let _ = runtime.agent_continuation_unbind_for_window(None, Some(&window),
+                agent.clone(), endpoint.clone(), generation, old);
+        }
+        let live = runtime.agent_continuation_state_for_window(None, Some(&window),
+            agent.clone(), endpoint.clone(), generation, binding.into());
+        assert!(live.success, "{:?}", live.output);
+        assert_eq!(live.output["agent_continuation"]["host_binding"]["bound"], true);
+        assert_eq!(live.output["agent_continuation"]["controller_generation"], generation);
+        previous = Some(binding.into());
+    }
+}
+
+#[test]
 fn mcp_app_restart_refresh_recovers_only_same_client_window_without_attachment_shortcut() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("restart-refresh-window.db");

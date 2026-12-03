@@ -279,10 +279,17 @@ pub fn output_schema_for_tool(name: &str) -> Option<Value> {
         "prepare_goal_workflow"
         | "create_goal"
         | "update_goal"
-        | "checkpoint_goal"
         | "revise_goal_plan"
         | "associate_goal_agent_task"
         | "associate_goal_workflow_session" => goal_mutation_schema(),
+        "checkpoint_goal" => {
+            let mut schema = goal_mutation_schema();
+            schema["properties"]["output"]["properties"]["agent_continuation_ref"] = json!({
+                "anyOf": [{"type": "string", "pattern": "^~ac[1-9][0-9]{0,18}$"}, {"type": "null"}],
+                "description": "Only after successful atomic handoff: current live controller presentation selector, or null if unavailable. Present it directly once in a new message-scoped card, then finalize. Not a binding, readiness or execution grant."
+            });
+            schema
+        }
         "get_goal" => wrapped_output_schema(vec![("goal", goal_detail_schema())]),
         "present_goal_plan" | "sync_goal_plan" => {
             wrapped_output_schema(vec![("goal_plan", goal_plan_schema())])

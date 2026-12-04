@@ -7,6 +7,18 @@ use serde_json::{json, Value};
 use webcodex_core::workflow_session_contract as sessions;
 
 #[test]
+fn continuation_tool_guidance_reuses_one_card_across_wakes() {
+    let specs = registered_tool_specs();
+    let presenter = spec_named(&specs, "present_agent_continuation");
+    assert!(presenter.description.contains("one persistent View"));
+    assert!(presenter.description.contains("Do NOT call it after each Wake"));
+
+    let checkpoint = spec_named(&specs, "checkpoint_goal");
+    assert!(checkpoint.description.contains("reuse the existing Agent Continuation card"));
+    assert!(checkpoint.description.contains("do not call present_agent_continuation per Wake"));
+}
+
+#[test]
 fn from_tool_name_parses_unit_tools_without_arguments() {
     for name in [
         "list_tools",

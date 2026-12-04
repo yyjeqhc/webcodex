@@ -3340,13 +3340,18 @@ fn endpoint_continuation_start_is_endpoint_independent_replay_safe_and_payload_f
         "checkpoint_goal(handoff_attempt_ref=attempt_ref from read_agent_task)",
         "Require successful atomic handoff",
         "No final reply instead of handoff",
-        "After handoff, present_agent_continuation(agent_continuation_ref from result) once directly as latest card, then final reply",
-        "Older server missing field: list_agent_identities(agent_id)",
-        "never rotate blindly",
+        "reuse the existing Agent Continuation card for later Wakes",
+        "never present per Wake",
+        "Present only for initial setup or when no live View exists",
+        "use current ref",
+        "Never rotate blindly",
         "heartbeat_agent_task_attempt",
         "active-turn proof",
     ] {
-        assert!(hint.contains(required_semantic));
+        assert!(
+            hint.contains(required_semantic),
+            "missing required continuation semantic: {required_semantic}"
+        );
     }
     for removed_prose in [
         "First call heartbeat_agent_task_attempt",

@@ -100,7 +100,7 @@ pub(super) static BUILTIN_MCP_APPS: &[BundledMcpApp] = &[
     BundledMcpApp {
         listing: Some(AppListing {
             name: "WebCodex Agent Continuation",
-            description: "Sparse Host controller for one explicit Durable Agent Endpoint generation. The View is a process-local carrier only: SQLite Wake/Wake Delivery Attempt remains authoritative, and Host dispatch is considered actually resumed only after exact consume_agent_wake.",
+            description: "Sparse Host controller for one explicit Durable Agent Endpoint generation and one persistent View per Host Window. Reuse the mounted View across all Wakes; it polls durable state and is not recreated per Wake. SQLite Wake/Wake Delivery Attempt remains authoritative, and Host dispatch is considered actually resumed only after exact consume_agent_wake.",
         }),
         // Registry membership is not model visibility or App-tool admission.
         tools: &["present_agent_continuation", "wait_for_agent_events"],

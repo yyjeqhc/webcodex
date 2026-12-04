@@ -217,7 +217,8 @@ fn goal_plan_schema() -> Value {
             "agent_task_count": {"type": "integer", "minimum": 0, "maximum": 64, "description": "Count of explicit AgentTask correlations; no target-domain state or authority is projected."},
             "workflow_session_count": {"type": "integer", "minimum": 0, "maximum": 64, "description": "Count of explicit Workflow Session correlations; no Session ledger, Project state, or authority is projected."},
             "activity": goal_activity_schema(),
-            "continuity": goal_continuity_schema()
+            "continuity": goal_continuity_schema(),
+            "execution_progress": {"type": "string", "enum": ["awaiting_host", "wake_unconsumed", "attempt_expired", "consumed_attempt_expired", "awaiting_evidence", "no_observed_start", "recent_execution_evidence", "no_recent_execution_evidence", "checkpoint_overdue", "evidence_coverage_unknown", "active_project_jobs"], "description": "Optional, independently authorized diagnostic observation of one Task Endpoint Attempt. Correlated activity is not proof of productive work or recovery authority."}
         },
         "required": [
             "version", "goal_id", "title", "total_step_count", "completed_step_count", "current_step_id", "steps", "progress_summary", "checkpoint_at_unix_ms", "controller_agent_id", "lifecycle", "revision",
@@ -278,10 +279,17 @@ pub fn output_schema_for_tool(name: &str) -> Option<Value> {
         "prepare_goal_workflow"
         | "create_goal"
         | "update_goal"
-        | "checkpoint_goal"
         | "revise_goal_plan"
         | "associate_goal_agent_task"
         | "associate_goal_workflow_session" => goal_mutation_schema(),
+        "checkpoint_goal" => {
+            let mut schema = goal_mutation_schema();
+            schema["properties"]["output"]["properties"]["agent_continuation_ref"] = json!({
+                "anyOf": [{"type": "string", "pattern": "^~ac[1-9][0-9]{0,18}$"}, {"type": "null"}],
+                "description": "Only after successful atomic handoff: current live controller presentation selector, or null if unavailable. Present it directly once in a new message-scoped card, then finalize. Not a binding, readiness or execution grant."
+            });
+            schema
+        }
         "get_goal" => wrapped_output_schema(vec![("goal", goal_detail_schema())]),
         "present_goal_plan" | "sync_goal_plan" => {
             wrapped_output_schema(vec![("goal_plan", goal_plan_schema())])

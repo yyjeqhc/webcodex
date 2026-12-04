@@ -190,7 +190,9 @@ fn prepared_endpoint_takeover_fixture(
         .unwrap()
         .unwrap();
     assert_eq!(claim.wake.wake_id, execution.execution.wake_id);
-    db.prepare_agent_wake_dispatch(
+    assert_eq!(attempt_lease_expires_at(db, &started.attempt.attempt_id),
+        pre_dispatch_lease_expires_at_unix_ms, "claim alone does not extend the short lease");
+    db.prepare_agent_wake_dispatch_at(
         owner,
         &assignee,
         &endpoint.endpoint_id,
@@ -199,12 +201,13 @@ fn prepared_endpoint_takeover_fixture(
         &claim.attempt.attempt_id,
         &claim.claim_fence,
         &claim.consume_token,
+        started_at + 2,
     )
     .unwrap();
     assert_eq!(
         attempt_lease_expires_at(db, &started.attempt.attempt_id),
-        pre_dispatch_lease_expires_at_unix_ms,
-        "claim and prepare do not extend the short pre-dispatch lease"
+        started_at + 2 + AGENT_TASK_ENDPOINT_DISPATCH_GRACE_MS,
+        "Prepared must reserve scheduling grace before calling the Host"
     );
     let task_attempt_controller_generation = db
         .read_agent_task(owner, &task_id)
@@ -251,7 +254,7 @@ fn dispatched_endpoint_takeover_fixture(
     assert_eq!(
         attempt_lease_expires_at(db, &fixture.task_attempt_id),
         fixture.dispatch_grace_expires_at_unix_ms,
-        "first durable Host dispatch outcome establishes only the bounded scheduling grace"
+        "Host ACK preserves the already established Prepared scheduling grace"
     );
     fixture
 }
@@ -3333,10 +3336,22 @@ fn endpoint_continuation_start_is_endpoint_independent_replay_safe_and_payload_f
         "still current",
         "same assignee/fence/generation",
         "complete_agent_task_attempt",
+        "before final reply MUST",
+        "checkpoint_goal(handoff_attempt_ref=attempt_ref from read_agent_task)",
+        "Require successful atomic handoff",
+        "No final reply instead of handoff",
+        "reuse the existing Agent Continuation card for later Wakes",
+        "never present per Wake",
+        "Present only for initial setup or when no live View exists",
+        "use current ref",
+        "Never rotate blindly",
         "heartbeat_agent_task_attempt",
         "active-turn proof",
     ] {
-        assert!(hint.contains(required_semantic));
+        assert!(
+            hint.contains(required_semantic),
+            "missing required continuation semantic: {required_semantic}"
+        );
     }
     for removed_prose in [
         "First call heartbeat_agent_task_attempt",
@@ -3351,7 +3366,7 @@ fn endpoint_continuation_start_is_endpoint_independent_replay_safe_and_payload_f
         );
     }
     assert!(
-        hint.chars().count() <= 1_024,
+        hint.chars().count() <= 1_280,
         "Task resume hint too long: {}",
         hint.chars().count()
     );
@@ -3379,7 +3394,7 @@ fn endpoint_dispatch_outcomes_grant_bounded_one_shot_scheduling_grace() {
         accepted_at,
     )
     .unwrap();
-    let accepted_grace = accepted_at + AGENT_TASK_ENDPOINT_DISPATCH_GRACE_MS;
+    let accepted_grace = accepted.dispatch_grace_expires_at_unix_ms;
     assert_eq!(
         attempt_lease_expires_at(&db, &accepted.task_attempt_id),
         accepted_grace,
@@ -3416,7 +3431,7 @@ fn endpoint_dispatch_outcomes_grant_bounded_one_shot_scheduling_grace() {
         unknown_at,
     )
     .unwrap();
-    let unknown_grace = unknown_at + AGENT_TASK_ENDPOINT_DISPATCH_GRACE_MS;
+    let unknown_grace = unknown.dispatch_grace_expires_at_unix_ms;
     assert_eq!(
         attempt_lease_expires_at(&db, &unknown.task_attempt_id),
         unknown_grace,
@@ -3469,7 +3484,7 @@ fn prepared_task_wake_host_binding_loss_gets_one_shot_dispatch_grace() {
             &fixture.endpoint_id,
             fixture.endpoint_controller_generation,
             recovery_at,
-            false,
+            EndpointLossKind::BindingLost,
         )
         .unwrap();
         transaction.commit().unwrap();
@@ -3478,7 +3493,7 @@ fn prepared_task_wake_host_binding_loss_gets_one_shot_dispatch_grace() {
         db.agent_wake(&fixture.wake_id).unwrap().unwrap().state,
         AgentWakeState::DeliveryUnknown
     );
-    let grace_expiry = recovery_at + AGENT_TASK_ENDPOINT_DISPATCH_GRACE_MS;
+    let grace_expiry = fixture.dispatch_grace_expires_at_unix_ms;
     assert_eq!(
         attempt_lease_expires_at(&db, &fixture.task_attempt_id),
         grace_expiry,
@@ -3504,7 +3519,7 @@ fn prepared_task_wake_host_binding_loss_gets_one_shot_dispatch_grace() {
             &fixture.endpoint_id,
             fixture.endpoint_controller_generation,
             recovery_at + 60_000,
-            false,
+            EndpointLossKind::BindingLost,
         )
         .unwrap();
         transaction.commit().unwrap();
@@ -3550,7 +3565,7 @@ fn server_takeover_preserves_prepared_task_dispatch_uncertainty_with_bounded_gra
         db.agent_wake(&fixture.wake_id).unwrap().unwrap().state,
         AgentWakeState::DeliveryUnknown
     );
-    let grace_expiry = recovery_at + AGENT_TASK_ENDPOINT_DISPATCH_GRACE_MS;
+    let grace_expiry = fixture.dispatch_grace_expires_at_unix_ms;
     assert_eq!(
         attempt_lease_expires_at(&db, &fixture.task_attempt_id),
         grace_expiry,
@@ -3600,7 +3615,7 @@ fn endpoint_dispatch_grace_fails_closed_for_expired_or_wrong_exact_binding() {
     let owner = principal('8');
     let started_at = wall_now_ms();
     let fixture = prepared_endpoint_takeover_fixture(&db, &owner, "dispatch-fence", started_at);
-    let pre_dispatch_lease = fixture.pre_dispatch_lease_expires_at_unix_ms;
+    let pre_dispatch_lease = fixture.dispatch_grace_expires_at_unix_ms;
 
     for (endpoint_id, generation, wake_id) in [
         (
@@ -3700,6 +3715,379 @@ fn endpoint_dispatch_grace_expiry_requires_explicit_new_attempt() {
         grace_expiry + 1,
     );
     assert_eq!(successor.attempt.attempt_number, 2);
+}
+
+#[test]
+fn final_goal_checkpoint_atomically_yields_and_replays_after_reopen() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("goal-final-checkpoint.db");
+    let db = Database::open(&path).unwrap();
+    let owner = principal('3');
+    let fixture = dispatched_endpoint_takeover_fixture(&db, &owner, "final-checkpoint", wall_now_ms());
+    let goal = db.create_goal(&owner, NewGoal {
+        title: "Continue Goal".into(), objective: "Resume after checkpoint".into(),
+        controller_agent_id: Some(fixture.assignee.clone()),
+        completion_conditions: vec![], steps: vec![],
+        idempotency_key: "final-goal".into(),
+    }).unwrap().goal.summary.goal_id;
+    let linked = db.associate_goal_agent_task(&owner, &goal, &fixture.task_id, "final-link").unwrap();
+    let revision = linked.goal.summary.revision;
+    let reference = db.get_or_create_agent_task_attempt_reference(&owner, &fixture.task_id,
+        &fixture.task_attempt_id, &fixture.assignee, &fixture.task_attempt_fence,
+        fixture.task_attempt_controller_generation, wall_now_ms()).unwrap();
+    let checkpoint = crate::GoalCheckpoint { completed_step_ids: vec![], current_step_id: None,
+        summary: "Durable recovery point".into() };
+    let close = |db: &Database, rev, key| db.checkpoint_goal_and_handoff(
+        &owner, &goal, rev, checkpoint.clone(), key, &reference, true);
+
+    // A delivered but not consumed Wake cannot yield.
+    assert_eq!(close(&db, revision, "close").unwrap_err().code(), "agent_task_handoff_not_consumed");
+    assert_eq!(db.read_goal(&owner, &goal).unwrap().summary.revision, revision);
+    db.consume_agent_wake(&owner, &fixture.assignee, &fixture.endpoint_id,
+        fixture.endpoint_controller_generation, &fixture.wake_id, &fixture.consume_token).unwrap();
+    // A controller cannot yield separately and bypass the mandatory atomic
+    // checkpoint, even with a valid consumed Attempt and live fence.
+    let bypass = db.handoff_agent_task_endpoint_continuation(
+        &owner, &fixture.task_id, &fixture.task_attempt_id, &fixture.assignee,
+        &fixture.task_attempt_fence, fixture.task_attempt_controller_generation,
+    ).unwrap_err();
+    assert_eq!(bypass.code(), "goal_handoff_checkpoint_required");
+    assert_eq!(db.read_goal(&owner, &goal).unwrap().summary.revision, revision);
+    assert_eq!(db.read_agent_task(&owner, &fixture.task_id).unwrap().summary.latest_attempt.unwrap().attempt_id,
+        fixture.task_attempt_id);
+    assert_eq!(db.conn_for_tests().query_row("SELECT count(*) FROM wc_agent_task_attempts WHERE task_id=?1",
+        [&fixture.task_id], |r| r.get::<_, i64>(0)).unwrap(), 1);
+    let foreign_goal = db.create_goal(&owner, NewGoal {
+        title: "Unrelated".into(), objective: "Not this task".into(),
+        controller_agent_id: Some(fixture.assignee.clone()), completion_conditions: vec![], steps: vec![],
+        idempotency_key: "unrelated-final-goal".into(),
+    }).unwrap().goal;
+    assert_eq!(db.checkpoint_goal_and_handoff(&owner, &foreign_goal.summary.goal_id,
+        foreign_goal.summary.revision, checkpoint.clone(), "foreign-close", &reference, true)
+        .unwrap_err().code(), "goal_handoff_mismatch");
+    assert_eq!(close(&db, revision + 1, "wrong-revision").unwrap_err().code(), "goal_revision_changed");
+
+    assert_eq!(db.checkpoint_goal_and_handoff(&owner, &goal, revision,
+        checkpoint.clone(), "busy-close", &reference, false).unwrap_err().code(), "goal_handoff_jobs_active");
+    assert_eq!(db.read_goal(&owner, &goal).unwrap().summary.revision, revision);
+    // A failure AFTER successor insertion must roll back both the checkpoint
+    // and successor, including the predecessor fence and keyed replay row.
+    db.conn_for_tests().execute_batch("CREATE TRIGGER reject_goal_checkpoint BEFORE UPDATE OF plan_json ON wc_goals
+        BEGIN SELECT RAISE(ABORT, 'injected checkpoint commit failure'); END;").unwrap();
+    assert!(close(&db, revision, "close").is_err());
+    assert_eq!(db.read_goal(&owner, &goal).unwrap().summary.revision, revision);
+    assert_eq!(db.read_agent_task(&owner, &fixture.task_id).unwrap().summary.latest_attempt.unwrap().attempt_id,
+        fixture.task_attempt_id);
+    assert_eq!(db.conn_for_tests().query_row("SELECT count(*) FROM wc_agent_task_attempts WHERE task_id=?1",
+        [&fixture.task_id], |r| r.get::<_, i64>(0)).unwrap(), 1);
+    db.conn_for_tests().execute_batch("DROP TRIGGER reject_goal_checkpoint").unwrap();
+
+    // Ordinary progress remains ordinary; the final checkpoint is the one
+    // intentional yield. Both use the existing Goal revision contract.
+    let ordinary = db.checkpoint_goal(&owner, &goal, revision, checkpoint.clone(), "progress").unwrap();
+    let revision = ordinary.goal.summary.revision;
+    assert_eq!(db.read_agent_task(&owner, &fixture.task_id).unwrap().summary.latest_attempt.unwrap().attempt_id,
+        fixture.task_attempt_id);
+    let final_checkpoint = close(&db, revision, "close").unwrap();
+    assert_eq!(final_checkpoint.goal.summary.revision, revision + 1);
+    let successor = db.read_agent_task(&owner, &fixture.task_id).unwrap().summary.latest_attempt.unwrap();
+    assert_eq!(successor.attempt_number, 2);
+    assert_ne!(successor.attempt_id, fixture.task_attempt_id);
+    let next = db.execution_progress_page(wall_now_ms(), None).unwrap().observations
+        .into_iter().find(|o| o.goal_id == goal).unwrap();
+    assert_eq!(next.attempt_id, successor.attempt_id);
+    assert_eq!(next.state, crate::ExecutionProgressState::AwaitingHost);
+    assert_eq!(db.agent_wake(&fixture.wake_id).unwrap().unwrap().state, AgentWakeState::Consumed);
+    drop(db);
+    let db = Database::open(&path).unwrap();
+    let replay = close(&db, revision, "close").unwrap();
+    assert!(replay.replayed && !replay.state_changed);
+    assert_eq!(replay.goal.summary.revision, revision + 1);
+    let busy_replay = db.checkpoint_goal_and_handoff(&owner, &goal, revision,
+        checkpoint.clone(), "close", &reference, false).unwrap();
+    assert!(busy_replay.replayed && !busy_replay.state_changed);
+    assert_eq!(close(&db, revision + 1, "stale-predecessor").unwrap_err().code(), "goal_handoff_stale");
+    assert_eq!(db.read_goal(&owner, &goal).unwrap().summary.revision, revision + 1);
+    assert_eq!(db.read_agent_task(&owner, &fixture.task_id).unwrap().summary.latest_attempt.unwrap().attempt_id,
+        successor.attempt_id);
+    assert_eq!(db.conn_for_tests().query_row("SELECT count(*) FROM wc_agent_task_attempts WHERE task_id=?1",
+        [&fixture.task_id], |r| r.get::<_, i64>(0)).unwrap(), 2);
+}
+
+#[test]
+fn consumed_unpinned_turn_survives_expired_carrier_recovery_and_handoffs_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("consumed-turn-carrier-recovery.db");
+    let db = Database::open(&path).unwrap();
+    let owner = principal('0');
+    let fixture = dispatched_endpoint_takeover_fixture(&db, &owner, "carrier-recovery", wall_now_ms());
+    db.consume_agent_wake(
+        &owner, &fixture.assignee, &fixture.endpoint_id, fixture.endpoint_controller_generation,
+        &fixture.wake_id, &fixture.consume_token,
+    ).unwrap();
+    let original_lease = attempt_lease_expires_at(&db, &fixture.task_attempt_id);
+    let window_key = "a".repeat(64);
+    db.conn_for_tests().execute(
+        "UPDATE wc_agent_endpoints SET mcp_app_client_window_key=?2, lease_expires_at_unix_ms=0
+         WHERE endpoint_id=?1",
+        params![fixture.endpoint_id, window_key],
+    ).unwrap();
+
+    // Exercise the independent Server-takeover expiry path before the
+    // exact same-window carrier recovery.
+    let ownership = ServerInstanceGuard::acquire(&db).unwrap();
+    db.recover_agent_wakes_for_server_takeover(&ownership, wall_now_ms())
+        .unwrap();
+    let recovered = db.recover_expired_mcp_app_endpoint(
+        &owner, &fixture.assignee, &fixture.endpoint_id,
+        fixture.endpoint_controller_generation, &window_key,
+    ).unwrap();
+    let super::communication::McpAppEndpointRecovery::Replaced { endpoint, .. } = recovered else {
+        panic!("expired carrier must have one successor");
+    };
+    assert_eq!(endpoint.controller_generation, fixture.endpoint_controller_generation + 1);
+    assert_eq!(attempt_lease_expires_at(&db, &fixture.task_attempt_id), original_lease);
+    assert_eq!(
+        db.read_agent_task(&owner, &fixture.task_id).unwrap().summary.latest_attempt.unwrap().attempt_controller_generation,
+        fixture.task_attempt_controller_generation,
+        "automatic carrier recovery must not revoke a consumed unpinned turn"
+    );
+
+    db.heartbeat_agent_task_attempt_with_active_turn_proof_at(
+        &owner, &fixture.task_id, &fixture.task_attempt_id, &fixture.assignee,
+        &fixture.task_attempt_fence, fixture.task_attempt_controller_generation,
+        Some(&fixture.wake_id), Some(&fixture.consume_token), wall_now_ms(),
+    ).unwrap();
+    // The exact old turn remains the only active Attempt. Carrier recovery
+    // neither consumes another Wake nor starts another TaskAttempt.
+    assert_eq!(db.read_agent_task(&owner, &fixture.task_id).unwrap().summary.latest_attempt.unwrap().attempt_number, 1);
+    let handoff = || db.handoff_agent_task_endpoint_continuation(
+        &owner, &fixture.task_id, &fixture.task_attempt_id, &fixture.assignee,
+        &fixture.task_attempt_fence, fixture.task_attempt_controller_generation,
+    );
+    let next = handoff().unwrap();
+    assert!(next.state_changed);
+    assert_eq!(next.execution.wake_state, AgentWakeState::Pending);
+    let replay = handoff().unwrap();
+    assert!(replay.replayed);
+    assert_eq!(replay.execution.wake_id, next.execution.wake_id);
+    assert_eq!(db.read_agent_task(&owner, &fixture.task_id).unwrap().summary.latest_attempt.unwrap().attempt_number, 2);
+}
+
+#[test]
+fn explicit_replacement_revokes_consumed_turn_preserved_across_natural_expiry() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = Database::open(&temp.path().join("consumed-turn-explicit-revocation.db")).unwrap();
+    let owner = principal('0');
+    let fixture = dispatched_endpoint_takeover_fixture(&db, &owner, "carrier-revoke", wall_now_ms());
+    db.consume_agent_wake(
+        &owner, &fixture.assignee, &fixture.endpoint_id, fixture.endpoint_controller_generation,
+        &fixture.wake_id, &fixture.consume_token,
+    ).unwrap();
+    let window_key = "a".repeat(64);
+    db.conn_for_tests().execute(
+        "UPDATE wc_agent_endpoints SET mcp_app_client_window_key=?2, lease_expires_at_unix_ms=0
+         WHERE endpoint_id=?1",
+        params![fixture.endpoint_id, window_key],
+    ).unwrap();
+    db.recover_expired_mcp_app_endpoint(
+        &owner, &fixture.assignee, &fixture.endpoint_id,
+        fixture.endpoint_controller_generation, &window_key,
+    ).unwrap();
+    // Explicit replacement must revoke even a preserved turn whose historical
+    // carrier is already expired, rather than only the currently attached card.
+    attach_wake_endpoint(&db, &owner, &fixture.assignee, "ChatGPT", None, "explicit-replacement");
+    assert_eq!(
+        db.handoff_agent_task_endpoint_continuation(
+            &owner, &fixture.task_id, &fixture.task_attempt_id, &fixture.assignee,
+            &fixture.task_attempt_fence, fixture.task_attempt_controller_generation,
+        ).unwrap_err().code(),
+        "agent_task_attempt_stale"
+    );
+    assert_eq!(db.read_agent_task(&owner, &fixture.task_id).unwrap().summary.latest_attempt.unwrap().attempt_number, 1);
+}
+
+#[test]
+fn consumed_endpoint_attempt_handoff_is_atomic_replayable_and_repeatable_after_reopen() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("agent-task-voluntary-handoff.db");
+    let db = Database::open(&path).unwrap();
+    let owner = principal('0');
+    let fixture = dispatched_endpoint_takeover_fixture(&db, &owner, "handoff", wall_now_ms());
+    let handoff = |db: &Database| {
+        db.handoff_agent_task_endpoint_continuation(
+            &owner,
+            &fixture.task_id,
+            &fixture.task_attempt_id,
+            &fixture.assignee,
+            &fixture.task_attempt_fence,
+            fixture.task_attempt_controller_generation,
+        )
+    };
+    assert_eq!(
+        handoff(&db).unwrap_err().code(),
+        "agent_task_handoff_not_consumed"
+    );
+    db.consume_agent_wake(
+        &owner,
+        &fixture.assignee,
+        &fixture.endpoint_id,
+        fixture.endpoint_controller_generation,
+        &fixture.wake_id,
+        &fixture.consume_token,
+    )
+    .unwrap();
+
+    let next = handoff(&db).unwrap();
+    assert!(next.state_changed);
+    assert_ne!(next.execution.attempt_id, fixture.task_attempt_id);
+    assert_ne!(next.execution.wake_id, fixture.wake_id);
+    assert_eq!(next.execution.wake_state, AgentWakeState::Pending);
+    let task = db
+        .read_agent_task(&owner, &fixture.task_id)
+        .unwrap()
+        .summary;
+    assert_eq!(task.state, AgentTaskState::Active);
+    let attempt = task.latest_attempt.unwrap();
+    assert_eq!(attempt.attempt_number, 2);
+    assert_eq!(attempt.attempt_id, next.execution.attempt_id);
+    assert_eq!(
+        attempt.lease_expires_at_unix_ms,
+        attempt.created_at_unix_ms + AGENT_TASK_ENDPOINT_QUEUED_WAKE_LEASE_MS,
+    );
+    let old: (String, String) = db
+        .conn_for_tests()
+        .query_row(
+            "SELECT state, terminal_reason FROM wc_agent_task_attempts WHERE attempt_id = ?1",
+            [&fixture.task_attempt_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(old, ("expired".into(), "voluntary_handoff".into()));
+    assert_eq!(
+        db.agent_wake(&fixture.wake_id).unwrap().unwrap().state,
+        AgentWakeState::Consumed
+    );
+    assert_eq!(
+        db.heartbeat_agent_task_attempt(
+            &owner,
+            &fixture.task_id,
+            &fixture.task_attempt_id,
+            &fixture.assignee,
+            &fixture.task_attempt_fence,
+            fixture.task_attempt_controller_generation,
+        )
+        .unwrap_err()
+        .code(),
+        "agent_task_attempt_stale"
+    );
+
+    drop(db);
+    let db = Database::open(&path).unwrap();
+    let replay = handoff(&db).unwrap();
+    assert!(replay.replayed);
+    assert!(!replay.state_changed);
+    assert_eq!(replay.execution.wake_id, next.execution.wake_id);
+    assert_eq!(
+        attempt_lease_expires_at(&db, &next.execution.attempt_id),
+        attempt.lease_expires_at_unix_ms
+    );
+
+    // Reopened store still preserves the grace; repeated polling cannot claim
+    // the successor while the predecessor may be finishing its model turn.
+    for _ in 0..3 {
+        assert!(db.claim_next_agent_wake(
+            &owner,
+            &fixture.assignee,
+            &fixture.endpoint_id,
+            fixture.endpoint_controller_generation,
+            "handoff_grace_test",
+        ).unwrap().is_none());
+    }
+    assert_eq!(
+        attempt_lease_expires_at(&db, &next.execution.attempt_id),
+        attempt.lease_expires_at_unix_ms,
+    );
+    // Advance only the test predecessor's authoritative termination clock.
+    db.conn_for_tests().execute(
+        "UPDATE wc_agent_task_attempts SET terminal_at_unix_ms = ?2 WHERE attempt_id = ?1",
+        rusqlite::params![
+            fixture.task_attempt_id,
+            wall_now_ms() - super::agent_wake::VOLUNTARY_HANDOFF_DISPATCH_GRACE_MS - 1
+        ],
+    ).unwrap();
+    let (_, consumed_wake_id, _) = dispatch_and_consume_next_wake(
+        &db,
+        &owner,
+        &fixture.assignee,
+        &fixture.endpoint_id,
+        fixture.endpoint_controller_generation,
+    );
+    assert_eq!(consumed_wake_id, next.execution.wake_id);
+    let attempt = db
+        .read_agent_task(&owner, &fixture.task_id)
+        .unwrap()
+        .summary
+        .latest_attempt
+        .unwrap();
+    let fence: String = db
+        .conn_for_tests()
+        .query_row(
+            "SELECT attempt_fence FROM wc_agent_task_attempts WHERE attempt_id = ?1",
+            [&attempt.attempt_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let third = db
+        .handoff_agent_task_endpoint_continuation(
+            &owner,
+            &fixture.task_id,
+            &attempt.attempt_id,
+            &fixture.assignee,
+            &fence,
+            attempt.attempt_controller_generation,
+        )
+        .unwrap();
+    assert_ne!(third.execution.wake_id, next.execution.wake_id);
+    assert_eq!(
+        db.read_agent_task(&owner, &fixture.task_id)
+            .unwrap()
+            .summary
+            .latest_attempt
+            .unwrap()
+            .attempt_number,
+        3
+    );
+    assert_eq!(
+        handoff(&db).unwrap().execution.wake_id,
+        next.execution.wake_id
+    );
+}
+
+#[test]
+fn prepared_task_wake_can_consume_after_short_lease_before_host_ack() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = Database::open(&temp.path().join("prepared-slow-host.db")).unwrap();
+    let owner = principal('0');
+    let started_at = wall_now_ms();
+    let fixture = prepared_endpoint_takeover_fixture(&db, &owner, "slow-host", started_at);
+    let consume_at = fixture.pre_dispatch_lease_expires_at_unix_ms + 15_000;
+    assert!(consume_at < fixture.dispatch_grace_expires_at_unix_ms);
+    let consumed = db.consume_agent_wake_at(
+        &owner, &fixture.assignee, &fixture.endpoint_id,
+        fixture.endpoint_controller_generation, &fixture.wake_id,
+        &fixture.consume_token, consume_at,
+    ).unwrap();
+    assert!(consumed.state_changed);
+    let active_lease = consume_at + AGENT_TASK_ENDPOINT_TAKEOVER_LEASE_MS;
+    assert_eq!(attempt_lease_expires_at(&db, &fixture.task_attempt_id), active_lease);
+    db.complete_agent_wake_delivery_at(
+        &owner, &fixture.assignee, &fixture.endpoint_id,
+        fixture.endpoint_controller_generation, &fixture.wake_id,
+        &fixture.wake_attempt_id, &fixture.wake_claim_fence, consume_at + 1,
+    ).unwrap();
+    assert_eq!(attempt_lease_expires_at(&db, &fixture.task_attempt_id), active_lease,
+        "late Host ACK cannot modify the consumed turn reservation");
 }
 
 #[test]
@@ -5246,4 +5634,568 @@ fn endpoint_continuation_consumed_wake_stays_consumed_after_task_completion_but_
         read.summary.execution_status,
         Some(AgentTaskExecutionStatus::Terminal)
     );
+}
+
+#[test]
+fn expired_uncertain_task_wake_fences_old_token_and_allows_new_host_takeover() {
+    assert_expired_unconsumed_task_wake_recovery(false, false);
+}
+
+#[test]
+fn expired_accepted_task_wake_without_turn_receipt_allows_new_host_takeover() {
+    assert_expired_unconsumed_task_wake_recovery(true, false);
+}
+
+#[test]
+fn watchdog_recovers_expired_unknown_task_wake_without_host_acquire() {
+    assert_expired_unconsumed_task_wake_recovery(false, true);
+}
+
+#[test]
+fn watchdog_recovers_expired_accepted_task_wake_without_host_acquire() {
+    assert_expired_unconsumed_task_wake_recovery(true, true);
+}
+
+fn assert_expired_unconsumed_task_wake_recovery(accepted: bool, watchdog: bool) {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("expired-unconsumed-task-wake.db");
+    let db = Database::open(&path).unwrap();
+    let owner = principal('b');
+    let start_at = wall_now_ms();
+    let fixture =
+        prepared_endpoint_takeover_fixture(&db, &owner, "unconsumed-task-recovery", start_at);
+    let finish = if accepted {
+        Database::complete_agent_wake_delivery_at
+    } else {
+        Database::mark_agent_wake_delivery_unknown_at
+    };
+    finish(
+        &db,
+        &owner,
+        &fixture.assignee,
+        &fixture.endpoint_id,
+        fixture.endpoint_controller_generation,
+        &fixture.wake_id,
+        &fixture.wake_attempt_id,
+        &fixture.wake_claim_fence,
+        start_at + 2,
+    )
+    .unwrap();
+    let unconsumed_state = if accepted {
+        AgentWakeState::Delivered
+    } else {
+        AgentWakeState::DeliveryUnknown
+    };
+    assert_eq!(
+        db.agent_wake(&fixture.wake_id).unwrap().unwrap().state,
+        unconsumed_state,
+    );
+
+    // Even if an uncertain Host dispatch looks old, the source execution
+    // remains authoritative until its own Attempt lease actually expires.
+    let stale_at = wall_now_ms() - super::agent_wake::STALE_TASK_DELIVERY_UNKNOWN_MS - 1_000;
+    db.conn_for_tests()
+        .execute(
+            "UPDATE wc_agent_wakes SET updated_at_unix_ms = ?2 WHERE wake_id = ?1",
+            rusqlite::params![fixture.wake_id, stale_at],
+        )
+        .unwrap();
+    assert!(db
+        .bootstrap_agent_conversation(
+            &owner,
+            &fixture.assignee,
+            &fixture.endpoint_id,
+            fixture.endpoint_controller_generation,
+            None,
+            Some(&fixture.wake_id),
+        )
+        .unwrap()
+        .wake
+        .is_some());
+    assert!(db
+        .claim_next_agent_wake(
+            &owner,
+            &fixture.assignee,
+            &fixture.endpoint_id,
+            fixture.endpoint_controller_generation,
+            "mcp_app",
+        )
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        db.agent_wake(&fixture.wake_id).unwrap().unwrap().state,
+        unconsumed_state,
+    );
+
+    // Model a lost Host turn whose 5-minute one-shot dispatch grace has
+    // expired. This does not assert that an unknown dispatch was delivered.
+    db.conn_for_tests()
+        .execute(
+            "UPDATE wc_agent_task_attempts
+             SET lease_expires_at_unix_ms = ?2
+             WHERE attempt_id = ?1 AND state = 'active'",
+            rusqlite::params![fixture.task_attempt_id, wall_now_ms() - 1],
+        )
+        .unwrap();
+    let goal=db.create_goal(&owner,NewGoal{
+        title:"Recover unconsumed Goal".into(),objective:"Resume the original task".into(),
+        controller_agent_id:Some(fixture.assignee.clone()),completion_conditions:vec![],steps:vec![],
+        idempotency_key:"unknown-task-recovery-goal".into(),
+    }).unwrap().goal.summary.goal_id;
+    db.associate_goal_agent_task(&owner,&goal,&fixture.task_id,"unknown-task-recovery-goal-link").unwrap();
+    let observed=db.reconnect_goal_recovery_candidates(&owner,&fixture.assignee,wall_now_ms()).unwrap().observations.pop().unwrap();
+    // Even an expired source lease cannot bypass the Host grace window.
+    db.conn_for_tests().execute("UPDATE wc_agent_wakes SET updated_at_unix_ms=?2 WHERE wake_id=?1",
+        rusqlite::params![fixture.wake_id,wall_now_ms()]).unwrap();
+    assert!(db.recover_unconsumed_goal_attempt(&observed,wall_now_ms()).unwrap().is_none());
+    db.conn_for_tests().execute("UPDATE wc_agent_wakes SET updated_at_unix_ms=?2 WHERE wake_id=?1",
+        rusqlite::params![fixture.wake_id,stale_at]).unwrap();
+    // The read-only Host bootstrap must stop showing the obsolete Wake even
+    // before the canonical claim path performs transactional retirement.
+    assert!(db
+        .bootstrap_agent_conversation(
+            &owner,
+            &fixture.assignee,
+            &fixture.endpoint_id,
+            fixture.endpoint_controller_generation,
+            None,
+            Some(&fixture.wake_id),
+        )
+        .unwrap()
+        .wake
+        .is_none());
+    assert!(db
+        .bootstrap_agent_conversation(
+            &owner,
+            &fixture.assignee,
+            &fixture.endpoint_id,
+            fixture.endpoint_controller_generation,
+            None,
+            None,
+        )
+        .unwrap()
+        .wake
+        .is_none());
+    if watchdog {
+        let recovered=db.recover_unconsumed_goal_attempt(&observed,wall_now_ms()).unwrap();
+        assert_eq!(recovered,Some(fixture.assignee.clone()));
+        assert_eq!(db.agent_wake(&fixture.wake_id).unwrap().unwrap().state,AgentWakeState::Retired);
+        assert!(db.consume_agent_wake(&owner,&fixture.assignee,&fixture.endpoint_id,
+            fixture.endpoint_controller_generation,&fixture.wake_id,&fixture.consume_token).is_err());
+        assert!(db.recover_unconsumed_goal_attempt(&observed,wall_now_ms()).unwrap().is_none());
+        let task=db.read_agent_task(&owner,&fixture.task_id).unwrap();
+        assert_eq!(task.summary.latest_attempt.unwrap().attempt_number,2);
+        let claim=db.claim_next_agent_wake(&owner,&fixture.assignee,&fixture.endpoint_id,
+            fixture.endpoint_controller_generation,"mcp_app").unwrap().expect("successor Wake");
+        assert_ne!(claim.wake.wake_id,fixture.wake_id);
+        return;
+    }
+    assert!(db
+        .claim_next_agent_wake(
+            &owner,
+            &fixture.assignee,
+            &fixture.endpoint_id,
+            fixture.endpoint_controller_generation,
+            "mcp_app",
+        )
+        .unwrap()
+        .is_none());
+
+    assert_eq!(
+        db.agent_wake(&fixture.wake_id).unwrap().unwrap().state,
+        AgentWakeState::Retired,
+    );
+    assert_eq!(
+        db.agent_wake_attempts(&fixture.wake_id).unwrap()[0].state,
+        super::agent_wake::AgentWakeAttemptState::Revoked,
+    );
+    assert!(
+        !db.has_consumed_agent_wake(
+            &owner,
+            &fixture.assignee,
+            &fixture.endpoint_id,
+            fixture.endpoint_controller_generation,
+            &fixture.wake_id,
+        )
+        .unwrap(),
+        "retirement must never be reported as model takeover"
+    );
+    assert_eq!(
+        db.read_agent_task(&owner, &fixture.task_id)
+            .unwrap()
+            .summary
+            .state,
+        AgentTaskState::Ready,
+    );
+    // Retired exact Host tokens must never ACK or revive an expired Attempt.
+    assert!(db
+        .consume_agent_wake(
+            &owner,
+            &fixture.assignee,
+            &fixture.endpoint_id,
+            fixture.endpoint_controller_generation,
+            &fixture.wake_id,
+            &fixture.consume_token,
+        )
+        .is_err());
+
+    // A new, separately fenced Attempt can now be delivered and exactly
+    // consumed; this is not a replay of the old outcome-unknown Host message.
+    let next = start(
+        &db,
+        &owner,
+        &fixture.task_id,
+        &fixture.assignee,
+        "unknown-task-recovery-successor",
+        wall_now_ms(),
+    );
+    assert_eq!(next.attempt.attempt_number, 2);
+    let execution = db
+        .start_agent_task_endpoint_continuation_at(
+            &owner,
+            &fixture.task_id,
+            &next.attempt.attempt_id,
+            &fixture.assignee,
+            &next.attempt_fence,
+            next.attempt.attempt_controller_generation,
+            wall_now_ms(),
+        )
+        .unwrap();
+    let claim = db
+        .claim_next_agent_wake(
+            &owner,
+            &fixture.assignee,
+            &fixture.endpoint_id,
+            fixture.endpoint_controller_generation,
+            "mcp_app",
+        )
+        .unwrap()
+        .expect("new Task Wake must no longer be starved");
+    assert_eq!(claim.wake.wake_id, execution.execution.wake_id);
+    db.prepare_agent_wake_dispatch(
+        &owner,
+        &fixture.assignee,
+        &fixture.endpoint_id,
+        fixture.endpoint_controller_generation,
+        &claim.wake.wake_id,
+        &claim.attempt.attempt_id,
+        &claim.claim_fence,
+        &claim.consume_token,
+    )
+    .unwrap();
+    db.consume_agent_wake(
+        &owner,
+        &fixture.assignee,
+        &fixture.endpoint_id,
+        fixture.endpoint_controller_generation,
+        &claim.wake.wake_id,
+        &claim.consume_token,
+    )
+    .unwrap();
+    assert_eq!(
+        db.agent_wake(&claim.wake.wake_id).unwrap().unwrap().state,
+        AgentWakeState::Consumed,
+    );
+    assert!(db
+        .has_consumed_agent_wake(
+            &owner,
+            &fixture.assignee,
+            &fixture.endpoint_id,
+            fixture.endpoint_controller_generation,
+            &claim.wake.wake_id,
+        )
+        .unwrap());
+    assert_eq!(
+        db.agent_wake(&fixture.wake_id).unwrap().unwrap().state,
+        AgentWakeState::Retired,
+    );
+}
+
+/// A stale uncertain Task dispatch cannot consume the next Attempt's 60s
+/// lease while it owns the single-flight Host slot. Exact old consume is
+/// revoked after its source Attempt expires and the safety window elapses.
+#[test]
+fn queued_task_attempt_survives_older_uncertain_task_wake_then_consumes_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = Database::open(&temp.path().join("queued-behind-task-unknown.db")).unwrap();
+    let owner = principal('f');
+    let now = wall_now_ms();
+    let old = prepared_endpoint_takeover_fixture(&db, &owner, "old-task-slot", now);
+    db.mark_agent_wake_delivery_unknown_at(
+        &owner,
+        &old.assignee,
+        &old.endpoint_id,
+        old.endpoint_controller_generation,
+        &old.wake_id,
+        &old.wake_attempt_id,
+        &old.wake_claim_fence,
+        now + 2,
+    )
+    .unwrap();
+
+    let task_id = create_assigned_task(&db, &owner, &old.assignee, "next-task-after-unknown");
+    let started = start(
+        &db,
+        &owner,
+        &task_id,
+        &old.assignee,
+        "next-task-queued",
+        now + 3,
+    );
+    let next = db
+        .start_agent_task_endpoint_continuation_at(
+            &owner,
+            &task_id,
+            &started.attempt.attempt_id,
+            &old.assignee,
+            &started.attempt_fence,
+            started.attempt.attempt_controller_generation,
+            now + 4,
+        )
+        .unwrap();
+    let queued_lease = attempt_lease_expires_at(&db, &started.attempt.attempt_id);
+    assert!(queued_lease > now + 20 * 60_000);
+    assert!(db
+        .claim_next_agent_wake(
+            &owner,
+            &old.assignee,
+            &old.endpoint_id,
+            old.endpoint_controller_generation,
+            "mcp_app"
+        )
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        db.agent_wake(&next.execution.wake_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        AgentWakeState::Pending
+    );
+
+    // Existing execution is terminal before safety retirement, not
+    // silently promoted by this successor or a fabricated Host ACK.
+    db.conn_for_tests()
+        .execute(
+            "UPDATE wc_agent_task_attempts SET lease_expires_at_unix_ms = ?2
+         WHERE attempt_id = ?1 AND state = 'active'",
+            params![old.task_attempt_id, now - 1],
+        )
+        .unwrap();
+    db.conn_for_tests()
+        .execute(
+            "UPDATE wc_agent_wakes SET updated_at_unix_ms = ?2 WHERE wake_id = ?1",
+            params![
+                old.wake_id,
+                now - super::agent_wake::STALE_TASK_DELIVERY_UNKNOWN_MS - 1_000
+            ],
+        )
+        .unwrap();
+    let claimed = db
+        .claim_next_agent_wake(
+            &owner,
+            &old.assignee,
+            &old.endpoint_id,
+            old.endpoint_controller_generation,
+            "mcp_app",
+        )
+        .unwrap()
+        .expect("new valid Task Wake must take over after safe retirement");
+    assert_eq!(claimed.wake.wake_id, next.execution.wake_id);
+    assert_eq!(
+        db.agent_wake(&old.wake_id).unwrap().unwrap().state,
+        AgentWakeState::Retired
+    );
+    assert!(
+        db.consume_agent_wake(
+            &owner,
+            &old.assignee,
+            &old.endpoint_id,
+            old.endpoint_controller_generation,
+            &old.wake_id,
+            &old.consume_token
+        )
+        .is_err(),
+        "late old uncertain Host turn cannot consume the revoked fence"
+    );
+    let dispatch_lease = attempt_lease_expires_at(&db, &started.attempt.attempt_id);
+    assert!(dispatch_lease < queued_lease);
+    assert!(dispatch_lease > wall_now_ms() + 4 * 60_000);
+    db.prepare_agent_wake_dispatch(
+        &owner,
+        &old.assignee,
+        &old.endpoint_id,
+        old.endpoint_controller_generation,
+        &claimed.wake.wake_id,
+        &claimed.attempt.attempt_id,
+        &claimed.claim_fence,
+        &claimed.consume_token,
+    )
+    .unwrap();
+    db.consume_agent_wake(
+        &owner,
+        &old.assignee,
+        &old.endpoint_id,
+        old.endpoint_controller_generation,
+        &claimed.wake.wake_id,
+        &claimed.consume_token,
+    )
+    .unwrap();
+    assert_eq!(
+        db.agent_wake(&claimed.wake.wake_id).unwrap().unwrap().state,
+        AgentWakeState::Consumed
+    );
+    assert!(
+        attempt_lease_expires_at(&db, &started.attempt.attempt_id) > wall_now_ms() + 29 * 60_000
+    );
+}
+
+#[test]
+fn execution_progress_real_consumed_wake_and_diagnostics() {
+    use crate::ExecutionProgressState::*;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("execution-progress.db");
+    let db = Database::open(&path).unwrap();
+    let owner = principal('1');
+    let fixture = dispatched_endpoint_takeover_fixture(&db, &owner, "progress-watchdog", wall_now_ms());
+    let goal_id = db.create_goal(
+        &owner,
+        NewGoal {
+            completion_conditions: vec![],
+            steps: vec![],
+            title: "Execution progress".into(),
+            objective: "Observe a real consumed attempt without changing execution authority.".into(),
+            controller_agent_id: Some(fixture.assignee.clone()),
+            idempotency_key: "progress-goal".into(),
+        },
+    ).unwrap().goal.summary.goal_id;
+    db.associate_goal_agent_task(&owner, &goal_id, &fixture.task_id, "progress-task").unwrap();
+    let session = "wc_sess_1234567890abcdef";
+    db.associate_goal_workflow_session(&owner, &goal_id, session, "progress-session").unwrap();
+    let before = wall_now_ms();
+    let unconsumed = db.execution_progress_page(before, None).unwrap().observations.pop().unwrap();
+    assert_eq!(unconsumed.state, AwaitingHost);
+    assert!(unconsumed.wake_consumed_at_ms.is_none());
+    assert_eq!(db.execution_progress_page(before + 90_000, None).unwrap().observations[0].state, WakeUnconsumed);
+    db.consume_agent_wake(
+        &owner, &fixture.assignee, &fixture.endpoint_id,
+        fixture.endpoint_controller_generation, &fixture.wake_id, &fixture.consume_token,
+    ).unwrap();
+    let now = wall_now_ms();
+    let initial = db.execution_progress_page(now, None).unwrap().observations.pop().unwrap();
+    assert_eq!(initial.state, AwaitingEvidence);
+    assert_eq!(initial.attempt_id, fixture.task_attempt_id);
+    assert!(db.goal_execution_progress(&principal('2'), &goal_id, now).unwrap().is_none());
+    assert_eq!(db.goal_execution_progress(&owner, &goal_id, now).unwrap(), Some(initial.clone()));
+    assert_eq!(initial.state_with_active_project_jobs(1), ActiveProjectJobs);
+    let consumed = initial.wake_consumed_at_ms.unwrap();
+    assert_eq!(db.execution_progress_page(consumed + 90_000, None).unwrap().observations[0].state, NoObservedStart);
+    {
+        let conn = db.lock_connection(crate::StoreDomain::Audit);
+        conn.execute("INSERT INTO action_sessions (session_id,status,created_at,updated_at) VALUES ('progress-audit','active',0,0)", []).unwrap();
+        for (id, op, at) in [
+            ("status", "get_runtime_status", consumed + 90_000),
+            ("heartbeat", "heartbeat_agent_task_attempt", consumed + 91_000),
+        ] {
+            conn.execute("INSERT INTO action_events (event_id,session_id,started_at,ended_at,duration_ms,endpoint,operation,action_name,project,status,changed_files_json,ids_json,summary_json,window_ended_at_ms,window_meaningful)
+                VALUES (?1,'progress-audit',0,0,0,'/mcp',?2,'toolsCall','agent:special:reference-only','success','[]','{}','{}',?3,1)", params![id,op,at]).unwrap();
+            conn.execute("INSERT INTO action_event_workflow_links (event_id,workflow_session_id,workflow_session_relation,project,linked_at_ms)
+                VALUES (?1,?2,'recording','agent:special:reference-only',?3)", params![id,session,at]).unwrap();
+        }
+    }
+    assert_eq!(db.execution_progress_page(consumed + 92_000, None).unwrap().observations[0].state, NoObservedStart);
+    {
+        let conn = db.lock_connection(crate::StoreDomain::Audit);
+        let at = consumed + 93_000;
+        conn.execute("INSERT INTO action_events (event_id,session_id,started_at,ended_at,duration_ms,endpoint,operation,action_name,project,status,changed_files_json,ids_json,summary_json,window_ended_at_ms,window_meaningful)
+            VALUES ('work','progress-audit',0,0,0,'/mcp','edit_project_files','toolsCall','agent:special:reference-only','success','[]','{}','{}',?1,1)", params![at]).unwrap();
+        conn.execute("INSERT INTO action_event_workflow_links (event_id,workflow_session_id,workflow_session_relation,project,linked_at_ms)
+            VALUES ('work',?1,'recording','agent:special:reference-only',?2)", params![session,at]).unwrap();
+    }
+    let recent = db.execution_progress_page(consumed + 94_000, None).unwrap().observations.pop().unwrap();
+    assert_eq!(recent.state, RecentExecutionEvidence);
+    assert_eq!(recent.last_correlated_execution_at_ms, Some(consumed + 93_000));
+    assert_eq!(db.execution_progress_page(consumed + 273_000, None).unwrap().observations[0].state, NoRecentExecutionEvidence);
+    assert_eq!(db.execution_progress_page(consumed + 600_000, None).unwrap().observations[0].state, CheckpointOverdue);
+    assert_eq!(attempt_lease_expires_at(&db, &fixture.task_attempt_id), initial.lease_expires_at_ms);
+    drop(db);
+    let db = Database::open(&path).unwrap();
+    assert_eq!(db.execution_progress_page(consumed + 94_000, None).unwrap().observations[0], recent);
+    let expired = db.execution_progress_page(initial.lease_expires_at_ms, None).unwrap().observations.pop().unwrap();
+    assert_eq!(expired.state, ConsumedAttemptExpired);
+    assert!(db.recover_unconsumed_goal_attempt(&expired,initial.lease_expires_at_ms).unwrap().is_none());
+    assert!(db.reconnect_goal_recovery_candidates(&owner,&fixture.assignee,initial.lease_expires_at_ms).unwrap().observations.is_empty());
+    assert_eq!(expired.state_with_active_project_jobs(1), ActiveProjectJobs);
+    // The canonical expiry transition persists Ready, not Active. The
+    // watchdog must still report the latest expired Endpoint Attempt.
+    {
+        let conn = db.lock_connection(crate::StoreDomain::AgentTask);
+        conn.execute("UPDATE wc_agent_task_attempts SET state='expired',terminal_at_unix_ms=?1 WHERE attempt_id=?2",
+            params![initial.lease_expires_at_ms, fixture.task_attempt_id]).unwrap();
+        conn.execute("UPDATE wc_agent_tasks SET state='ready' WHERE task_id=?1",[&fixture.task_id]).unwrap();
+    }
+    assert_eq!(db.execution_progress_page(initial.lease_expires_at_ms, None).unwrap().observations[0].state, ConsumedAttemptExpired);
+    assert_eq!(attempt_lease_expires_at(&db, &fixture.task_attempt_id), initial.lease_expires_at_ms);
+}
+
+#[test]
+fn watchdog_requeues_expired_unconsumed_goal_wake_once() {
+    assert_watchdog_requeue(true);
+}
+
+#[test]
+fn watchdog_recovers_expired_unbound_goal_attempt_once() {
+    assert_watchdog_requeue(false);
+}
+
+fn assert_watchdog_requeue(bind_wake: bool) {
+    use crate::ExecutionProgressState::*;
+    let temp=tempfile::tempdir().unwrap();
+    let path=temp.path().join("watchdog-requeue.db");
+    let db=Database::open(&path).unwrap();
+    let owner=principal('4');
+    let agent=agent(&db,&owner,"watchdog-requeue-agent");
+    let task=create_assigned_task(&db,&owner,&agent,"watchdog-requeue-task");
+    let started_at=wall_now_ms();
+    let started=start(&db,&owner,&task,&agent,"watchdog-requeue-first",started_at);
+    let execution=bind_wake.then(||db.start_agent_task_endpoint_continuation_at(
+        &owner,&task,&started.attempt.attempt_id,&agent,&started.attempt_fence,
+        started.attempt.attempt_controller_generation,started_at).unwrap().execution);
+    let goal=db.create_goal(&owner,NewGoal{
+        title:"Recover Goal".into(),objective:"Resume the same Goal".into(),
+        controller_agent_id:Some(agent.clone()),completion_conditions:vec![],steps:vec![],
+        idempotency_key:"watchdog-requeue-goal".into(),
+    }).unwrap().goal.summary.goal_id;
+    db.associate_goal_agent_task(&owner,&goal,&task,"watchdog-requeue-link").unwrap();
+    let expiry=started.attempt.lease_expires_at_unix_ms;
+    if !bind_wake {
+        assert!(db.execution_progress_page(expiry-1,None).unwrap().observations.is_empty());
+    }
+    assert!(db.reconnect_goal_recovery_candidates(&owner,&agent,expiry-1).unwrap().observations.is_empty());
+    assert!(db.reconnect_goal_recovery_candidates(&principal('5'),&agent,expiry).unwrap().observations.is_empty());
+    assert!(db.reconnect_goal_recovery_candidates(&owner,"wrong-agent",expiry).unwrap().observations.is_empty());
+    let observation=db.reconnect_goal_recovery_candidates(&owner,&agent,expiry).unwrap().observations.pop().unwrap();
+    assert_eq!(observation,db.execution_progress_page(expiry,None).unwrap().observations.pop().unwrap());
+    assert_eq!(observation.state,AttemptExpired);
+    assert!(db.recover_unconsumed_goal_attempt(&observation,expiry).unwrap().is_none(),"Host offline");
+    let endpoint=attach_wake_endpoint(&db,&owner,&agent,"ChatGPT",Some("watchdog-requeue-view"),"watchdog-requeue-endpoint");
+    assert!(endpoint.lease_expires_at_unix_ms>expiry);
+    assert!(db.recover_unconsumed_goal_attempt(&observation,expiry-1).unwrap().is_none(),"old lease still valid");
+    let mut stale=observation.clone();stale.attempt_controller_generation+=1;
+    assert!(db.recover_unconsumed_goal_attempt(&stale,expiry).unwrap().is_none());
+    assert_eq!(db.recover_unconsumed_goal_attempt(&observation,expiry).unwrap(),Some(agent.clone()));
+    if let Some(execution)=execution {
+        assert_eq!(db.agent_wake(&execution.wake_id).unwrap().unwrap().state,AgentWakeState::Retired);
+    }
+    drop(db);
+    let db=Database::open(&path).unwrap();
+    assert!(db.recover_unconsumed_goal_attempt(&observation,expiry+1).unwrap().is_none());
+    let next=db.execution_progress_page(expiry+1,None).unwrap().observations.pop().unwrap();
+    assert_ne!(next.attempt_id,observation.attempt_id);
+    assert_eq!(next.state,AwaitingHost);
+    assert_eq!(next.task_id,task);
+    assert!(db.reconnect_goal_recovery_candidates(&owner,&agent,expiry+1).unwrap().observations.is_empty());
+    let conn=db.conn_for_tests();
+    let total:i64=conn.query_row("SELECT COUNT(*) FROM wc_agent_task_attempts WHERE task_id=?1",[&task],|r|r.get(0)).unwrap();
+    assert_eq!(total,2);
 }

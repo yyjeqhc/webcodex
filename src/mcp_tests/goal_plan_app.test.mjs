@@ -339,7 +339,27 @@ test("Goal continuity refreshes on the same authoritative revision without equat
   await view.reply(view.calls("sync_goal_plan").at(-1), toolResult({ goal_plan: resumed }));
   assert.equal(view.nodes["continuity-state"].textContent, "Resume confirmed");
   assert.equal(view.nodes["fresh-turn"].textContent, "Confirmed");
+  assert.equal(view.nodes["execution-progress"].textContent, "Not observed");
   assert.match(view.nodes["last-resume"].textContent, /^Confirmed/);
+  assert.equal(view.nodes.revision.textContent, "1");
+});
+
+test("Execution evidence is independent of consumed Wake and updates without a Goal revision", async () => {
+  const view = app("mcp_goal_plan_app.html");
+  await view.initialize();
+  view.toolResult({ goal_plan: {...plan, execution_progress: "wake_unconsumed"} });
+  assert.equal(view.nodes["execution-progress"].textContent, "Wake not consumed · recover Host");
+  view.toolResult({ goal_plan: {...plan, execution_progress: "attempt_expired"} });
+  assert.equal(view.nodes["execution-progress"].textContent, "Attempt expired · inspect and resume");
+  view.toolResult({ goal_plan: {...plan, execution_progress: "consumed_attempt_expired"} });
+  assert.equal(view.nodes["execution-progress"].textContent, "Consumed turn expired · safe takeover blocked");
+  view.toolResult({ goal_plan: {...plan, execution_progress: "no_observed_start"} });
+  assert.equal(view.nodes["execution-progress"].textContent, "No observed execution start");
+  await view.fireTimers(12000);
+  await view.reply(view.calls("sync_goal_plan").at(-1), toolResult({
+    goal_plan: {...plan, execution_progress: "active_project_jobs"},
+  }));
+  assert.equal(view.nodes["execution-progress"].textContent, "Project Jobs active · no takeover");
   assert.equal(view.nodes.revision.textContent, "1");
 });
 

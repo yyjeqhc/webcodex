@@ -724,9 +724,12 @@ pub(super) fn render_unit(spec: &ServiceSpec) -> Result<String, ServiceError> {
         out.push(' ');
         out.push_str(&encode_arg(arg)?);
     }
-    out.push_str(
-        "\nRestart=on-failure\nRestartSec=5s\nStandardOutput=journal\nStandardError=journal\n",
-    );
+    out.push_str(if spec.component == Component::Runner {
+        "\nRestart=always\n"
+    } else {
+        "\nRestart=on-failure\n"
+    });
+    out.push_str("RestartSec=5s\nStandardOutput=journal\nStandardError=journal\n");
     if spec.component == Component::Runner {
         out.push_str(runner_policy::GUARD);
     }
@@ -804,11 +807,11 @@ mod tests {
         assert!(body.contains("\"a%%b c\""));
         assert!(body.contains("WebCodex managed v1 component=runner"));
         assert!(body.contains("RestartPreventExitStatus=2\n"));
-        assert!(body.contains("Restart=on-failure\nRestartSec=5s\n"));
+        assert!(body.contains("Restart=always\nRestartSec=5s\n"));
         spec.component = Component::Server;
-        assert!(!render_unit(&spec)
-            .unwrap()
-            .contains("RestartPreventExitStatus"));
+        let server = render_unit(&spec).unwrap();
+        assert!(!server.contains("RestartPreventExitStatus"));
+        assert!(server.contains("Restart=on-failure\nRestartSec=5s\n"));
     }
     #[test]
     fn server_socket_matches_existing_unit_name() {

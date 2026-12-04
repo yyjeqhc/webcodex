@@ -360,6 +360,13 @@ pub fn output_schema_for_tool(name: &str) -> Option<Value> {
             "agent_continuation",
             agent_continuation_projection_schema(),
         )]),
+        "get_agent_continuation_state" => wrapped_output_schema(vec![
+            ("agent_continuation", agent_continuation_projection_schema()),
+            ("view_superseded", json!({
+                "const": true,
+                "description": "Exact old View replaced by another same-Window binding; stop polling and do not unbind or recover."
+            })),
+        ]),
         "recover_agent_continuation_endpoint" => wrapped_output_schema(vec![
             ("agent_continuation", json!({
                 "anyOf": [agent_continuation_projection_schema(), {"type": "null"}],

@@ -10,7 +10,8 @@ import { useShortcutHints } from "../hooks/useShortcutHints";
 import { AppearanceControls } from "../../../../frontend/src/ui/AppearanceControls";
 import { BrandMark } from "../../../../frontend/src/ui/BrandMark";
 import { ActionIcon, Menu, Tooltip } from "@mantine/core";
-import { Languages } from "lucide-react";
+import { Languages, PictureInPicture2 } from "lucide-react";
+import { desktopApi } from "../lib/desktop-api";
 export type Navigation = "home" | "projects" | "connection" | "extensions" | "activity" | "settings" | "console";
 export const NAVIGATION: Navigation[] = ["home", "projects", "activity", "connection", "extensions", "settings", "console"];
 const NAVIGATION_GROUPS: Array<{ label: "nav.work" | "nav.configure"; items: Navigation[] }> = [
@@ -56,6 +57,13 @@ export function Sidebar({ state, navigation, setNavigation }: { state: DesktopSt
             </section>
           ))}
         </nav>
+        <div className="sidebar-floating-actions">
+          <button type="button" className="sidebar-floating-button" onClick={() => void desktopApi.showFloatingMonitor()}
+            aria-label={p("floatingMonitor")} title={p("floatingMonitor")} data-webcodex-control="open-floating-monitor">
+            <PictureInPicture2 size={16} aria-hidden="true" />
+            <span>{p("floatingMonitor")}</span>
+          </button>
+        </div>
         <div className="sidebar-preferences" role="group" aria-label={t("settings.interface")}>
           <AppearanceControls accent={accent} appearance={appearance} onAccentChange={setAccent}
             onAppearanceCycle={() => setAppearance(nextAppearance)}

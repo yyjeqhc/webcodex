@@ -110,6 +110,8 @@ fn model_workflow_preferences_fit_workflow_schema_and_keep_goal_rules_optional()
             assert!(continuation.contains("normal final assistant response now"));
             assert!(continuation.contains("card success is not final"));
             assert!(continuation.contains("without awaiting readiness/follow-up"));
+            assert!(continuation.contains("Reuse one Agent Continuation card per Endpoint/Window"));
+            assert!(continuation.contains("never present per Wake"));
             // Keep the existing startup checkpoint budget in this focused policy gate too.
             assert!(details["checkpoint"].as_str().unwrap().len() <= 480);
             assert!(details["checkpoint"]
@@ -132,6 +134,23 @@ fn model_workflow_preferences_fit_workflow_schema_and_keep_goal_rules_optional()
                 .as_str()
                 .unwrap()
                 .contains("never retry an uncertain prior effect"));
+            let closeout = details["closeout"].as_str().unwrap();
+            for required in [
+                "Before final reply",
+                "MUST finish Jobs",
+                "checkpoint_goal with handoff_attempt_ref",
+                "Ordinary checkpoint is not handoff",
+                "report exact blocker",
+                "after handoff reuse the existing card",
+                "never present per Wake",
+                "Present only on initial setup",
+                "not authority to rotate",
+            ] {
+                assert!(
+                    closeout.contains(required),
+                    "missing closeout requirement: {required}"
+                );
+            }
             assert!(serde_json::to_vec(&details).unwrap().len() < 4096);
         }
     }

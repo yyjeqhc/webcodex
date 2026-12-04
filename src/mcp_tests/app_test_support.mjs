@@ -5,13 +5,14 @@ import { webcrypto } from "node:crypto";
 export const flush = () => new Promise(resolve => setImmediate(resolve));
 
 // Execute the shipped App script with deterministic Host messages and timers.
-export function app(filename, { deliverToolMeta = true, deliverToolStructuredContent = true, crypto = webcrypto, navigator = {} } = {}) {
+export function app(filename, { deliverToolMeta = true, deliverToolStructuredContent = true, crypto = webcrypto, navigator = {}, openai } = {}) {
   const html = readFileSync(new URL(`../${filename}`, import.meta.url), "utf8");
   const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
   const nodes = {};
   const listeners = new Map();
   const timers = new Map();
   const sent = [];
+  const intersectionObservers = new Set();
   const viewport = { scrollY: 0, innerHeight: 800, moves: [] };
   const selection = { value: null };
   let nextTimer = 1;
@@ -55,6 +56,7 @@ export function app(filename, { deliverToolMeta = true, deliverToolStructuredCon
   }
   const document = {
     hidden: false,
+    addEventListener,
     body: element("body"),
     documentElement: element("html"),
     getElementById: id => nodes[id] ||= Object.assign(element(), { documentNode: true }),
@@ -74,12 +76,17 @@ export function app(filename, { deliverToolMeta = true, deliverToolStructuredCon
     return id;
   }
   runInNewContext(script, {
-    document, parent, addEventListener, TextEncoder, crypto, navigator, btoa, atob, Date: HostDate,
+    document, parent, addEventListener, TextEncoder, crypto, navigator, btoa, atob, Date: HostDate, window: { openai },
     // These controller tests do not render canvases. The shipped PDF bundle
     // constructs an identity DOMMatrix on initialization; real graphics/Worker
     // behavior is covered by the browser harness.
     DOMMatrix: class DOMMatrix {},
     ResizeObserver: class ResizeObserver { observe() {} disconnect() {} },
+    IntersectionObserver: class IntersectionObserver {
+      constructor(callback) { this.callback = callback; }
+      observe(target) { this.target = target; intersectionObservers.add(this); }
+      disconnect() { intersectionObservers.delete(this); }
+    },
     performance: { now: () => nowMs },
     getSelection: () => selection.value,
     get scrollY() { return viewport.scrollY; },
@@ -144,6 +151,14 @@ export function app(filename, { deliverToolMeta = true, deliverToolStructuredCon
     async visibility(hidden) {
       document.hidden = hidden;
       emit("visibilitychange", {});
+      await flush();
+    },
+    async intersection(isIntersecting) {
+      for (const observer of intersectionObservers) observer.callback([{ target: observer.target, isIntersecting }]);
+      await flush();
+    },
+    async lifecycle(method, persisted = false) {
+      emit(method, { persisted });
       await flush();
     },
     async teardown(method = "ui/resource-teardown") {

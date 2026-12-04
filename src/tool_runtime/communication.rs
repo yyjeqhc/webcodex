@@ -247,22 +247,39 @@ pub(super) fn serialized_success<T: Serialize>(value: T) -> ToolResult {
 }
 
 pub(super) fn agent_continuation_projection(
+    db: &crate::db::Database,
+    principal: &CommunicationPrincipal,
     bootstrap: crate::db::AgentConversationBootstrapRecord,
     binding: crate::agent_wake::AgentHostBindingStatus,
     observation: Option<crate::agent_wake::McpAppHostBindingObservation>,
     recovery_kind: Option<&str>,
 ) -> serde_json::Value {
     let wake = bootstrap.wake.as_ref();
-    let dispatch_observation = observation.as_ref().and_then(|observation| {
-        if observation.active_wake_id.is_some() && wake.is_none() {
-            Some("continuation_consumed")
-        } else if observation.active_wake_id.as_deref() == wake.map(|wake| wake.wake_id.as_str()) {
-            observation.dispatch_phase.map(|phase| phase.as_str())
-        } else {
-            // A successor Wake must not inherit the previous Attempt's phase.
-            None
-        }
-    });
+    // Durable Wake state, not the lifetime of a process-local claim, owns
+    // delivery truth. Retirement and consumption both remove an unresolved
+    // Wake from bootstrap; only the exact consumption receipt proves takeover.
+    let dispatch_observation = match wake.map(|wake| wake.state) {
+        Some(AgentWakeState::Prepared) => Some("dispatch_prepared"),
+        Some(AgentWakeState::Delivered) => Some("dispatch_accepted"),
+        Some(AgentWakeState::DeliveryUnknown) => Some("dispatch_unknown"),
+        Some(_) => None,
+        None => observation
+            .as_ref()
+            .and_then(|observation| observation.active_wake_id.as_deref())
+            .filter(|wake_id| {
+                matches!(
+                    db.has_consumed_agent_wake(
+                        principal,
+                        &bootstrap.acting_agent.agent_id,
+                        &bootstrap.endpoint.endpoint_id,
+                        bootstrap.endpoint.controller_generation,
+                        wake_id,
+                    ),
+                    Ok(true)
+                )
+            })
+            .map(|_| "continuation_consumed"),
+    };
     json!({
         "agent_continuation": {
             "version": 1,
@@ -586,8 +603,18 @@ impl ToolRuntime {
         if agent.active_endpoint_count != 1 || agent.current_controller_generation < 1 {
             return None;
         }
+        self.current_agent_continuation_ref(principal, &agent.agent_id, Some(agent.current_controller_generation))
+    }
+
+    /// Read the exact current live carrier; a ref is a presentation selector, not authority.
+    pub(super) fn current_agent_continuation_ref(
+        &self,
+        principal: &CommunicationPrincipal,
+        agent_id: &str,
+        expected_generation: Option<i64>,
+    ) -> Option<String> {
         let db = self.communication_db.as_ref()?;
-        let live = match db.current_live_continuation_endpoint(principal, &agent.agent_id) {
+        let live = match db.current_live_continuation_endpoint(principal, agent_id) {
             Ok(live) => live,
             Err(error) => {
                 tracing::warn!(
@@ -598,10 +625,10 @@ impl ToolRuntime {
             }
         };
         let (endpoint_id, generation) = live?;
-        if generation != agent.current_controller_generation {
+        if expected_generation.is_some_and(|expected| generation != expected) {
             return None;
         }
-        self.issue_agent_continuation_ref(principal, &agent.agent_id, &endpoint_id, generation)
+        self.issue_agent_continuation_ref(principal, agent_id, &endpoint_id, generation)
     }
 
     fn resolve_agent_continuation_selector(
@@ -727,6 +754,8 @@ impl ToolRuntime {
             )
         });
         ToolResult::ok(agent_continuation_projection(
+            db,
+            &principal,
             bootstrap,
             binding,
             observation,
@@ -751,6 +780,54 @@ impl ToolRuntime {
             expected_controller_generation,
             binding_id,
         )
+    }
+
+    pub(crate) async fn agent_continuation_bind_and_recover_for_window(
+        &self,
+        auth: Option<&AuthContext>,
+        window: Option<&crate::client_window::ClientWindow>,
+        agent_id: String,
+        endpoint_id: String,
+        expected_controller_generation: i64,
+        binding_id: String,
+    ) -> ToolResult {
+        let result = self.agent_continuation_bind_for_window(
+            auth, window, agent_id.clone(), endpoint_id.clone(),
+            expected_controller_generation, binding_id.clone(),
+        );
+        if !result.success { return result; }
+        // Bind has authenticated this exact Agent/Endpoint. Recover only its
+        // expired unconsumed Goal Attempts using the watchdog's existing fence.
+        if let (Ok(principal), Some(db)) = (communication_principal(auth), self.communication_db.as_ref()) {
+            let scan_db = db.clone();
+            let scan_agent = agent_id.clone();
+            let candidates = tokio::task::spawn_blocking(move || {
+                scan_db.reconnect_goal_recovery_candidates(
+                    &principal, &scan_agent, chrono::Utc::now().timestamp_millis(),
+                )
+            }).await;
+            match candidates {
+                Ok(Ok(page)) => {
+                    let mut changed = false;
+                    for row in &page.observations {
+                        changed |= crate::goal_wake_recovery::recover_expired_attempt(
+                            db, &self.runner_registry, self.agent_continuations.as_ref(), row,
+                        ).await;
+                    }
+                    if changed {
+                        let mut refreshed = self.agent_continuation_state_for_window(
+                            auth, window, agent_id, endpoint_id,
+                            expected_controller_generation, binding_id,
+                        );
+                        if refreshed.success { refreshed.output["state_changed"] = json!(true); }
+                        return refreshed;
+                    }
+                }
+                Ok(Err(error)) => tracing::warn!("Reconnect recovery scan failed: {error}"),
+                Err(error) => tracing::warn!("Reconnect recovery scan worker failed: {error}"),
+            }
+        }
+        result
     }
 
     pub(crate) fn agent_continuation_bind_for_window(
@@ -801,7 +878,7 @@ impl ToolRuntime {
             &endpoint_id,
             expected_controller_generation,
         );
-        let mut output = agent_continuation_projection(bootstrap, binding, observation, None);
+        let mut output = agent_continuation_projection(db, &principal, bootstrap, binding, observation, None);
         output["state_changed"] = json!(true);
         ToolResult::ok(output)
     }
@@ -913,7 +990,7 @@ impl ToolRuntime {
             &current_endpoint_id,
             current_generation,
         );
-        let mut output = agent_continuation_projection(bootstrap, binding, observation, None);
+        let mut output = agent_continuation_projection(db, &principal, bootstrap, binding, observation, None);
         output["endpoint_recovery"] = replacement;
         output["replayed"] = json!(replayed);
         output["state_changed"] = json!(state_changed);
@@ -974,6 +1051,11 @@ impl ToolRuntime {
             crate::agent_wake::McpAppBindingState::RestartRecovery => {
                 (None, Some("host_binding_missing_in_process"))
             }
+            crate::agent_wake::McpAppBindingState::SupersededView => {
+                // Successful, bounded observation: Hosts may erase business
+                // error payloads. No new binding, heartbeat or dispatch.
+                return ToolResult::ok(json!({"view_superseded": true}));
+            }
         };
         let bootstrap = match db.bootstrap_agent_conversation(
             &principal,
@@ -992,6 +1074,8 @@ impl ToolRuntime {
         let binding =
             controller.binding_status(&agent_id, &endpoint_id, expected_controller_generation);
         ToolResult::ok(agent_continuation_projection(
+            db,
+            &principal,
             bootstrap,
             binding,
             observation,
@@ -1165,6 +1249,7 @@ impl ToolRuntime {
             wake_id,
             attempt_id,
             outcome,
+            None,
         )
     }
 
@@ -1180,6 +1265,7 @@ impl ToolRuntime {
         wake_id: String,
         attempt_id: String,
         outcome: String,
+        host_issue: Option<webcodex_tool_contracts::tool_call::AgentHostDispatchIssue>,
     ) -> ToolResult {
         let dispatch_accepted = match outcome.as_str() {
             "dispatch_accepted" => true,
@@ -1195,6 +1281,13 @@ impl ToolRuntime {
                 .with_recovery(RecoveryKind::FixInput)
             }
         };
+        if dispatch_accepted && host_issue.is_some() {
+            return ToolResult::err_with_output(
+                "host_issue is only valid with delivery_unknown",
+                json!({"error_kind":"invalid_dispatch_observation","state_changed":false}),
+            )
+            .with_recovery(RecoveryKind::FixInput);
+        }
         let principal = match communication_principal(auth) {
             Ok(principal) => principal,
             Err(result) => return result,
@@ -1212,19 +1305,26 @@ impl ToolRuntime {
             &wake_id,
             &attempt_id,
             dispatch_accepted,
+            matches!(host_issue, Some(webcodex_tool_contracts::tool_call::AgentHostDispatchIssue::Unsupported)),
         ) {
-            Ok(finished) => ToolResult::ok(json!({
-                "agent_id": agent_id,
-                "endpoint_id": endpoint_id,
-                "controller_generation": expected_controller_generation,
-                "wake_id": finished.wake.wake_id,
-                "attempt_id": attempt_id,
-                "wake_state": finished.wake.state,
-                "wake_revision": finished.wake.revision,
-                "dispatch_observation": finished.dispatch_phase.as_str(),
-                "continuation_consumed": finished.wake.state == AgentWakeState::Consumed,
-                "state_changed": finished.state_changed,
-            })),
+            Ok(finished) => {
+                if !dispatch_accepted && finished.state_changed {
+                    tracing::warn!(wake_id = %wake_id, attempt_id = %attempt_id,
+                        host_issue = ?host_issue, "Host Wake dispatch unconfirmed");
+                }
+                ToolResult::ok(json!({
+                    "agent_id": agent_id,
+                    "endpoint_id": endpoint_id,
+                    "controller_generation": expected_controller_generation,
+                    "wake_id": finished.wake.wake_id,
+                    "attempt_id": attempt_id,
+                    "wake_state": finished.wake.state,
+                    "wake_revision": finished.wake.revision,
+                    "dispatch_observation": finished.dispatch_phase.as_str(),
+                    "continuation_consumed": finished.wake.state == AgentWakeState::Consumed,
+                    "state_changed": finished.state_changed,
+                }))
+            }
             Err(error) => communication_error(error, RecoveryKind::Reconcile),
         }
     }

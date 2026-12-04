@@ -93,19 +93,22 @@ impl ToolRuntime {
                 expected_revision,
                 completed_step_ids,
                 current_step_id,
+                handoff_attempt_ref,
                 summary,
                 idempotency_key,
-            } => self.checkpoint_goal(
-                auth,
-                goal_id,
-                expected_revision,
-                crate::db::GoalCheckpoint {
+            } => {
+                let checkpoint = crate::db::GoalCheckpoint {
                     completed_step_ids,
                     current_step_id,
                     summary,
-                },
-                idempotency_key,
-            ),
+                };
+                if let Some(attempt_ref) = handoff_attempt_ref {
+                    self.checkpoint_goal_with_handoff(auth, goal_id, expected_revision,
+                        checkpoint, idempotency_key, attempt_ref).await
+                } else {
+                    self.checkpoint_goal(auth, goal_id, expected_revision, checkpoint, idempotency_key)
+                }
+            },
 
             ToolCall::GetGoal { goal_id } => self.get_goal(auth, goal_id),
 

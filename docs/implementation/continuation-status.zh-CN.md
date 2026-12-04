@@ -13,6 +13,29 @@ Goal Plan 和 Runtime Console 将**续接条件**与 Host 派发、新回合证�
 不产生逐 Task 控制者 Wake；最后一个匹配才创建一个 Wait Wake。执行 Wake 保持独立。
 `delivery_unknown` 应核对原派发，不得盲目再次发送。
 
+## 消息级载体
+
+Agent continuation v33 将 View 视为可替换的消息级载体，而非永久在线的会话 Host。
+离开视口本身不撤销权限；重新进入视口、页面恢复运行时立即核对精确状态。
+浏览器冻结与 BFCache 暂停分别限制新派发。卸载只解除确切 View 的绑定，
+持久化 Wake 仍由 Server 持有。
+
+Goal 原子 Handoff 成功后停止使用前任 Attempt，并复用当前 Host Window 中已挂载的
+Agent Continuation 卡片。**同一张卡片轮询并处理后续所有 Wake。**
+不得在每轮 Wake、恢复回合、Task handoff 或 Goal checkpoint 后再次调用
+`present_agent_continuation`。仅首次设置，或确认当前 Host Window 已无存活 View
+（例如 iframe 确实卸载/重开，或经授权替换 Endpoint）时，才展示一次新卡片。
+确实需要重新展示时使用当前 `agent_continuation_ref`；旧版 Server 未返回此字段时，
+先通过 `list_agent_identities(agent_id)` 读取确切控制者。显式 null 不改变已提交的 Handoff。
+旧 View 收到权威 `view_superseded` 成功观察后永久停止轮询，不解绑新载体，也不续租旧载体。
+不得仅为刷新 View 而轮换 Endpoint；缺少当前引用、不能展示或绑定被拒绝均是阻塞，
+而非恢复证明。派发结果未知时不得自动重发。
+
+真实验收：连续消费 30 次精确 Wake，全程只使用最初的同一张卡片，**新增卡片数必须为零**。
+重复测试滚出/滚回视口、后台 Tab、冻结/恢复与 iframe 卸载/重挂载；只有确认 View 丢失时
+才允许一次明确重新展示。记录 View 生命周期、generation、准确的 Wake 消费及无重复业务执行证据。
+无头测试夹具或绑定成功不能证明 ChatGPT 实际渲染或无人值守调度。
+
 ## ChatGPT 验收
 
 在显式配置的测试控制者上展示 continuation card，并结束设置回合。下一回合展示确切

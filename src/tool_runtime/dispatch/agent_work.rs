@@ -82,6 +82,7 @@ impl ToolRuntime {
                 assignee_agent_id,
                 attempt_fence,
                 attempt_controller_generation,
+                handoff,
             } => self.start_agent_task_endpoint_continuation_with_selector(
                 auth,
                 attempt_ref,
@@ -90,6 +91,7 @@ impl ToolRuntime {
                 assignee_agent_id,
                 attempt_fence,
                 attempt_controller_generation,
+                handoff.unwrap_or(false),
             ),
 
             ToolCall::StartAgentTaskCodingRun {

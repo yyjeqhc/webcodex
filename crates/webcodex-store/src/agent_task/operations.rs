@@ -665,45 +665,13 @@ impl Database {
             ));
         }
 
-        let attempt_number = task
-            .latest_attempt
-            .as_ref()
-            .map(|attempt| attempt.attempt_number.saturating_add(1))
-            .unwrap_or(1);
-        let attempt_id = allocate_identity(
+        let (attempt_id, _) = Self::insert_agent_task_attempt_in_transaction(
             &transaction,
-            AGENT_TASK_ATTEMPT_ID_PREFIX,
-            "SELECT EXISTS(SELECT 1 FROM wc_agent_task_attempts WHERE attempt_id = ?1)",
+            &task,
+            assignee_agent_id,
+            now,
+            DEFAULT_AGENT_TASK_ATTEMPT_LEASE_MS,
         )?;
-        let attempt_fence = new_proof(AGENT_TASK_ATTEMPT_FENCE_PREFIX);
-        let lease_expires_at = now.saturating_add(DEFAULT_AGENT_TASK_ATTEMPT_LEASE_MS);
-        transaction
-            .execute(
-                "INSERT INTO wc_agent_task_attempts (
-                    attempt_id, task_id, attempt_number, assignee_agent_id, state,
-                    lease_expires_at_unix_ms, attempt_fence, attempt_controller_generation,
-                    created_at_unix_ms, started_at_unix_ms, terminal_at_unix_ms,
-                    terminal_result, terminal_reason
-                 ) VALUES (?1, ?2, ?3, ?4, 'active', ?5, ?6, 1, ?7, ?7, NULL, NULL, NULL)",
-                params![
-                    attempt_id,
-                    task_id,
-                    attempt_number,
-                    assignee_agent_id,
-                    lease_expires_at,
-                    attempt_fence,
-                    now,
-                ],
-            )
-            .map_err(store_error)?;
-        transaction
-            .execute(
-                "UPDATE wc_agent_tasks
-                 SET state = 'active', latest_attempt_id = ?2, updated_at_unix_ms = ?3
-                 WHERE task_id = ?1",
-                params![task_id, attempt_id, now.max(task.updated_at_unix_ms)],
-            )
-            .map_err(store_error)?;
         record_idempotent_resource(
             &transaction,
             principal,
@@ -826,6 +794,28 @@ impl Database {
         pinned_endpoint: Option<(&str, i64)>,
         now: i64,
     ) -> Result<AgentTaskEndpointExecutionMutation, CommunicationStoreError> {
+        let mut conn = self.lock_connection(crate::StoreDomain::AgentTask);
+        let transaction = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(store_error)?;
+        let result = Self::start_agent_task_endpoint_continuation_in_transaction(
+            &transaction,
+            principal,
+            authority,
+            pinned_endpoint,
+            now,
+        )?;
+        transaction.commit().map_err(store_error)?;
+        Ok(result)
+    }
+
+    fn start_agent_task_endpoint_continuation_in_transaction(
+        transaction: &Transaction<'_>,
+        principal: &CommunicationPrincipal,
+        authority: AttemptAuthority<'_>,
+        pinned_endpoint: Option<(&str, i64)>,
+        now: i64,
+    ) -> Result<AgentTaskEndpointExecutionMutation, CommunicationStoreError> {
         let task_id = authority.task_id;
         let attempt_id = authority.attempt_id;
         let assignee_agent_id = authority.assignee_agent_id;
@@ -839,11 +829,7 @@ impl Database {
             &start_identity,
         )
         .expect("AgentTask endpoint continuation identity serializes");
-        let mut conn = self.lock_connection(crate::StoreDomain::AgentTask);
-        let transaction = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(store_error)?;
-        let task = load_owned_task(&transaction, principal, task_id, now)?;
+        let task = load_owned_task(transaction, principal, task_id, now)?;
 
         if let Some(existing_fingerprint) = transaction
             .query_row(
@@ -862,14 +848,13 @@ impl Database {
                     "AgentTaskAttempt Endpoint execution already exists for a different exact start identity",
                 ));
             }
-            let execution = load_endpoint_execution_for_attempt(&transaction, task_id, attempt_id)?
+            let execution = load_endpoint_execution_for_attempt(transaction, task_id, attempt_id)?
                 .ok_or_else(|| {
                     CommunicationStoreError::new(
                         "agent_task_storage_invariant",
                         "AgentTask Endpoint execution disappeared during exact replay",
                     )
                 })?;
-            transaction.commit().map_err(store_error)?;
             return Ok(AgentTaskEndpointExecutionMutation {
                 execution,
                 replayed: true,
@@ -877,10 +862,10 @@ impl Database {
             });
         }
 
-        let _attempt = require_current_attempt(&transaction, &task, authority, now)?;
+        let _attempt = require_current_attempt(transaction, &task, authority, now)?;
         if let Some((endpoint_id, generation)) = pinned_endpoint {
             let endpoint = require_current_endpoint(
-                &transaction,
+                transaction,
                 principal,
                 assignee_agent_id,
                 endpoint_id,
@@ -893,15 +878,43 @@ impl Database {
                 ));
             }
         }
-        if load_coding_run_binding_for_attempt(&transaction, task_id, attempt_id)?.is_some() {
+        if load_coding_run_binding_for_attempt(transaction, task_id, attempt_id)?.is_some() {
             return Err(CommunicationStoreError::new(
                 "agent_task_execution_backend_conflict",
                 "AgentTaskAttempt is already bound to the CodingAgentRun execution backend",
             ));
         }
 
+        // A new TaskAttempt's usual 60-second lease must not expire merely
+        // because an older uncertain Host Wake occupies the dispatch slot.
+        // Grant a one-shot bounded queue reservation in the same transaction
+        // as the new pending Wake. Exact replay cannot refresh this deadline.
+        let predecessor_blocks_dispatch: bool = transaction
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM wc_agent_wakes
+                 WHERE target_agent_id = ?1
+                   AND state IN ('prepared', 'delivered', 'delivery_unknown'))",
+                params![assignee_agent_id],
+                |row| row.get(0),
+            )
+            .map_err(store_error)?;
+        if predecessor_blocks_dispatch {
+            transaction
+                .execute(
+                    "UPDATE wc_agent_task_attempts
+                     SET lease_expires_at_unix_ms = MAX(lease_expires_at_unix_ms, ?3)
+                     WHERE attempt_id = ?1 AND task_id = ?2 AND state = 'active'",
+                    params![
+                        attempt_id,
+                        task_id,
+                        now.saturating_add(AGENT_TASK_ENDPOINT_QUEUED_WAKE_LEASE_MS),
+                    ],
+                )
+                .map_err(store_error)?;
+        }
+
         let wake_id = allocate_identity(
-            &transaction,
+            transaction,
             AGENT_WAKE_ID_PREFIX,
             "SELECT EXISTS(SELECT 1 FROM wc_agent_wakes WHERE wake_id = ?1)",
         )?;
@@ -949,19 +962,314 @@ impl Database {
                 ],
             )
             .map_err(store_error)?;
-        let execution = load_endpoint_execution_for_attempt(&transaction, task_id, attempt_id)?
+        let execution = load_endpoint_execution_for_attempt(transaction, task_id, attempt_id)?
             .ok_or_else(|| {
                 CommunicationStoreError::new(
                     "agent_task_storage_invariant",
                     "AgentTask Endpoint execution disappeared after creation",
                 )
             })?;
-        transaction.commit().map_err(store_error)?;
         Ok(AgentTaskEndpointExecutionMutation {
             execution,
             replayed: false,
             state_changed: true,
         })
+    }
+
+    // Reuse exactly the ordinary Attempt creation path in a handoff transaction.
+    fn insert_agent_task_attempt_in_transaction(
+        transaction: &Transaction<'_>,
+        task: &StoredTask,
+        assignee_agent_id: &str,
+        now: i64,
+        lease_ms: i64,
+    ) -> Result<(String, String), CommunicationStoreError> {
+        let task_id = &task.task_id;
+        let attempt_number = task
+            .latest_attempt
+            .as_ref()
+            .map(|attempt| attempt.attempt_number.saturating_add(1))
+            .unwrap_or(1);
+        let attempt_id = allocate_identity(
+            transaction,
+            AGENT_TASK_ATTEMPT_ID_PREFIX,
+            "SELECT EXISTS(SELECT 1 FROM wc_agent_task_attempts WHERE attempt_id = ?1)",
+        )?;
+        let attempt_fence = new_proof(AGENT_TASK_ATTEMPT_FENCE_PREFIX);
+        let lease_expires_at = now.saturating_add(lease_ms);
+        transaction
+            .execute(
+                "INSERT INTO wc_agent_task_attempts (
+                    attempt_id, task_id, attempt_number, assignee_agent_id, state,
+                    lease_expires_at_unix_ms, attempt_fence, attempt_controller_generation,
+                    created_at_unix_ms, started_at_unix_ms, terminal_at_unix_ms,
+                    terminal_result, terminal_reason
+                 ) VALUES (?1, ?2, ?3, ?4, 'active', ?5, ?6, 1, ?7, ?7, NULL, NULL, NULL)",
+                params![
+                    attempt_id,
+                    task_id,
+                    attempt_number,
+                    assignee_agent_id,
+                    lease_expires_at,
+                    attempt_fence,
+                    now,
+                ],
+            )
+            .map_err(store_error)?;
+        transaction
+            .execute(
+                "UPDATE wc_agent_tasks
+                 SET state = 'active', latest_attempt_id = ?2, updated_at_unix_ms = ?3
+                 WHERE task_id = ?1",
+                params![task_id, attempt_id, now.max(task.updated_at_unix_ms)],
+            )
+            .map_err(store_error)?;
+        Ok((attempt_id, attempt_fence))
+    }
+
+    /// Voluntarily transfer an exact, consumed, unpinned Endpoint Attempt to its
+    /// sole successor. The caller must have finished all external work before
+    /// calling. No Task completion, Provider dispatch, or Host receipt is implied.
+    #[allow(clippy::too_many_arguments)]
+    pub fn handoff_agent_task_endpoint_continuation(
+        &self,
+        principal: &CommunicationPrincipal,
+        task_id: &str,
+        attempt_id: &str,
+        assignee_agent_id: &str,
+        attempt_fence: &str,
+        attempt_controller_generation: i64,
+    ) -> Result<AgentTaskEndpointExecutionMutation, CommunicationStoreError> {
+        let authority = AttemptAuthority::validated(
+            principal,
+            task_id,
+            attempt_id,
+            assignee_agent_id,
+            attempt_fence,
+            attempt_controller_generation,
+        )?;
+        self.handoff_agent_task_endpoint_continuation_with_now(principal, authority, now_unix_ms())
+    }
+
+    /// Watchdog recovery of an expired unbound Attempt or never-consumed, unpinned Goal Wake.
+    /// Reuse the canonical Attempt/Wake transaction. This is not authority to
+    /// replace a consumed model turn. For an abandoned dispatch, reuse the
+    /// canonical retirement rule after both the Host grace and lease expire.
+    pub fn recover_unconsumed_goal_attempt(
+        &self, observed: &crate::ExecutionProgressObservation, now: i64,
+    ) -> Result<Option<String>, CommunicationStoreError> {
+        let mut conn = self.lock_connection(crate::StoreDomain::AgentTask);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(store_error)?;
+        // Recheck the exact observed generation and Goal owner/controller in
+        // the writer transaction. A concurrent consume, reassignment, Goal
+        // completion or manual replacement invalidates the observation.
+        let binding: Option<(String,String,String,Option<String>)> = tx.query_row(
+            "SELECT t.owner_principal_kind,t.owner_principal_digest,t.assignee_agent_id,w.wake_id
+             FROM wc_goals g
+             JOIN wc_goal_correlations c ON c.goal_id=g.goal_id AND c.kind='agent_task'
+             JOIN wc_agent_tasks t ON t.task_id=c.reference_id
+                AND t.owner_principal_kind=g.owner_principal_kind
+                AND t.owner_principal_digest=g.owner_principal_digest
+                AND t.assignee_agent_id=g.controller_agent_id
+             JOIN wc_agent_task_attempts a ON a.attempt_id=t.latest_attempt_id
+                AND a.task_id=t.task_id AND a.assignee_agent_id=t.assignee_agent_id
+             LEFT JOIN wc_agent_task_endpoint_executions x ON x.task_id=t.task_id AND x.attempt_id=a.attempt_id
+             LEFT JOIN wc_agent_wakes w ON w.wake_id=x.wake_id AND w.source_task_id=t.task_id
+                AND w.source_task_attempt_id=a.attempt_id AND w.target_agent_id=t.assignee_agent_id
+             JOIN wc_agent_identities i ON i.agent_id=t.assignee_agent_id
+             WHERE g.goal_id=?1 AND t.task_id=?2 AND a.attempt_id=?3
+               AND a.attempt_controller_generation=?4 AND g.lifecycle='active'
+               AND t.state IN ('active','ready') AND a.state IN ('active','expired')
+               AND a.lease_expires_at_unix_ms<=?5
+               AND t.referenced_project_id=?6
+               AND NOT EXISTS (SELECT 1 FROM wc_agent_task_coding_runs r WHERE r.attempt_id=a.attempt_id)
+               AND ((x.attempt_id IS NULL AND NOT EXISTS (
+                       SELECT 1 FROM wc_agent_wakes prior WHERE prior.source_task_attempt_id=a.attempt_id))
+                    OR (x.pinned_endpoint_id IS NULL AND w.trigger_kind='agent_task_attempt'
+                        AND (w.state IN ('pending','claimed','retired')
+                            OR (w.state IN ('delivered','delivery_unknown') AND w.updated_at_unix_ms<=?7))
+                        AND w.consumed_at_unix_ms IS NULL
+                        AND NOT EXISTS (SELECT 1 FROM wc_agent_wake_attempts wa
+                            WHERE wa.wake_id=w.wake_id AND wa.consumed_at_unix_ms IS NOT NULL)))
+               AND NOT EXISTS (SELECT 1 FROM wc_agent_wakes other
+                   WHERE other.target_agent_id=t.assignee_agent_id
+                     AND (w.wake_id IS NULL OR other.wake_id!=w.wake_id)
+                     AND other.state IN ('prepared','delivered','delivery_unknown'))
+               AND EXISTS (SELECT 1 FROM wc_agent_endpoints e
+                   WHERE e.agent_id=i.agent_id AND e.controller_generation=i.current_controller_generation
+                     AND e.lifecycle='attached' AND e.wake_capable=1 AND e.lease_expires_at_unix_ms>?5)",
+            params![observed.goal_id, observed.task_id, observed.attempt_id,
+                observed.attempt_controller_generation,now,observed.project_id,
+                now.saturating_sub(super::agent_wake::STALE_TASK_DELIVERY_UNKNOWN_MS)],
+            |row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
+        ).optional().map_err(store_error)?;
+        let Some((kind,digest,agent,wake_id))=binding else {return Ok(None);};
+        // Retire the exact abandoned dispatch even when a View stops acquiring
+        // after its read-only projection hides the expired Wake.
+        if let Some(wake_id)=wake_id.as_deref() {
+            super::agent_wake::retire_stale_unconsumed_task_wakes_for_agent(
+                &tx,&agent,Some(wake_id),now)?;
+        }
+        let principal=CommunicationPrincipal{kind,digest};
+        let mut task=load_owned_task(&tx,&principal,&observed.task_id,now)?;
+        materialize_expired_latest_attempt(&tx,&mut task,now)?;
+        if blocking_execution_error(task.latest_coding_run.as_ref()).is_some()
+            || task.latest_attempt.as_ref().is_none_or(|a| a.stored_state!=AgentTaskAttemptState::Expired) {
+            return Ok(None);
+        }
+        retire_pre_dispatch_endpoint_execution_for_attempt(&tx,&observed.attempt_id,now)?;
+        let (id,fence)=Self::insert_agent_task_attempt_in_transaction(
+            &tx,&task,&agent,now,DEFAULT_AGENT_TASK_ATTEMPT_LEASE_MS)?;
+        Self::start_agent_task_endpoint_continuation_in_transaction(
+            &tx,&principal,AttemptAuthority{
+                task_id:&observed.task_id,attempt_id:&id,assignee_agent_id:&agent,
+                attempt_fence:&fence,attempt_controller_generation:1,
+            },None,now)?;
+        tx.commit().map_err(store_error)?;
+        Ok(Some(agent))
+    }
+
+    fn handoff_agent_task_endpoint_continuation_with_now(
+        &self,
+        principal: &CommunicationPrincipal,
+        authority: AttemptAuthority<'_>,
+        now: i64,
+    ) -> Result<AgentTaskEndpointExecutionMutation, CommunicationStoreError> {
+        let mut conn = self.lock_connection(crate::StoreDomain::AgentTask);
+        let transaction = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(store_error)?;
+        let result = Self::handoff_agent_task_endpoint_in_transaction(
+            &transaction, principal, authority, now, false,
+        )?;
+        transaction.commit().map_err(store_error)?;
+        Ok(result)
+    }
+
+    // One canonical handoff transition, also used by Goal checkpoint closeout.
+    pub(crate) fn handoff_agent_task_endpoint_in_transaction(
+        transaction: &Transaction<'_>,
+        principal: &CommunicationPrincipal,
+        authority: AttemptAuthority<'_>,
+        now: i64,
+        atomic_goal_checkpoint: bool,
+    ) -> Result<AgentTaskEndpointExecutionMutation, CommunicationStoreError> {
+        const OP: &str = "handoff_agent_task_endpoint_continuation";
+        let task_id = authority.task_id;
+        let source_attempt_id = authority.attempt_id;
+        let request_hash = task_request_hash(&authority.identity_json());
+        let task = load_owned_task(transaction, principal, task_id, now)?;
+        // The predecessor is the idempotency key. Replaying a lost response can
+        // only return that predecessor's original successor, never another turn.
+        if let Some(successor_id) = lookup_idempotent_resource(
+            &transaction,
+            principal,
+            OP,
+            source_attempt_id,
+            &request_hash,
+        )? {
+            let execution =
+                load_endpoint_execution_for_attempt(&transaction, task_id, &successor_id)?
+                    .ok_or_else(|| {
+                        CommunicationStoreError::new(
+                            "agent_task_storage_invariant",
+                            "Handoff successor execution is missing",
+                        )
+                    })?;
+            return Ok(AgentTaskEndpointExecutionMutation {
+                execution,
+                replayed: true,
+                state_changed: false,
+            });
+        }
+        let source = require_current_attempt(&transaction, &task, authority, now)?;
+        let previous =
+            load_endpoint_execution_for_attempt(&transaction, task_id, source_attempt_id)?;
+        if !previous.is_some_and(|execution| execution.wake_state == AgentWakeState::Consumed)
+            || load_coding_run_binding_for_attempt(&transaction, task_id, source_attempt_id)?
+                .is_some()
+        {
+            return Err(CommunicationStoreError::new(
+                "agent_task_handoff_not_consumed",
+                "Handoff requires an exact consumed Endpoint continuation, not a queued Wake or CodingAgentRun",
+            ));
+        }
+        let pinned: bool = transaction
+            .query_row(
+                "SELECT pinned_endpoint_id IS NOT NULL FROM wc_agent_task_endpoint_executions
+             WHERE task_id = ?1 AND attempt_id = ?2",
+                params![task_id, source_attempt_id],
+                |row| row.get(0),
+            )
+            .map_err(store_error)?;
+        if pinned {
+            return Err(CommunicationStoreError::new(
+                "agent_task_handoff_pinned_endpoint",
+                "A pinned Workbench continuation cannot widen its carrier authority through handoff",
+            ));
+        }
+        // A Goal controller must yield through its atomic checkpoint. Keep
+        // standalone Task handoff and exact predecessor replay unchanged.
+        if !atomic_goal_checkpoint {
+            let controlled_goal: bool = transaction.query_row(
+                "SELECT EXISTS (
+                    SELECT 1 FROM wc_goals g JOIN wc_goal_correlations c ON c.goal_id = g.goal_id
+                    WHERE g.owner_principal_kind = ?1 AND g.owner_principal_digest = ?2
+                    AND g.lifecycle = 'active' AND g.controller_agent_id = ?3
+                    AND c.kind = 'agent_task' AND c.reference_id = ?4
+                )",
+                params![principal.kind, principal.digest, authority.assignee_agent_id, task_id],
+                |row| row.get(0),
+            ).map_err(store_error)?;
+            if controlled_goal {
+                return Err(CommunicationStoreError::new(
+                    "goal_handoff_checkpoint_required",
+                    "Active Goal controller must use checkpoint_goal with the exact handoff_attempt_ref",
+                ));
+            }
+        }
+        // Revoke the predecessor lease, without terminalizing the durable Task.
+        // The same transaction creates the successor and its pending Wake.
+        transaction
+            .execute(
+                "UPDATE wc_agent_task_attempts SET state = 'expired',
+                lease_expires_at_unix_ms = ?2, terminal_at_unix_ms = ?2,
+                terminal_reason = 'voluntary_handoff'
+             WHERE attempt_id = ?1 AND state = 'active'",
+                params![source.attempt_id, now],
+            )
+            .map_err(store_error)?;
+        let (successor_id, successor_fence) = Self::insert_agent_task_attempt_in_transaction(
+            &transaction,
+            &task,
+            authority.assignee_agent_id,
+            now,
+            AGENT_TASK_ENDPOINT_QUEUED_WAKE_LEASE_MS,
+        )?;
+        let successor = AttemptAuthority {
+            task_id,
+            attempt_id: &successor_id,
+            assignee_agent_id: authority.assignee_agent_id,
+            attempt_fence: &successor_fence,
+            attempt_controller_generation: 1,
+        };
+        let result = Self::start_agent_task_endpoint_continuation_in_transaction(
+            &transaction,
+            principal,
+            successor,
+            None,
+            now,
+        )?;
+        record_idempotent_resource(
+            &transaction,
+            principal,
+            OP,
+            source_attempt_id,
+            &request_hash,
+            &successor_id,
+            now,
+        )?;
+        Ok(result)
     }
 
     #[allow(clippy::too_many_arguments)]

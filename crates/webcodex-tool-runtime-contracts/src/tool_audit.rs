@@ -203,6 +203,7 @@ impl ToolCallAuditProjection for ToolCall {
                     wake_id,
                     attempt_id,
                     outcome,
+                    host_issue,
                 },
                 SkillReadFile {
                     project,
@@ -858,6 +859,7 @@ impl ToolCallAuditProjection for ToolCall {
                 expected_revision,
                 completed_step_ids,
                 current_step_id,
+                handoff_attempt_ref,
                 summary,
                 idempotency_key,
             } => serde_json::json!({
@@ -865,6 +867,7 @@ impl ToolCallAuditProjection for ToolCall {
                 "expected_revision": expected_revision,
                 "completed_step_count": completed_step_ids.len(),
                 "current_step_present": current_step_id.is_some(),
+                "handoff_requested": handoff_attempt_ref.is_some(),
                 "summary_bytes": summary.len(),
                 "idempotency_key_present": !idempotency_key.is_empty(),
             }),
@@ -1030,6 +1033,7 @@ impl ToolCallAuditProjection for ToolCall {
                 assignee_agent_id,
                 attempt_fence,
                 attempt_controller_generation,
+                handoff,
             } => typed_agent_task_request_audit(
                 AgentTaskRequestAudit::StartEndpointContinuation,
                 &serde_json::json!({
@@ -1039,6 +1043,7 @@ impl ToolCallAuditProjection for ToolCall {
                     "assignee_agent_id": assignee_agent_id,
                     "attempt_fence": attempt_fence,
                     "attempt_controller_generation": attempt_controller_generation,
+                    "handoff": handoff,
                 }),
             ),
             Self::StartAgentTaskCodingRun {

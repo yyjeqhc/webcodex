@@ -2,7 +2,7 @@ use super::agent_attention::{require_agent_attention_event_for_wake, AgentAttent
 use super::agent_task::{
     clear_endpoint_execution_bindings_for_endpoint_loss_in_transaction,
     fence_agent_task_controllers_for_endpoint_loss,
-    replace_agent_task_attempt_controller_in_transaction, AttemptAuthority,
+    replace_agent_task_attempt_controller_in_transaction, AttemptAuthority, EndpointLossKind,
     AGENT_TASK_ENDPOINT_DISPATCH_GRACE_MS, AGENT_TASK_ENDPOINT_TAKEOVER_LEASE_MS,
 };
 use super::agent_wait::{
@@ -32,6 +32,23 @@ pub(crate) const AGENT_WAKE_CLAIM_FENCE_PREFIX: &str = "wc_wake_claim_";
 pub const AGENT_WAKE_CONSUME_TOKEN_PREFIX: &str = "wc_wake_consume_";
 
 const DEFAULT_WAKE_CLAIM_LEASE_MS: i64 = 30_000;
+// Voluntary handoff is called by the still-running predecessor model turn.
+// Give the Host a bounded opportunity to finish that turn before crossing
+// the next dispatch fence. This is a scheduling grace, NOT a Host-idle proof.
+pub(crate) const VOLUNTARY_HANDOFF_DISPATCH_GRACE_MS: i64 = 30_000;
+// A Host dispatch with no outcome must never be blindly retried. However,
+// an abandoned *notification* cannot fence unrelated future AgentTask work
+// forever. Once the bounded Host scheduling grace has elapsed, retire that
+// exact attention Wake and revoke its consume token; preserve the source
+// event and immutable attempt history for subsequent Goal recovery.
+pub(crate) const STALE_ATTENTION_DELIVERY_UNKNOWN_MS: i64 = 15 * 60_000;
+// An uncertain Inbox wake has no live execution lease, but a newer distinct
+// pending Wake is required before it can safely yield its dispatch fence.
+pub(crate) const STALE_INBOX_DELIVERY_UNKNOWN_MS: i64 = 15 * 60_000;
+// A Task Wake needs both a bounded Host scheduling window and an expired
+// exact source Attempt before an unconsumed dispatch may be retired. Host
+// acceptance alone does not prove that a model turn took over the work.
+pub(crate) const STALE_TASK_DELIVERY_UNKNOWN_MS: i64 = AGENT_TASK_ENDPOINT_DISPATCH_GRACE_MS;
 const MAX_ADAPTER_KIND_CHARS: usize = 64;
 const WAKE_TRIGGER_INBOX_CHANGED: &str = "inbox_changed";
 pub(crate) const WAKE_TRIGGER_AGENT_TASK_ATTEMPT: &str = "agent_task_attempt";
@@ -542,6 +559,9 @@ impl Database {
         }
         release_expired_claims_for_agent(&transaction, agent_id, now)?;
         retire_stale_agent_task_wakes_for_agent(&transaction, agent_id, now)?;
+        retire_stale_unconsumed_attention_wakes_for_agent(&transaction, agent_id, now)?;
+        retire_stale_unconsumed_task_wakes_for_agent(&transaction, agent_id, None, now)?;
+        retire_stale_unconsumed_inbox_wakes_for_agent(&transaction, agent_id, now)?;
         let blocked: bool = transaction
             .query_row(
                 "SELECT EXISTS(
@@ -561,7 +581,8 @@ impl Database {
             .query_row(
                 "SELECT wake_id FROM wc_agent_wakes
                  WHERE target_agent_id = ?1 AND state = 'pending'
-                 ORDER BY created_at_unix_ms, wake_id LIMIT 1",
+                 ORDER BY CASE WHEN trigger_kind = 'agent_task_attempt' THEN 0 ELSE 1 END,
+                          created_at_unix_ms, wake_id LIMIT 1",
                 params![agent_id],
                 |row| row.get(0),
             )
@@ -575,6 +596,32 @@ impl Database {
             CommunicationStoreError::new("wake_not_found", "Selected Agent Wake disappeared")
         })?;
         if selected_wake.trigger_kind == WAKE_TRIGGER_AGENT_TASK_ATTEMPT {
+            // Derive readiness from the authoritative predecessor termination
+            // already persisted by handoff. No new timer, queue or state.
+            // Leave the selected Wake pending (and preserve its priority)
+            // rather than acquiring it and spending its dispatch lease early.
+            let handoff_grace_active: bool = transaction
+                .query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM wc_agent_task_attempts successor
+                        JOIN wc_agent_task_attempts predecessor
+                          ON predecessor.task_id = successor.task_id
+                         AND predecessor.attempt_number = successor.attempt_number - 1
+                        WHERE successor.attempt_id = ?1
+                          AND predecessor.terminal_reason = 'voluntary_handoff'
+                          AND predecessor.terminal_at_unix_ms > ?2
+                    )",
+                    params![
+                        selected_wake.source_task_attempt_id,
+                        now.saturating_sub(VOLUNTARY_HANDOFF_DISPATCH_GRACE_MS)
+                    ],
+                    |row| row.get(0),
+                )
+                .map_err(store_error)?;
+            if handoff_grace_active {
+                transaction.commit().map_err(store_error)?;
+                return Ok(None);
+            }
             bind_agent_task_wake_carrier(
                 &transaction,
                 principal,
@@ -748,6 +795,25 @@ impl Database {
         claim_fence: &str,
         consume_token: &str,
     ) -> Result<AgentWakePrepared, CommunicationStoreError> {
+        self.prepare_agent_wake_dispatch_at(
+            principal, agent_id, endpoint_id, expected_controller_generation,
+            wake_id, attempt_id, claim_fence, consume_token, now_unix_ms(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_agent_wake_dispatch_at(
+        &self,
+        principal: &CommunicationPrincipal,
+        agent_id: &str,
+        endpoint_id: &str,
+        expected_controller_generation: i64,
+        wake_id: &str,
+        attempt_id: &str,
+        claim_fence: &str,
+        consume_token: &str,
+        now: i64,
+    ) -> Result<AgentWakePrepared, CommunicationStoreError> {
         validate_wake_mutation_ids(agent_id, endpoint_id, wake_id, attempt_id)?;
         validate_communication_principal(principal)?;
         validate_proof(
@@ -755,7 +821,6 @@ impl Database {
             AGENT_WAKE_CONSUME_TOKEN_PREFIX,
             "invalid_wake_consume_token",
         )?;
-        let now = now_unix_ms();
         let mut conn = self.lock_connection(crate::StoreDomain::AgentWake);
         let transaction = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -849,6 +914,12 @@ impl Database {
             )
             .map_err(store_error)?;
         let wake = load_wake(&transaction, wake_id)?.expect("prepared Wake must exist");
+        // The external Host callback can outlive the ordinary 60-second
+        // Attempt lease (or deliver a model turn before reporting its result).
+        // Establish the bounded dispatch reservation at the durable fence.
+        reserve_agent_task_endpoint_dispatch_grace_in_transaction(
+            &transaction, principal, &wake, endpoint_id, expected_controller_generation, now,
+        )?;
         let attempt = load_attempt(&transaction, attempt_id)?.expect("prepared Attempt must exist");
         let envelope = wake_envelope(
             &transaction,
@@ -1475,23 +1546,80 @@ impl Database {
                 .ok_or_else(|| {
                     CommunicationStoreError::new("wake_not_found", "Agent Wake does not exist")
                 })?;
+            let observed_at = now_unix_ms();
+            let stale_task = wake.trigger_kind == WAKE_TRIGGER_AGENT_TASK_ATTEMPT
+                && matches!(
+                    wake.state,
+                    AgentWakeState::Delivered | AgentWakeState::DeliveryUnknown
+                )
+                && wake.updated_at_unix_ms
+                    <= observed_at.saturating_sub(STALE_TASK_DELIVERY_UNKNOWN_MS)
+                && agent_task_wake_source_terminal(&conn, &wake, observed_at)?;
+            let stale_inbox = wake.trigger_kind == WAKE_TRIGGER_INBOX_CHANGED
+                && matches!(
+                    wake.state,
+                    AgentWakeState::Delivered | AgentWakeState::DeliveryUnknown
+                )
+                && wake.updated_at_unix_ms
+                    <= observed_at.saturating_sub(STALE_INBOX_DELIVERY_UNKNOWN_MS)
+                && conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM wc_agent_wakes
+                         WHERE target_agent_id = ?1 AND wake_id != ?2 AND state = 'pending')",
+                        params![agent_id, wake.wake_id],
+                        |row| row.get::<_, bool>(0),
+                    )
+                    .map_err(store_error)?;
+            let stale_attention = wake.trigger_kind == WAKE_TRIGGER_ATTENTION_EVENT
+                && matches!(
+                    wake.state,
+                    AgentWakeState::Delivered | AgentWakeState::DeliveryUnknown
+                )
+                && wake.updated_at_unix_ms
+                    <= observed_at.saturating_sub(STALE_ATTENTION_DELIVERY_UNKNOWN_MS);
             (!matches!(
                 wake.state,
                 AgentWakeState::Consumed | AgentWakeState::Retired
-            ))
-            .then_some(wake)
+            ) && !stale_attention
+                && !stale_task
+                && !stale_inbox)
+                .then_some(wake)
         } else {
             let selected_wake_id: Option<String> = conn
                 .query_row(
                     "SELECT wake_id FROM wc_agent_wakes
                      WHERE target_agent_id = ?1 AND state NOT IN ('consumed', 'retired')
+                       AND NOT (trigger_kind = 'attention_event'
+                           AND state IN ('delivered', 'delivery_unknown') AND updated_at_unix_ms <= ?2)
+                       AND NOT (trigger_kind = 'inbox_changed'
+                           AND state IN ('delivered', 'delivery_unknown') AND updated_at_unix_ms <= ?5
+                           AND EXISTS (
+                               SELECT 1 FROM wc_agent_wakes successor
+                               WHERE successor.target_agent_id = wc_agent_wakes.target_agent_id
+                                 AND successor.wake_id != wc_agent_wakes.wake_id
+                                 AND successor.state = 'pending'
+                           ))
+                       AND NOT (trigger_kind = 'agent_task_attempt'
+                           AND state IN ('delivered', 'delivery_unknown') AND updated_at_unix_ms <= ?3
+                           AND EXISTS (
+                               SELECT 1 FROM wc_agent_task_attempts a
+                               WHERE a.attempt_id = source_task_attempt_id
+                                 AND (a.state != 'active' OR a.lease_expires_at_unix_ms <= ?4)
+                           ))
                      ORDER BY CASE
                          WHEN state IN ('prepared', 'delivered', 'delivery_unknown') THEN 0
                          WHEN state = 'claimed' THEN 1
                          ELSE 2
-                     END, created_at_unix_ms, wake_id
+                     END, CASE WHEN trigger_kind = 'agent_task_attempt' THEN 0 ELSE 1 END,
+                     created_at_unix_ms, wake_id
                      LIMIT 1",
-                    params![agent_id],
+                    params![
+                        agent_id,
+                        now_unix_ms().saturating_sub(STALE_ATTENTION_DELIVERY_UNKNOWN_MS),
+                        now_unix_ms().saturating_sub(STALE_TASK_DELIVERY_UNKNOWN_MS),
+                        now_unix_ms(),
+                        now_unix_ms().saturating_sub(STALE_INBOX_DELIVERY_UNKNOWN_MS),
+                    ],
                     |row| row.get(0),
                 )
                 .optional()
@@ -1821,6 +1949,36 @@ impl Database {
         })
     }
 
+    /// A missing unresolved Wake is not evidence of consumption. Check the
+    /// exact durable receipt against the current authorized Endpoint.
+    pub fn has_consumed_agent_wake(
+        &self,
+        principal: &CommunicationPrincipal,
+        agent_id: &str,
+        endpoint_id: &str,
+        expected_controller_generation: i64,
+        wake_id: &str,
+    ) -> Result<bool, CommunicationStoreError> {
+        validate_communication_principal(principal)?;
+        validate_id(agent_id, DURABLE_AGENT_ID_PREFIX, "invalid_agent_id")?;
+        validate_id(endpoint_id, AGENT_ENDPOINT_ID_PREFIX, "invalid_endpoint_id")?;
+        validate_id(wake_id, AGENT_WAKE_ID_PREFIX, "invalid_wake_id")?;
+        let conn = self.lock_connection(crate::StoreDomain::AgentWake);
+        require_current_endpoint(
+            &conn,
+            principal,
+            agent_id,
+            endpoint_id,
+            Some(expected_controller_generation),
+        )?;
+        Ok(load_wake(&conn, wake_id)?.is_some_and(|wake| {
+            wake.target_agent_id == agent_id
+                && wake.state == AgentWakeState::Consumed
+                && wake.consumed_by_endpoint_id.as_deref() == Some(endpoint_id)
+                && wake.consumed_controller_generation == Some(expected_controller_generation)
+        }))
+    }
+
     #[cfg(any(test, feature = "root-test-support"))]
     pub fn agent_wake(
         &self,
@@ -2001,6 +2159,166 @@ fn materialize_agent_task_wake_expiry(
     Ok(())
 }
 
+/// An uncertain Inbox notification must not permanently block *new* work.
+/// Only after Host scheduling grace and only with a distinct pending successor
+/// may the old dispatch fence be retired. No old Host message is resent and no
+/// queued Inbox Delivery is consumed; a late old token is revoked atomically.
+fn retire_stale_unconsumed_inbox_wakes_for_agent(
+    transaction: &Transaction<'_>,
+    agent_id: &str,
+    now: i64,
+) -> Result<(), CommunicationStoreError> {
+    let cutoff = now.saturating_sub(STALE_INBOX_DELIVERY_UNKNOWN_MS);
+    transaction
+        .execute(
+            "UPDATE wc_agent_wake_attempts
+             SET state = 'revoked', revoked_at_unix_ms = COALESCE(revoked_at_unix_ms, ?3)
+             WHERE state IN ('delivered', 'delivery_unknown') AND wake_id IN (
+                 SELECT old.wake_id FROM wc_agent_wakes old
+                 WHERE old.target_agent_id = ?1 AND old.trigger_kind = 'inbox_changed'
+                   AND old.state IN ('delivered', 'delivery_unknown') AND old.updated_at_unix_ms <= ?2
+                   AND EXISTS (
+                       SELECT 1 FROM wc_agent_wakes successor
+                       WHERE successor.target_agent_id = old.target_agent_id
+                         AND successor.wake_id != old.wake_id AND successor.state = 'pending'
+                   )
+             )",
+            params![agent_id, cutoff, now],
+        )
+        .map_err(store_error)?;
+    transaction
+        .execute(
+            "UPDATE wc_agent_wakes
+             SET state = 'retired', revision = revision + 1,
+                 updated_at_unix_ms = MAX(updated_at_unix_ms, ?3),
+                 claimed_attempt_id = NULL, claimed_endpoint_id = NULL,
+                 claimed_controller_generation = NULL, claim_lease_expires_at_unix_ms = NULL
+             WHERE target_agent_id = ?1 AND trigger_kind = 'inbox_changed'
+               AND state IN ('delivered', 'delivery_unknown') AND updated_at_unix_ms <= ?2
+               AND EXISTS (
+                   SELECT 1 FROM wc_agent_wakes successor
+                   WHERE successor.target_agent_id = wc_agent_wakes.target_agent_id
+                     AND successor.wake_id != wc_agent_wakes.wake_id
+                     AND successor.state = 'pending'
+               )",
+            params![agent_id, cutoff, now],
+        )
+        .map_err(store_error)?;
+    Ok(())
+}
+
+/// Resolve only old, unconsumed *attention notifications*. Host acceptance
+/// is not proof of a resumed turn. This never
+/// resends a Host message or touches pending inbox, AgentWait, or executable
+/// AgentTask wakes. The SQLite transaction serializes a racing exact consume:
+/// consumed wins unchanged, or retirement wins and late consume fails closed.
+fn retire_stale_unconsumed_attention_wakes_for_agent(
+    transaction: &Transaction<'_>,
+    agent_id: &str,
+    now: i64,
+) -> Result<(), CommunicationStoreError> {
+    let cutoff = now.saturating_sub(STALE_ATTENTION_DELIVERY_UNKNOWN_MS);
+    transaction
+        .execute(
+            "UPDATE wc_agent_wake_attempts
+             SET state = 'revoked', revoked_at_unix_ms = COALESCE(revoked_at_unix_ms, ?3)
+             WHERE state IN ('delivered', 'delivery_unknown') AND wake_id IN (
+                 SELECT wake_id FROM wc_agent_wakes
+                 WHERE target_agent_id = ?1 AND trigger_kind = 'attention_event'
+                   AND state IN ('delivered', 'delivery_unknown') AND updated_at_unix_ms <= ?2
+             )",
+            params![agent_id, cutoff, now],
+        )
+        .map_err(store_error)?;
+    transaction
+        .execute(
+            "UPDATE wc_agent_wakes
+             SET state = 'retired', revision = revision + 1,
+                 updated_at_unix_ms = MAX(updated_at_unix_ms, ?3),
+                 claimed_attempt_id = NULL, claimed_endpoint_id = NULL,
+                 claimed_controller_generation = NULL, claim_lease_expires_at_unix_ms = NULL
+             WHERE target_agent_id = ?1 AND trigger_kind = 'attention_event'
+               AND state IN ('delivered', 'delivery_unknown') AND updated_at_unix_ms <= ?2",
+            params![agent_id, cutoff, now],
+        )
+        .map_err(store_error)?;
+    Ok(())
+}
+
+/// A stale Task-origin dispatch must never be retried or silently promoted.
+/// Retire only after the old exact Attempt is terminal or its lease expired;
+/// a racing exact consume wins or fails closed in the same SQLite transaction.
+fn agent_task_wake_source_terminal(
+    conn: &Connection,
+    wake: &AgentWakeRecord,
+    now: i64,
+) -> Result<bool, CommunicationStoreError> {
+    let Some(attempt_id) = wake.source_task_attempt_id.as_deref() else {
+        return Ok(false);
+    };
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM wc_agent_task_attempts
+         WHERE attempt_id = ?1 AND (state != 'active' OR lease_expires_at_unix_ms <= ?2))",
+        params![attempt_id, now],
+        |row| row.get(0),
+    )
+    .map_err(store_error)
+}
+
+pub(crate) fn retire_stale_unconsumed_task_wakes_for_agent(
+    transaction: &Transaction<'_>,
+    agent_id: &str,
+    exact_wake_id: Option<&str>,
+    now: i64,
+) -> Result<(), CommunicationStoreError> {
+    let cutoff = now.saturating_sub(STALE_TASK_DELIVERY_UNKNOWN_MS);
+    let wake_ids = {
+        let mut statement = transaction
+            .prepare(
+                "SELECT w.wake_id FROM wc_agent_wakes w
+                 JOIN wc_agent_task_attempts a ON a.attempt_id = w.source_task_attempt_id
+                 WHERE w.target_agent_id = ?1 AND w.trigger_kind = 'agent_task_attempt'
+                   AND w.state IN ('delivered', 'delivery_unknown') AND w.updated_at_unix_ms <= ?2
+                   AND (a.state != 'active' OR a.lease_expires_at_unix_ms <= ?3)
+                   AND (?4 IS NULL OR w.wake_id = ?4)",
+            )
+            .map_err(store_error)?;
+        let rows = statement
+            .query_map(params![agent_id, cutoff, now, exact_wake_id], |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(store_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(store_error)?;
+        rows
+    };
+    for wake_id in wake_ids {
+        let wake = load_wake(transaction, &wake_id)?.expect("selected Task Wake must exist");
+        materialize_agent_task_wake_expiry(transaction, &wake, now)?;
+        transaction
+            .execute(
+                "UPDATE wc_agent_wake_attempts
+                 SET state = 'revoked', revoked_at_unix_ms = COALESCE(revoked_at_unix_ms, ?2)
+                 WHERE wake_id = ?1 AND state IN ('delivered', 'delivery_unknown')",
+                params![wake_id, now],
+            )
+            .map_err(store_error)?;
+        clear_agent_task_wake_carrier(transaction, &wake_id, now)?;
+        transaction
+            .execute(
+                "UPDATE wc_agent_wakes
+                 SET state = 'retired', revision = revision + 1,
+                     updated_at_unix_ms = MAX(updated_at_unix_ms, ?2),
+                     claimed_attempt_id = NULL, claimed_endpoint_id = NULL,
+                     claimed_controller_generation = NULL, claim_lease_expires_at_unix_ms = NULL
+                 WHERE wake_id = ?1 AND state IN ('delivered', 'delivery_unknown')",
+                params![wake_id, now],
+            )
+            .map_err(store_error)?;
+    }
+    Ok(())
+}
+
 fn retire_agent_task_wake_pre_dispatch(
     transaction: &Transaction<'_>,
     wake_id: &str,
@@ -2143,6 +2461,21 @@ fn bind_agent_task_wake_carrier(
         attempt_controller_generation,
     )?;
     replace_agent_task_attempt_controller_in_transaction(transaction, principal, authority, now)?;
+    // This pending Wake has claimed the single-flight Host carrier. Drop
+    // its long queue-only reservation to the ordinary pre-consume dispatch
+    // window; only the exact new model-turn consume grants active-turn time.
+    transaction
+        .execute(
+            "UPDATE wc_agent_task_attempts
+             SET lease_expires_at_unix_ms = MIN(lease_expires_at_unix_ms, ?3)
+             WHERE attempt_id = ?1 AND task_id = ?2 AND state = 'active'",
+            params![
+                task_attempt_id,
+                task_id,
+                now.saturating_add(AGENT_TASK_ENDPOINT_DISPATCH_GRACE_MS),
+            ],
+        )
+        .map_err(store_error)?;
     let changed = transaction
         .execute(
             "UPDATE wc_agent_task_endpoint_executions
@@ -2191,7 +2524,19 @@ fn reserve_agent_task_endpoint_dispatch_grace_in_transaction(
             "Agent Task Wake is missing source_task_attempt_id",
         )
     })?;
-    let grace_expires_at = now.saturating_add(AGENT_TASK_ENDPOINT_DISPATCH_GRACE_MS);
+    // Anchor the one-shot reservation to the durable Prepared timestamp.
+    // A delayed ACK, uncertain dispatch, restart, or repeated reconciliation
+    // may observe the reservation, but must never move its deadline forward.
+    let prepared_at: i64 = transaction
+        .query_row(
+            "SELECT prepared_at_unix_ms FROM wc_agent_wake_attempts
+             WHERE attempt_id = ?1 AND wake_id = ?2 AND endpoint_id = ?3
+               AND controller_generation = ?4",
+            params![wake.claimed_attempt_id, wake.wake_id, endpoint_id, endpoint_controller_generation],
+            |row| row.get(0),
+        )
+        .map_err(store_error)?;
+    let grace_expires_at = prepared_at.saturating_add(AGENT_TASK_ENDPOINT_DISPATCH_GRACE_MS);
     let extended = transaction
         .execute(
             "UPDATE wc_agent_task_attempts
@@ -2395,9 +2740,9 @@ pub(super) fn reconcile_wakes_for_endpoint_loss(
     endpoint_id: &str,
     controller_generation: i64,
     now: i64,
-    fence_task_controller: bool,
+    loss: EndpointLossKind,
 ) -> Result<(), CommunicationStoreError> {
-    if !fence_task_controller {
+    if loss == EndpointLossKind::BindingLost {
         reserve_prepared_agent_task_dispatch_grace_for_endpoint_loss(
             transaction,
             agent_id,
@@ -2406,13 +2751,14 @@ pub(super) fn reconcile_wakes_for_endpoint_loss(
             now,
         )?;
     }
-    if fence_task_controller {
+    if loss.fences_controller() {
         fence_agent_task_controllers_for_endpoint_loss(
             transaction,
             agent_id,
             endpoint_id,
             controller_generation,
             now,
+            loss,
         )?;
     }
     clear_endpoint_execution_bindings_for_endpoint_loss_in_transaction(
@@ -2421,7 +2767,7 @@ pub(super) fn reconcile_wakes_for_endpoint_loss(
         endpoint_id,
         controller_generation,
         now,
-        fence_task_controller,
+        loss,
     )?;
     transaction
         .execute(
@@ -2512,7 +2858,7 @@ fn expire_stale_endpoints(
             &endpoint_id,
             generation,
             now,
-            true,
+            EndpointLossKind::LeaseExpired,
         )?;
     }
     Ok(())
@@ -2668,7 +3014,7 @@ fn wake_envelope(
             )
             .map_err(store_error)?;
         let resume_hint = format!(
-                "WebCodex AgentTask continuation.\n\nagent_id={}\nendpoint_id={}\ncontroller_generation={}\nwake_id={}\nconsume_token={}\ntask_id={}\nattempt_id={}\nattempt_fence={}\nattempt_controller_generation={}\n\nBootstrap this exact Wake with bootstrap_agent_conversation, consume it immediately with consume_agent_wake, then read_agent_task(task_id). Exact consume establishes the bounded 30-minute active-turn reservation only if this Attempt is still current. Work only if the Task still names this active Attempt with the same assignee/fence/generation; otherwise stop.\nComplete only this exact Attempt with complete_agent_task_attempt. Near reservation expiry, heartbeat_agent_task_attempt before expiry using this wake_id/consume_token as active-turn proof.\n",
+                "WebCodex AgentTask continuation.\n\nagent_id={}\nendpoint_id={}\ncontroller_generation={}\nwake_id={}\nconsume_token={}\ntask_id={}\nattempt_id={}\nattempt_fence={}\nattempt_controller_generation={}\n\nbootstrap_agent_conversation; consume_agent_wake immediately; read_agent_task. Consume: bounded 30-minute active-turn reservation if still current. Latest Attempt, same assignee/fence/generation.\nUnfinished Goal: before final reply MUST finish Jobs, reconcile effects, get_goal; checkpoint_goal(handoff_attempt_ref=attempt_ref from read_agent_task). Require successful atomic handoff; stop old work. No final reply instead of handoff; report blocker. Mid-turn omit ref. After successful handoff, reuse the existing Agent Continuation card for later Wakes; never present per Wake. Present only for initial setup or when no live View exists; use current ref. Never rotate blindly; final reply. Standalone: handoff=true. Done: complete_agent_task_attempt. heartbeat_agent_task_attempt with wake_id/consume_token before expiry (active-turn proof).\n",
                 wake.target_agent_id,
                 endpoint_id,
                 controller_generation,

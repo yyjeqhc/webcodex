@@ -232,6 +232,99 @@ async fn project_active_job_query_is_not_truncated_and_unregister_fences_starts(
 }
 
 #[tokio::test]
+async fn goal_project_quiescence_requires_live_inventory_and_no_pending_or_active_work() {
+    let registry = RunnerRegistry::default();
+    let access = auth_context(Some("alice"), false);
+    let foreign = auth_context(Some("bob"), false);
+    let project = "agent:oe:repo";
+    let check = || registry.with_goal_project_quiescence(Some(&access), project, |quiet| quiet);
+    assert!(!check().await);
+    register_with_instance(&registry, "oe", "goal-fence").await;
+    let mut registered = project_summary("repo", "/fixture");
+    registered.registration_incarnation = Some(uuid::Uuid::new_v4().to_string());
+    registry.upsert_runner_project_for_instance("oe", "goal-fence", registered).await.unwrap();
+    assert!(check().await);
+    assert!(!registry.with_goal_project_quiescence(Some(&foreign), project, |quiet| quiet).await);
+    // Another Project's exact admitted Job and pending start must not block this
+    // Goal on the shared Runner. Unknown/missing attribution remains blocking.
+    let other = "agent:oe:other";
+    let mut registered_other = project_summary("other", "/other-fixture");
+    registered_other.registration_incarnation = Some(uuid::Uuid::new_v4().to_string());
+    registry.upsert_runner_project_for_instance("oe", "goal-fence", registered_other).await.unwrap();
+    let mut other_request = shell_job_start_request("oe", "echo other", Some(60));
+    other_request.context.project_id = Some(other.into());
+    let other_job = registry.start_job(other_request, "alice".into(), None, None).await.unwrap();
+    assert!(check().await, "exact unrelated Project work must not block handoff");
+    let other_request_id = {
+        let mut inner = registry.inner.lock().await;
+        let job = inner.jobs_by_id.get_mut(&other_job.job_id).unwrap();
+        let id = job.request_id.clone().unwrap();
+        job.project_id = None;
+        id
+    };
+    assert!(!check().await, "missing Project attribution fails closed");
+    {
+        let mut inner = registry.inner.lock().await;
+        let job = inner.jobs_by_id.get_mut(&other_job.job_id).unwrap();
+        job.project_id = Some(other.into());
+        job.lifecycle = crate::state::JobLifecycleState::Completed;
+        inner.pending_by_id.remove(&other_request_id).unwrap();
+    }
+    assert!(check().await);
+
+    let mut request = shell_job_start_request("oe", "echo fixture", Some(60));
+    request.context.project_id = Some(project.into());
+    let job = registry.start_job(request, "alice".into(), None, None).await.unwrap();
+    assert!(!check().await);
+    let request_id = {
+        let mut inner = registry.inner.lock().await;
+        let job = inner.jobs_by_id.get_mut(&job.job_id).unwrap();
+        job.visibility = crate::state::ShellJobVisibility::HiddenUntilHandoff;
+        job.lifecycle = crate::state::JobLifecycleState::Completed;
+        job.request_id.clone().unwrap()
+    };
+    // A pending request remains authoritative even if the Job is terminal.
+    assert!(!check().await);
+    registry.inner.lock().await.pending_by_id.remove(&request_id).unwrap();
+    assert!(check().await);
+    {
+        let mut inner = registry.inner.lock().await;
+        inner.jobs_by_id.get_mut(&job.job_id).unwrap().lifecycle = crate::state::JobLifecycleState::Running;
+    }
+    assert!(!check().await, "hidden active work blocks transition");
+    {
+        let mut inner = registry.inner.lock().await;
+        inner.jobs_by_id.get_mut(&job.job_id).unwrap().lifecycle = crate::state::JobLifecycleState::Completed;
+        inner.runners.get_mut("oe").unwrap().last_seen = 0;
+    }
+    assert!(!check().await, "offline Runner is not quiescence proof");
+}
+
+#[tokio::test]
+async fn goal_quiescence_does_not_starve_on_exact_other_project_job() {
+    let registry = RunnerRegistry::default();
+    let access = auth_context(Some("alice"), false);
+    register_with_instance(&registry, "oe", "goal-fence").await;
+    for (id, path) in [("repo", "/fixture"), ("other", "/other-fixture")] {
+        let mut registered = project_summary(id, path);
+        registered.registration_incarnation = Some(uuid::Uuid::new_v4().to_string());
+        registry.upsert_runner_project_for_instance("oe", "goal-fence", registered).await.unwrap();
+    }
+    let quiet = || registry.with_goal_project_quiescence(Some(&access), "agent:oe:repo", |quiet| quiet);
+    let mut request = shell_job_start_request("oe", "echo fixture", Some(60));
+    request.context.project_id = Some("agent:oe:other".into());
+    let job = registry.start_job(request, "alice".into(), None, None).await.unwrap();
+    assert!(quiet().await, "a correlated different-project start must not starve this Goal");
+    assert!(!registry.with_goal_project_quiescence(Some(&access), "agent:oe:other", |quiet| quiet).await);
+    {
+        let mut inner = registry.inner.lock().await;
+        let request_id = inner.jobs_by_id[&job.job_id].request_id.clone().unwrap();
+        inner.pending_by_id.get_mut(&request_id).unwrap().job_id = None;
+    }
+    assert!(!quiet().await, "missing authoritative pending/Job correlation remains fail-closed");
+}
+
+#[tokio::test]
 async fn legacy_session_binding_observes_jobs_and_pending_requests_without_dispatching() {
     let registry = RunnerRegistry::default();
     let access = auth_context(Some("alice"), false);

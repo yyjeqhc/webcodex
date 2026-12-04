@@ -1668,6 +1668,21 @@ impl RunnerRegistry {
         auth: Option<&crate::RunnerAccess>,
         runtime_project_ids: &[&str],
     ) -> HashMap<String, usize> {
+        self.count_project_jobs(auth, runtime_project_ids, false).await
+    }
+
+    /// Server watchdog only: include hidden structured executions as well
+    /// as public Jobs. Do not expose this aggregate to a caller.
+    pub async fn count_watchdog_active_project_jobs(
+        &self, runtime_project_ids: &[&str],
+    ) -> HashMap<String, usize> {
+        self.count_project_jobs(None, runtime_project_ids, true).await
+    }
+
+    async fn count_project_jobs(
+        &self, auth: Option<&crate::RunnerAccess>,
+        runtime_project_ids: &[&str], include_hidden: bool,
+    ) -> HashMap<String, usize> {
         let mut counts: HashMap<String, usize> = runtime_project_ids
             .iter()
             .map(|id| ((*id).to_string(), 0))
@@ -1681,12 +1696,12 @@ impl RunnerRegistry {
         let job_ids = inner.jobs_by_id.active_ids();
         for job_id in job_ids {
             let eligible = inner.jobs_by_id.get(&job_id).is_some_and(|job| {
-                job.visibility == ShellJobVisibility::Public
+                (include_hidden || job.visibility == ShellJobVisibility::Public)
                     && job
                         .project_id
                         .as_ref()
                         .is_some_and(|id| counts.contains_key(id))
-                    && shell_job_visible_to_auth(auth, &inner, job)
+                    && (include_hidden || shell_job_visible_to_auth(auth, &inner, job))
             });
             if !eligible {
                 continue;

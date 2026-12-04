@@ -38,14 +38,9 @@ impl ToolRuntime {
                 endpoint_id,
                 expected_controller_generation,
                 binding_id,
-            } => self.agent_continuation_bind_for_window(
-                auth,
-                window,
-                agent_id,
-                endpoint_id,
-                expected_controller_generation,
-                binding_id,
-            ),
+            } => self.agent_continuation_bind_and_recover_for_window(
+                auth, window, agent_id, endpoint_id, expected_controller_generation, binding_id,
+            ).await,
 
             ToolCall::AgentContinuationRecoverEndpoint {
                 agent_id,
@@ -115,6 +110,7 @@ impl ToolRuntime {
                 wake_id,
                 attempt_id,
                 outcome,
+                host_issue,
             } => self.agent_continuation_wake_finish_for_window(
                 auth,
                 window,
@@ -125,6 +121,7 @@ impl ToolRuntime {
                 wake_id,
                 attempt_id,
                 outcome,
+                host_issue,
             ),
 
             ToolCall::AgentContinuationUnbind {

@@ -2582,3 +2582,48 @@ async fn revise_goal_plan_dispatch_updates_card_handoff_and_closeout_without_exe
     injected_status["steps"][1]["status"] = "completed".into();
     assert!(ToolCall::from_tool_name("revise_goal_plan", injected_status).is_err());
 }
+
+#[tokio::test]
+async fn reconnect_immediately_recovers_expired_unconsumed_goal_attempt_once() {
+    let fixture = Workflow::new(true).await;
+    let owner = fixture.principal();
+    let task = fixture.db.create_agent_task(&owner, crate::db::NewAgentTask {
+        title: "Reconnect recovery".into(), instruction: "Resume exact Goal".into(),
+        assignee_agent_id: Some(fixture.agent_id.clone()), source_conversation_id: None,
+        source_message_id: None, referenced_project_id: Some(fixture.project.clone()),
+        idempotency_key: "reconnect-task".into(),
+    }).unwrap().task.summary.task_id;
+    fixture.db.associate_goal_agent_task(&owner, &fixture.goal_id, &task, "reconnect-link").unwrap();
+    let original = fixture.db.start_agent_task_attempt(&owner, &task, &fixture.agent_id, "reconnect-attempt").unwrap();
+    let execution = fixture.runtime.start_agent_task_endpoint_continuation(
+        Some(&fixture.auth), task.clone(), original.attempt.attempt_id.clone(), fixture.agent_id.clone(),
+        original.attempt_fence.clone(), original.attempt.attempt_controller_generation,
+    );
+    assert!(execution.success, "{:?}", execution.output);
+    let wake = execution.output["execution"]["wake_id"].as_str().unwrap();
+    fixture.db.conn_for_tests().execute(
+        "UPDATE wc_agent_task_attempts SET lease_expires_at_unix_ms=?1 WHERE attempt_id=?2",
+        rusqlite::params![chrono::Utc::now().timestamp_millis()-1000, original.attempt.attempt_id],
+    ).unwrap();
+    let endpoint = fixture.runtime.attach_agent_endpoint(Some(&fixture.auth),
+        webcodex_tool_contracts::RotateAgentContinuationEndpointInput {
+            agent_id: fixture.agent_id.clone(), host: "ChatGPT".into(),
+            client_attachment_id: Some("reconnect-view".into()), idempotency_key: "reconnect-endpoint".into(),
+        });
+    assert!(endpoint.success, "{:?}", endpoint.output);
+    let endpoint_id = endpoint.output["endpoint"]["endpoint_id"].as_str().unwrap().to_owned();
+    let generation = endpoint.output["endpoint"]["controller_generation"].as_i64().unwrap();
+    let binding = format!("wc_host_binding_{}", webcodex_core::compact::encode([0x61;16]));
+    let window = crate::client_window::ClientWindow::for_test(WINDOW);
+    for _ in 0..2 {
+        let bound = fixture.runtime.agent_continuation_bind_and_recover_for_window(
+            Some(&fixture.auth), Some(&window), fixture.agent_id.clone(), endpoint_id.clone(), generation, binding.clone(),
+        ).await;
+        assert!(bound.success, "{:?}", bound.output);
+        assert_eq!(bound.output["state_changed"], true);
+    }
+    assert_eq!(fixture.db.agent_wake(wake).unwrap().unwrap().state, crate::db::AgentWakeState::Retired);
+    let conn = fixture.db.conn_for_tests();
+    let count: i64 = conn.query_row("SELECT COUNT(*) FROM wc_agent_task_attempts WHERE task_id=?1", [&task], |row| row.get(0)).unwrap();
+    assert_eq!(count, 2, "Reconnect must create exactly one safe successor, not duplicate dispatch");
+}

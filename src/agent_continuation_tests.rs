@@ -1366,6 +1366,44 @@ fn mcp_app_restart_recovery_fingerprint_fences_replaced_and_unbound_views() {
 }
 
 #[test]
+fn newer_same_window_card_retires_old_view_without_rotating_endpoint() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = Arc::new(Database::open(&temp.path().join("card-refresh.db")).unwrap());
+    let runtime = runtime_with_db(db.clone());
+    let agent = create_agent(&runtime, "card-refresh-agent", "Card Refresh Agent",
+        "card refresh", "card-refresh-label", "card-refresh-create");
+    let (endpoint, generation) = attach(&runtime, &agent, "card-refresh-endpoint");
+    let window = crate::client_window::ClientWindow::for_test("card-refresh-window");
+    let foreign = crate::client_window::ClientWindow::for_test("card-refresh-other");
+    let mut previous: Option<String> = None;
+    // New message Views replace the same generation; old Views never renew it.
+    for binding in ["wc_host_binding_qqqqqqqqqqqqqqqqqqqqqg",
+                    "wc_host_binding_EREREREREREREREREREREQ",
+                    "wc_host_binding_mZmZmZmZmZmZmZmZmZmZmQ"] {
+        let fresh = runtime.agent_continuation_bind_for_window(None, Some(&window),
+            agent.clone(), endpoint.clone(), generation, binding.into());
+        assert!(fresh.success, "{:?}", fresh.output);
+        if let Some(old) = previous {
+            let retired = runtime.agent_continuation_state_for_window(None, Some(&window),
+                agent.clone(), endpoint.clone(), generation, old.clone());
+            assert!(retired.success, "{:?}", retired.output);
+            assert_eq!(retired.output, serde_json::json!({"view_superseded": true}));
+            let denied = runtime.agent_continuation_state_for_window(None, Some(&foreign),
+                agent.clone(), endpoint.clone(), generation, old.clone());
+            assert!(!denied.success);
+            let _ = runtime.agent_continuation_unbind_for_window(None, Some(&window),
+                agent.clone(), endpoint.clone(), generation, old);
+        }
+        let live = runtime.agent_continuation_state_for_window(None, Some(&window),
+            agent.clone(), endpoint.clone(), generation, binding.into());
+        assert!(live.success, "{:?}", live.output);
+        assert_eq!(live.output["agent_continuation"]["host_binding"]["bound"], true);
+        assert_eq!(live.output["agent_continuation"]["controller_generation"], generation);
+        previous = Some(binding.into());
+    }
+}
+
+#[test]
 fn mcp_app_restart_refresh_recovers_only_same_client_window_without_attachment_shortcut() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("restart-refresh-window.db");
@@ -1905,6 +1943,7 @@ fn mcp_app_expired_endpoint_replacement_recovers_same_window_card_and_pending_wa
         wake_id.clone(),
         attempt_id,
         "dispatch_accepted".to_string(),
+        None,
     );
     assert!(acknowledged.success, "{:?}", acknowledged.output);
     let consumed = runtime.consume_agent_wake(
@@ -2807,6 +2846,7 @@ fn mcp_app_dispatch_grace_then_consume_promotes_and_polling_never_slides() {
     );
     assert_eq!(acquired["wake"]["wake_id"], wake_id);
     let wake_attempt_id = acquired["wake"]["attempt_id"].as_str().unwrap().to_string();
+    let claimed_lease = task_attempt_lease_expires_at(&fixture.db, &task_attempt_id);
     let (_, automatic_message) = prepare_mcp_app(
         &fixture.runtime,
         &fixture.receiver,
@@ -2830,10 +2870,8 @@ fn mcp_app_dispatch_grace_then_consume_promotes_and_polling_never_slides() {
     );
     assert!(host_ack.success, "{:?}", host_ack.output);
     let dispatch_grace_lease = task_attempt_lease_expires_at(&fixture.db, &task_attempt_id);
-    assert!(
-        dispatch_grace_lease > pre_takeover_lease,
-        "first accepted Host dispatch must establish the bounded scheduling grace"
-    );
+    assert!(pre_takeover_lease > claimed_lease, "Prepared establishes scheduling grace before the Host call");
+    assert_eq!(dispatch_grace_lease, pre_takeover_lease, "Host acceptance must not slide the Prepared grace");
     let host_ack_replay = fixture.runtime.agent_continuation_wake_finish(
         None,
         fixture.receiver.clone(),
@@ -2893,6 +2931,88 @@ fn mcp_app_dispatch_grace_then_consume_promotes_and_polling_never_slides() {
             "MCP App state/Endpoint heartbeat must never slide the TaskAttempt active-turn lease"
         );
     }
+    // The consumed turn explicitly hands off only after its work is finished.
+    let task_id = resume_field(&automatic_message, "task_id");
+    let current = fixture.runtime.read_agent_task(None, task_id.clone());
+    let current_ref = current.output["task"]["summary"]["attempt_ref"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let handoff = || {
+        fixture
+            .runtime
+            .start_agent_task_endpoint_continuation_with_selector(
+                None,
+                Some(current_ref.clone()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                true,
+            )
+    };
+    let next = handoff();
+    assert!(next.success, "{:?}", next.output);
+    assert_eq!(next.output["execution"]["wake_state"], "pending");
+    let next_wake = next.output["execution"]["wake_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let replay = handoff();
+    assert!(replay.success, "{:?}", replay.output);
+    assert_eq!(replay.output["replayed"], true);
+    assert_eq!(replay.output["execution"]["wake_id"], next_wake);
+    // Voluntary handoff now has a bounded pre-dispatch grace. Exercise the
+    // authoritative state transition without sleeping or weakening production.
+    let deferred = acquire_mcp_app(
+        &fixture.runtime,
+        &fixture.receiver,
+        &fixture.receiver_endpoint,
+        fixture.receiver_generation,
+        &binding,
+    );
+    assert!(deferred["wake"].is_null(), "predecessor grace must defer dispatch");
+    assert_eq!(fixture.db.conn_for_tests().execute(
+        "UPDATE wc_agent_task_attempts SET terminal_at_unix_ms = terminal_at_unix_ms - 31000
+         WHERE attempt_id = ?1 AND terminal_reason = 'voluntary_handoff'",
+        rusqlite::params![task_attempt_id],
+    ).unwrap(), 1);
+    let acquired = acquire_mcp_app(
+        &fixture.runtime,
+        &fixture.receiver,
+        &fixture.receiver_endpoint,
+        fixture.receiver_generation,
+        &binding,
+    );
+    assert_eq!(acquired["wake"]["wake_id"], next_wake);
+    let wake_attempt_id = acquired["wake"]["attempt_id"].as_str().unwrap();
+    let (_, successor_message) = prepare_mcp_app(
+        &fixture.runtime,
+        &fixture.receiver,
+        &fixture.receiver_endpoint,
+        fixture.receiver_generation,
+        &binding,
+        &next_wake,
+        wake_attempt_id,
+    );
+    assert!(successor_message.contains("handoff=true"));
+    assert!(successor_message.chars().count() <= 1536);
+    let consumed = fixture.runtime.consume_agent_wake(
+        None,
+        fixture.receiver.clone(),
+        fixture.receiver_endpoint.clone(),
+        fixture.receiver_generation,
+        next_wake,
+        resume_field(&successor_message, "consume_token"),
+    );
+    assert!(consumed.success, "{:?}", consumed.output);
+    let current = fixture.runtime.read_agent_task(None, task_id);
+    assert_eq!(
+        current.output["task"]["summary"]["latest_attempt"]["attempt_number"],
+        2
+    );
+    assert_eq!(current.output["task"]["summary"]["state"], "active");
 }
 
 #[test]
@@ -2958,6 +3078,7 @@ fn mcp_app_delivery_unknown_gets_same_one_shot_dispatch_grace() {
         &binding,
     );
     let wake_attempt_id = acquired["wake"]["attempt_id"].as_str().unwrap().to_string();
+    let claimed_lease = task_attempt_lease_expires_at(&fixture.db, &task_attempt_id);
     let (_, automatic_message) = prepare_mcp_app(
         &fixture.runtime,
         &fixture.receiver,
@@ -2980,7 +3101,8 @@ fn mcp_app_delivery_unknown_gets_same_one_shot_dispatch_grace() {
     );
     assert!(unknown.success, "{:?}", unknown.output);
     let dispatch_grace = task_attempt_lease_expires_at(&fixture.db, &task_attempt_id);
-    assert!(dispatch_grace > pre_dispatch_lease);
+    assert!(pre_dispatch_lease > claimed_lease);
+    assert_eq!(dispatch_grace, pre_dispatch_lease);
     let replay = fixture.runtime.agent_continuation_wake_finish(
         None,
         fixture.receiver.clone(),
@@ -3346,6 +3468,41 @@ fn mcp_app_fifty_message_burst_coalesces_to_one_current_attempt() {
     assert_eq!(first["wake"]["attempt_id"], replay["wake"]["attempt_id"]);
     assert_eq!(replay["wake"]["replayed"], true);
     assert_eq!(count(&fixture.db, "wc_agent_wakes"), 1);
+}
+
+#[tokio::test]
+async fn unsupported_host_method_quarantines_only_exact_live_carrier() {
+    let fixture = mcp_continuation_fixture("unsupported-host");
+    let runtime = fixture.runtime.clone().with_model_workflow_policy(
+        crate::model_workflow::ModelWorkflowPolicy::from_values(None, Some("unattended")).unwrap(),
+    );
+    let r = &runtime;
+    let a = &fixture.receiver;
+    let e = &fixture.receiver_endpoint;
+    let g = fixture.receiver_generation;
+    let binding = bind_mcp_app(r, a, e, g);
+    post_fixture_message(&fixture, "durable pending work", "unsupported-first");
+    assert_eq!(listed_agent(r, a)["production_auto_resume_available"], true);
+    let acquired = acquire_mcp_app(r, a, e, g, &binding);
+    let w = acquired["wake"]["wake_id"].as_str().unwrap();
+    let attempt = acquired["wake"]["attempt_id"].as_str().unwrap();
+    prepare_mcp_app(r, a, e, g, &binding, w, attempt);
+    let finish = r.agent_continuation_wake_finish_for_window(None, None, a.clone(), e.clone(), g,
+        binding.clone(), w.into(), attempt.into(), "delivery_unknown".into(),
+        Some(webcodex_tool_contracts::tool_call::AgentHostDispatchIssue::Unsupported));
+    assert!(finish.success, "{:?}", finish.output);
+    assert_eq!(listed_agent(r, a)["production_auto_resume_available"], false);
+    assert_eq!(fixture.db.agent_wake(w).unwrap().unwrap().state, AgentWakeState::DeliveryUnknown);
+    assert!(acquire_mcp_app(r, a, e, g, &binding)["wake"].is_null());
+    let rebound = r.agent_continuation_bind(None, a.clone(), e.clone(), g, binding.clone());
+    assert!(rebound.success);
+    assert_eq!(listed_agent(r, a)["production_auto_resume_available"], false,
+        "same View cannot erase its explicit unsupported result");
+    let fresh = bind_mcp_app(r, a, e, g);
+    assert_ne!(fresh, binding);
+    assert_eq!(listed_agent(r, a)["production_auto_resume_available"], true);
+    assert_eq!(fixture.db.agent_wake(w).unwrap().unwrap().state, AgentWakeState::DeliveryUnknown,
+        "new carrier must not replay old unknown dispatch");
 }
 
 #[test]

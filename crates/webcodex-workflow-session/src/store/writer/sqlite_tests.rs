@@ -545,6 +545,10 @@ fn busy_writer_recovers_without_new_notifications() {
     loop {
         let writer = store.persistence_observation().writer.unwrap();
         if writer.failed_attempts > 0 {
+            assert_eq!(
+                writer.acquisition_contention_failures,
+                writer.failed_attempts
+            );
             assert_eq!(writer.pending_notifications, 1);
             break;
         }
@@ -559,6 +563,10 @@ fn busy_writer_recovers_without_new_notifications() {
         let writer = store.persistence_observation().writer.unwrap();
         if writer.pending_notifications == 0 {
             assert_eq!(writer.failed_attempts, 1);
+            assert_eq!(
+                serde_json::to_value(&writer).unwrap()["acquisition_contention_failures"],
+                1
+            );
             assert!(writer.last_attempt.unwrap().success);
             break;
         }
@@ -603,6 +611,7 @@ fn busy_writer_stops_after_bounded_automatic_retries() {
     std::thread::sleep(Duration::from_millis(800));
     let writer = store.persistence_observation().writer.unwrap();
     assert_eq!(writer.failed_attempts, 3);
+    assert_eq!(writer.acquisition_contention_failures, 3);
     assert_eq!(writer.pending_notifications, 1);
     lock.commit().unwrap();
     store.flush_persistence();

@@ -1039,10 +1039,12 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
         }
       }
       if (!accepted) {
-        // A timeout is not evidence of a failed replacement. The same exact
-        // Window/endpoint recovery request can be replayed after cooldown.
-        // Do not re-arm on a definitive refusal or malformed identity.
-        if (!tornDown && snapshotIsCurrent(stale) && lastError?.hostFailureKind === "bridge-timeout") {
+        // A timeout or Host cancellation may lose the response to a committed
+        // replacement. Re-arm only the same exact, replay-safe recovery after
+        // cooldown, never Host message dispatch or a rejected identity.
+        const recoveryInterrupted = lastError?.hostFailureKind === "bridge-timeout"
+          || lastError?.hostFailureKind === "bridge-cancelled";
+        if (!tornDown && snapshotIsCurrent(stale) && recoveryInterrupted) {
           endpointRecoveryRetryAt = performance.now() + LIVE_ENDPOINT_RETRY_MS;
           el("binding").textContent = "Reconnecting";
           el("status").textContent = "Connection interrupted · retrying…";
@@ -1338,7 +1340,7 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
 
   request("ui/initialize", {
     protocolVersion: APP_PROTOCOL,
-    appInfo: { name: "webcodex-agent-continuation-app", title: "WebCodex Agent Continuation", version: "36.0.0" },
+    appInfo: { name: "webcodex-agent-continuation-app", title: "WebCodex Agent Continuation", version: "37.0.0" },
     appCapabilities: { availableDisplayModes: ["fullscreen", "inline", "pip"] },
   }).then(result => {
     if (tornDown) return;

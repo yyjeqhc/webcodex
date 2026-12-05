@@ -7,7 +7,7 @@ Gateway tools. This procedure is the dogfood/publication gate for future changes
 to continuation behavior or Host integration. It does not itself establish Host
 readiness or authorize deployment.
 
-The Agent View uses `ui://webcodex/agent-continuation/v36`. A valid ref-only
+The Agent View uses `ui://webcodex/agent-continuation/v37`. A valid ref-only
 presentation input waits for the initial Server result to resolve the exact
 identity; the ref itself never grants identity or authority. This fixes the
 previous initialization teardown when the Host delivered ref-only tool input
@@ -20,6 +20,9 @@ The [MCP Apps input notification](https://apps.extensions.modelcontextprotocol.i
 allows `arguments` to be omitted. Such notifications preserve an already
 selected identity or keep waiting for one, rather than tearing down the card.
 Explicit malformed or conflicting selectors still fail closed.
+After a Host cancellation or timeout, the same View may retry its exact
+server-side endpoint recovery after cooldown. This does not retry Host
+message dispatch, and a definitive refusal never rearms endpoint recovery.
 
 ## Dedicated foreground view
 

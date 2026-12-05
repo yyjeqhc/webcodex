@@ -993,23 +993,43 @@ test("live expiry probe re-arms after cooldown even without an intervening healt
   await view.teardown();
 });
 
-test("two recovery timeouts do not exhaust future exact recovery after network restoration", async () => {
+for (const loss of ["timeout", "cancellation"]) {
+  test(`two recovery failures (${loss}) do not exhaust exact recovery on the same card`, async () => {
+    const view = await boundView();
+    await view.reject(view.calls("get_agent_continuation_state")[0]);
+    for (let round = 0; round < 2; round++) {
+      const recovery = view.calls("recover_agent_continuation_endpoint")[round];
+      assert.ok(recovery);
+      if (loss === "timeout") await view.fireTimers(10000);
+      else await view.reject(recovery, { code: -32800, message: "Request cancelled" });
+    }
+    assert.equal(view.calls("recover_agent_continuation_endpoint").length, 2);
+    await view.fireTimers(3000);
+    await view.reject(view.calls("get_agent_continuation_state").at(-1));
+    assert.equal(view.calls("recover_agent_continuation_endpoint").length, 2);
+    view.advanceTime(30000);
+    await view.fireTimers(3000);
+    await view.reject(view.calls("get_agent_continuation_state").at(-1));
+    const attempts = view.calls("recover_agent_continuation_endpoint");
+    assert.equal(attempts.length, 3);
+    assert.deepEqual(businessArgs(attempts[2]), businessArgs(attempts[0]));
+    await view.reply(attempts[2], toolResult(replacementOutput()));
+    assert.equal(view.calls("bind_agent_continuation").length, 2);
+    assert.equal(hostMessages(view).length, 0);
+    await view.teardown();
+  });
+}
+
+test("definitive Host recovery refusal does not re-arm endpoint recovery", async () => {
   const view = await boundView();
   await view.reject(view.calls("get_agent_continuation_state")[0]);
-  await view.fireTimers(10000);
-  await view.fireTimers(10000);
-  assert.equal(view.calls("recover_agent_continuation_endpoint").length, 2);
-  await view.fireTimers(3000);
-  await view.reject(view.calls("get_agent_continuation_state").at(-1));
-  assert.equal(view.calls("recover_agent_continuation_endpoint").length, 2);
+  const original = view.calls("recover_agent_continuation_endpoint")[0];
+  await view.reject(original, { code: -32601, message: "Method not found" });
   view.advanceTime(30000);
   await view.fireTimers(3000);
   await view.reject(view.calls("get_agent_continuation_state").at(-1));
-  const attempts = view.calls("recover_agent_continuation_endpoint");
-  assert.equal(attempts.length, 3);
-  assert.deepEqual(businessArgs(attempts[2]), businessArgs(attempts[0]));
-  await view.reply(attempts[2], toolResult(replacementOutput()));
-  assert.equal(view.calls("bind_agent_continuation").length, 2);
+  assert.equal(view.calls("recover_agent_continuation_endpoint").length, 1);
+  assert.equal(view.calls("bind_agent_continuation").length, 1);
   assert.equal(hostMessages(view).length, 0);
   await view.teardown();
 });

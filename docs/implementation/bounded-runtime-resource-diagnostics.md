@@ -50,7 +50,13 @@ Semantics: [Linux procfs](https://docs.kernel.org/filesystems/proc.html) and
 estimate. Missing/inaccessible files are unavailable; no configured path is emitted.
 The existing writer records only bounded counters and its most recent attempt:
 
-- Attempt/failure counts and dirty marks not yet attempted.
+- Attempt/failure counts and dirty marks not yet attempted. The cumulative
+  `acquisition_contention_failures` counter is a subset of `failed_attempts`:
+  it counts SQLite BUSY/LOCKED failures while acquiring the Session write
+  transaction, including attempts at the retry limit. The difference counts
+  other failed attempts, not necessarily permanent faults. Neither counter
+  counts distinct incidents or scheduled retries. Both survive a subsequent
+  successful write within the same writer instance; no raw error text is exposed.
 - Last attempt success, successfully written bytes (null on failure), serialize/write
   elapsed time, existing snapshot-lock wait/hold times and coalesced dirty marks.
 

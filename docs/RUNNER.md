@@ -397,6 +397,14 @@ Mapping a credential delegates that credential to the configured provider proces
 
 A provider connection starts on first real interaction and is reused while healthy. A fatal stdio/protocol failure retires only that connection; WebCodex never replays the failed request. A later explicit request may start a fresh connection under the same logical provider identity, and an effectful `tools/call` re-lists and checks the bound tool schema before dispatch. The Server sees the logical provider `id`/`name`, not its executable path, environment values, PID, stderr, or Runner credential. `mcp_tool(action=list)` reports only routing resolvability. `mcp_tool(action=status, server=...)` is a passive Runner-side lifecycle observation that never starts, initializes, or pings a provider; it reports only `never_started`, `healthy`, `connection_retired`, or `busy`. Here `healthy` means the retained connection's child process is still running, not that an end-to-end MCP health probe was performed. `list(server=...)` and `describe` interact with the provider.
 
+### Windows process identity and external brokers
+
+On Windows, each direct stdio provider child process runs with the Runner's existing process identity. The gateway has no per-provider `run_as` or user-token selector and does not provision Scheduled Tasks, validate a broker's token SID, or embed provider passwords. `env_from_env` controls environment variables, not the Windows security principal.
+
+An operator-managed restricted-account broker or authenticated local-pipe/stdio bridge is a self-managed integration outside the Runner's identity and process-tree boundary. Such a bridge has not been validated or certified by WebCodex. The Runner does not own the external broker's pipe ACLs, restart, cross-process cancellation, or cleanup. The operator should fail closed on identity/ACL mismatches, restrict broker tools and paths, bound I/O and timeouts, audit denials, and avoid replaying effectful calls whose outcome is uncertain.
+
+The gateway owns only its direct provider connection. A fatal transport or protocol failure retires that connection and does not replay the failed request. A later explicit request may start a new direct stdio connection, but it does not restart an external broker or guarantee recovery from a broker/pipe outage.
+
 ### Provider-side gateway V1 compatibility
 
 The built-in Runner-to-provider gateway is intentionally a bounded stdio tool subset, not a transparent bridge to every MCP feature:

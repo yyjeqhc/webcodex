@@ -36,6 +36,8 @@ pub struct ExecutionProgressObservation {
     pub attempt_id: String,
     pub attempt_controller_generation: i64,
     #[serde(skip)]
+    pub controller_agent_id: String,
+    #[serde(skip)]
     pub project_id: Option<String>,
     pub wake_consumed_at_ms: Option<i64>,
     pub lease_expires_at_ms: i64,
@@ -167,7 +169,8 @@ impl Database {
                     COALESCE(w.state, 'unbound'),
                     a.state,
                     EXISTS (SELECT 1 FROM wc_goal_correlations s
-                     WHERE s.goal_id = g.goal_id AND s.kind = 'workflow_session')
+                     WHERE s.goal_id = g.goal_id AND s.kind = 'workflow_session'),
+                    t.assignee_agent_id
              FROM wc_goals g
              JOIN wc_goal_correlations c ON c.goal_id = g.goal_id AND c.kind = 'agent_task'
              JOIN wc_agent_tasks t ON t.task_id = c.reference_id
@@ -218,6 +221,7 @@ impl Database {
                         row.get::<_, String>(9)?,
                         row.get::<_, String>(10)?,
                         row.get::<_, bool>(11)?,
+                        row.get::<_, String>(12)?,
                     ))
                 },
             )?
@@ -246,6 +250,7 @@ impl Database {
             wake_state,
             attempt_state,
             has_session,
+            controller_agent_id,
         ) in candidates.into_iter().take(PAGE_SIZE)
         {
             // A Goal may legitimately span several Workflow Sessions after recovery.
@@ -302,6 +307,7 @@ impl Database {
                 task_id,
                 attempt_id,
                 attempt_controller_generation: generation,
+                controller_agent_id,
                 project_id: project,
                 wake_consumed_at_ms: consumed,
                 lease_expires_at_ms: lease,

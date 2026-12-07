@@ -3,7 +3,7 @@ use crate::{agent_wake::AgentContinuationController, Database, RunnerRegistry};
 use webcodex_store::{ExecutionProgressObservation, ExecutionProgressState};
 
 pub(crate) async fn recover_expired_attempt(
-    db: &Database,
+    _db: &Database,
     registry: &RunnerRegistry,
     controller: Option<&AgentContinuationController>,
     row: &ExecutionProgressObservation,
@@ -14,20 +14,21 @@ pub(crate) async fn recover_expired_attempt(
     let Some(project) = row.project_id.as_deref() else {
         return false;
     };
+    let Some(controller) = controller else {
+        return false;
+    };
     let recovery = registry
         .with_goal_project_quiescence(None, project, |quiescent| {
             if !quiescent {
                 return Ok(None);
             }
-            db.recover_unconsumed_goal_attempt(row, chrono::Utc::now().timestamp_millis())
+            controller.recover_goal_with_live_carrier(row, chrono::Utc::now().timestamp_millis())
         })
         .await;
     match recovery {
         Ok(Some(agent)) => {
             tracing::info!(goal_id=%row.goal_id, task_id=%row.task_id, "Requeued expired Goal Attempt");
-            if let Some(controller) = controller {
-                controller.schedule_agent(&agent);
-            }
+            controller.schedule_agent(&agent);
             true
         }
         Ok(None) => false,

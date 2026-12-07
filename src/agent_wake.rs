@@ -1295,6 +1295,38 @@ impl AgentContinuationController {
             .is_some_and(|endpoint| endpoint.wake_capable)
     }
 
+    /// Recover only while the exact process-local carrier can request a fresh
+    /// unattended turn. A stale durable wake_capable bit after Host loss must
+    /// not create an endless sequence of unconsumed Attempts.
+    pub(crate) fn recover_goal_with_live_carrier(
+        &self,
+        row: &webcodex_store::ExecutionProgressObservation,
+        now: i64,
+    ) -> Result<Option<String>, CommunicationStoreError> {
+        let _transition = self.state.binding_transitions.lock()
+            .expect("Agent continuation binding transition mutex poisoned");
+        let (principal, endpoint_id, generation) = {
+            let bindings = self.state.bindings.lock()
+                .expect("Agent continuation registry mutex poisoned");
+            let Some(binding) = bindings.get(&row.controller_agent_id) else {
+                return Ok(None);
+            };
+            if !binding.carrier.production_auto_resume_available(self.mcp_app_resume_mode) {
+                return Ok(None);
+            }
+            (binding.principal.clone(), binding.endpoint_id.clone(), binding.controller_generation)
+        };
+        if !self.state.db.verify_current_agent_endpoint(
+            &principal, &row.controller_agent_id, &endpoint_id, generation,
+        ).ok().is_some_and(|endpoint| endpoint.wake_capable) {
+            return Ok(None);
+        }
+        // Store CAS independently checks the exact Attempt, owner, Goal and
+        // delivery history. Rotation cannot authorize a different generation:
+        // a newly rotated Endpoint has wake_capable=false until it binds.
+        self.state.db.recover_unconsumed_goal_attempt(row, now)
+    }
+
     pub(crate) fn mcp_app_binding_observation(
         &self,
         agent_id: &str,

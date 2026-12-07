@@ -2613,6 +2613,19 @@ async fn reconnect_immediately_recovers_expired_unconsumed_goal_attempt_once() {
     assert!(endpoint.success, "{:?}", endpoint.output);
     let endpoint_id = endpoint.output["endpoint"]["endpoint_id"].as_str().unwrap().to_owned();
     let generation = endpoint.output["endpoint"]["controller_generation"].as_i64().unwrap();
+    // Model a Server restart or lost View: durable capability remains true,
+    // but this process has no registered continuation carrier.
+    fixture.db.set_agent_endpoint_wake_capability(
+        &owner, &fixture.agent_id, &endpoint_id, generation, true,
+    ).unwrap();
+    let expired = fixture.db.reconnect_goal_recovery_candidates(
+        &owner, &fixture.agent_id, chrono::Utc::now().timestamp_millis(),
+    ).unwrap().observations.pop().unwrap();
+    let controller = fixture.runtime.agent_continuations.as_ref().unwrap();
+    assert!(!crate::goal_wake_recovery::recover_expired_attempt(
+        &fixture.db, &fixture.runtime.runner_registry, Some(controller), &expired,
+    ).await, "stale durable capability must not admit a new Attempt");
+    assert_eq!(fixture.db.read_agent_task(&owner, &task).unwrap().summary.latest_attempt.unwrap().attempt_number, 1);
     let binding = format!("wc_host_binding_{}", webcodex_core::compact::encode([0x61;16]));
     let window = crate::client_window::ClientWindow::for_test(WINDOW);
     for _ in 0..2 {

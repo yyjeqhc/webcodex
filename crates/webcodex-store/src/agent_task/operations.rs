@@ -439,6 +439,42 @@ impl Database {
         }))
     }
 
+    /// Validate the original pinned Attempt against the exact canonical Project.
+    /// A reference lookup alone is not authority. This checks the current lease,
+    /// controller generation, assignee and owner before admitting an effect.
+    pub fn validate_agent_task_project_attempt(
+        &self,
+        principal: &CommunicationPrincipal,
+        reference: &crate::AgentTaskAttemptReferenceRecord,
+        project: &str,
+    ) -> Result<(), CommunicationStoreError> {
+        self.validate_agent_task_project_attempt_at(principal, reference, project, now_unix_ms())
+    }
+
+    pub(crate) fn validate_agent_task_project_attempt_at(
+        &self,
+        principal: &CommunicationPrincipal,
+        reference: &crate::AgentTaskAttemptReferenceRecord,
+        project: &str,
+        now: i64,
+    ) -> Result<(), CommunicationStoreError> {
+        let authority = AttemptAuthority::validated(
+            principal, &reference.task_id, &reference.attempt_id,
+            &reference.assignee_agent_id, &reference.attempt_fence,
+            reference.attempt_controller_generation,
+        )?;
+        let conn = self.lock_connection(crate::StoreDomain::AgentTask);
+        let task = load_owned_task(&conn, principal, &reference.task_id, now)?;
+        require_current_attempt(&conn, &task, authority, now)?;
+        if task.referenced_project_id.as_deref() != Some(project) {
+            return Err(CommunicationStoreError::new(
+                "agent_task_project_mismatch",
+                "Attempt does not authorize this exact Project",
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn read_agent_task_at(
         &self,
         principal: &CommunicationPrincipal,

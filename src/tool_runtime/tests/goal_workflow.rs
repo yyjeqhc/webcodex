@@ -2584,6 +2584,43 @@ async fn revise_goal_plan_dispatch_updates_card_handoff_and_closeout_without_exe
 }
 
 #[tokio::test]
+async fn expired_project_attempt_is_rejected_before_generic_mutation_dispatch() {
+    use crate::tool_runtime::kernel::{ToolCallRequest, ToolCallContext, ToolInvocationMetadata,
+        ToolProtocolCapabilities, ToolTransport, HostFileImportTrust};
+    let fixture = Workflow::new(true).await;
+    let owner = fixture.principal();
+    let task = fixture.db.create_agent_task(&owner, crate::db::NewAgentTask {
+        title: "Fenced mutation".into(), instruction: "Recover without replay".into(),
+        assignee_agent_id: Some(fixture.agent_id.clone()), source_conversation_id: None,
+        source_message_id: None, referenced_project_id: Some(fixture.project.clone()),
+        idempotency_key: "fenced-mutation-task".into(),
+    }).unwrap().task.summary.task_id;
+    let started = fixture.runtime.start_agent_task_attempt(
+        Some(&fixture.auth), task.clone(), fixture.agent_id.clone(), "fenced-start".into(),
+    );
+    assert!(started.success, "{:?}", started.output);
+    let reference = started.output["attempt_ref"].as_str().expect("Attempt reference").to_owned();
+    fixture.db.conn_for_tests().execute(
+        "UPDATE wc_agent_task_attempts SET lease_expires_at_unix_ms=?1 WHERE task_id=?2",
+        rusqlite::params![chrono::Utc::now().timestamp_millis()-1, task],
+    ).unwrap();
+    let outcome = fixture.runtime.call_tool_with_invocation_metadata(
+        ToolCallRequest { tool_name: "edit_project_files".into(), arguments: serde_json::json!({
+            "project": fixture.project,
+            "changes": [{"path":"stale-attempt-must-not-write.txt","kind":"create","content":"forbidden"}],
+        }) },
+        ToolCallContext { transport: ToolTransport::Mcp, session_id: None, auth: Some(&fixture.auth),
+            window: None, record_oauth_scope_denials: false,
+            host_file_import_trust: HostFileImportTrust::Untrusted },
+        ToolInvocationMetadata { attempt_ref: Some(reference), ..Default::default() },
+        ToolProtocolCapabilities::default(),
+    ).await;
+    assert!(!outcome.success);
+    assert_eq!(outcome.result.unwrap().output["error_kind"], "agent_task_attempt_stale");
+    assert!(!fixture.temp.path().join("stale-attempt-must-not-write.txt").exists());
+}
+
+#[tokio::test]
 async fn reconnect_immediately_recovers_expired_unconsumed_goal_attempt_once() {
     let fixture = Workflow::new(true).await;
     let owner = fixture.principal();

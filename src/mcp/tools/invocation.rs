@@ -66,7 +66,7 @@ pub(super) fn mcp_invocation_envelope_supported_fields(tool: &str) -> Vec<&'stat
     ) {
         return vec!["record", "ack", "ack_ref"];
     }
-    let mut fields = vec!["record", "ack", "ack_ref", "resolve", "context"];
+    let mut fields = vec!["record", "ack", "ack_ref", "resolve", "context", "attempt_ref"];
     if tool == ADAPTIVE_RUNTIME_GATEWAY_TOOL_NAME
         || crate::tool_runtime::execution_control::supported(tool)
     {
@@ -122,6 +122,7 @@ pub(super) fn validate_mcp_invocation_envelope_for_target(
     let metadata = &envelope.metadata;
     for (field, present) in [
         ("compact_execution", metadata.compact_execution),
+        ("attempt_ref", metadata.attempt_ref.is_some()),
         ("record", envelope.recording_session_selector.is_some()),
         ("ack", !metadata.ack_session_message_ids.is_empty()),
         ("ack_ref", metadata.ack_ref.is_some()),
@@ -205,6 +206,11 @@ pub(in crate::mcp) fn parse_mcp_invocation_envelope(
         recording_session_selector: parse_record(envelope.remove("record"))?,
         metadata: ToolInvocationMetadata {
             compact_execution,
+            attempt_ref: match envelope.remove("attempt_ref") {
+                None => None,
+                Some(Value::String(value)) if crate::tool_runtime::parse_agent_task_attempt_ref(&value).is_some() => Some(value),
+                Some(_) => return Err("field '_wc.attempt_ref' must be an exact ~taN reference".to_string()),
+            },
             discovery_tools: None,
             control,
             ack_session_message_ids: parse_ack(envelope.remove("ack"))?,

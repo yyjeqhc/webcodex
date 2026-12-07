@@ -18,6 +18,37 @@ use webcodex_core::coding_agent::{
     CodingAgentConfigValue, CodingAgentRunSnapshot, CodingAgentRunState,
 };
 
+impl ToolRuntime {
+    /// Validate an explicitly fenced project invocation using the existing
+    /// Attempt authority. Unsupported targets fail closed. This is an admission
+    /// check, not permission to recover consumed turns or replay their effects.
+    pub(super) async fn validate_pinned_project_invocation(
+        &self,
+        auth: Option<&AuthContext>,
+        raw_ref: &str,
+        request: &super::kernel::ToolCallRequest,
+    ) -> Result<(), ToolResult> {
+        let index = parse_agent_task_attempt_ref(raw_ref).ok_or_else(||
+            attempt_selector_error("invalid_agent_task_attempt_ref", "Expected an exact Attempt reference"))?;
+        let principal = super::communication::communication_principal(auth)?;
+        let db = self.communication_db.as_ref().ok_or_else(||
+            attempt_selector_error("communication_store_unavailable", "Attempt authority is unavailable"))?;
+        let reference = db.lookup_agent_task_attempt_reference(&principal, index)
+            .map_err(|error| super::communication::communication_error(error, RecoveryKind::Reconcile))?
+            .ok_or_else(|| attempt_selector_error("agent_task_attempt_ref_not_found", "Attempt reference is unavailable"))?;
+        let call = super::ToolCall::from_tool_name(
+            &request.tool_name,
+            super::sessions::strip_tool_call_expectation_metadata(request.arguments.clone()),
+        ).map_err(|_| attempt_selector_error("agent_task_project_required", "Attempt-bound invocation requires an exact Project tool"))?;
+        let project = call.project().ok_or_else(||
+            attempt_selector_error("agent_task_project_required", "Attempt-bound invocation requires an exact Project tool"))?;
+        let resolved = self.resolve_project_metadata_for_auth(project, auth).await.map_err(|_|
+            attempt_selector_error("agent_task_project_mismatch", "Attempt Project could not be resolved"))?;
+        db.validate_agent_task_project_attempt(&principal, &reference, &resolved.resolved_id)
+            .map_err(|error| super::communication::communication_error(error, RecoveryKind::Reconcile))
+    }
+}
+
 const DEFAULT_AGENT_TASK_LIST_LIMIT: usize = 50;
 const AGENT_TASK_ATTEMPT_REF_PREFIX: &str = "~ta";
 
@@ -25,7 +56,7 @@ fn format_agent_task_attempt_ref(index: u64) -> String {
     format!("{AGENT_TASK_ATTEMPT_REF_PREFIX}{index}")
 }
 
-pub(super) fn parse_agent_task_attempt_ref(raw: &str) -> Option<u64> {
+pub(crate) fn parse_agent_task_attempt_ref(raw: &str) -> Option<u64> {
     let digits = raw.strip_prefix(AGENT_TASK_ATTEMPT_REF_PREFIX)?;
     if digits.is_empty()
         || digits.len() > 19

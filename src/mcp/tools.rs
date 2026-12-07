@@ -764,6 +764,13 @@ fn invocation_envelope_schema(tool_name: &str, full: bool) -> Value {
             "description":"For run_process, run_script, run_shell, project_build, run_skill_resource and observe_jobs only. Opt in to output.execution (or items[].execution) control facts and separate details. Only outcome=passed proves execution success; outer success may mean acceptance. Retains logs and collaboration obligations. Does not wait, retry or authorize dependent work."
         }));
     }
+    if allowed.contains(&"attempt_ref") {
+        properties.insert("attempt_ref".to_string(), json!({
+            "type": "string",
+            "pattern": "^~ta[1-9][0-9]{0,18}$",
+            "description": "Exact Attempt reference for Project tools. Server validates owner, original generation, current lease and exact Project before dispatch. Never retargets an expired Attempt."
+        }));
+    }
     if allowed.contains(&"record") {
         properties.insert(
             "record".to_string(),

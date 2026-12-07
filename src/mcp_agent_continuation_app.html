@@ -111,6 +111,7 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
   let viewportIntersection = null;
   let viewportObserver = null;
   let bindingId = null;
+  let standbyView = false;
   let timer = null;
   let coordinationInFlight = false;
   let hostInitialized = false;
@@ -774,10 +775,17 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
     const selector = identitySnapshot();
     if (!selector) throw definitiveFailure();
     bindAttempts++;
-    const response = await callTool("bind_agent_continuation", exactArgsFor(selector, { binding_id: viewBindingId }));
+    const response = await callTool("bind_agent_continuation", exactArgsFor(selector, {
+      binding_id: viewBindingId, ...(standbyView ? { standby: true } : {}),
+    }));
     if (tornDown || !snapshotIsCurrent(selector)) return false;
     const callResult = callToolResultOf(response);
     const structured = structuredOf(callResult);
+    if (standbyView && toolCallSucceeded(callResult) && structured.output?.view_superseded === true
+      && structured.output.state_changed === false) {
+      enterStandby();
+      return false;
+    }
     // Hosts may erase failed ToolResult payloads. A successful, non-mutating
     // expiry observation still requires the separately authorized recovery call.
     if (toolCallSucceeded(callResult) && structured.output?.endpoint_recovery_required === true
@@ -803,17 +811,24 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
     return true;
   }
 
+  function enterStandby() {
+    // A replacement View owns dispatch. Do not renew, acquire, or unbind it.
+    // A bounded standby-only bind can recover once that carrier is gone.
+    standbyView = true;
+    resetLostProcessBindingForRebind();
+    bindRetryNotBefore = performance.now() + LIVE_ENDPOINT_RETRY_MS;
+    el("binding").textContent = "Superseded";
+    el("status").textContent = "Another card is active · standby recovery";
+    scheduleNext();
+  }
+
   async function heartbeat() {
     const selector = identitySnapshot();
     if (!selector) return null;
     const response = await callTool("get_agent_continuation_state", exactArgsFor(selector, { binding_id: bindingId }));
     if (tornDown || !snapshotIsCurrent(selector)) return null;
     if (toolCallSucceeded(response) && outputOf(response)?.view_superseded === true) {
-      // This exact old View has been fenced by a newer same-Window card.
-      // Retire it permanently; even reentry must not reclaim the carrier.
-      teardown(false);
-      el("binding").textContent = "Superseded";
-      el("status").textContent = "Continuation moved to a newer card.";
+      enterStandby();
       return null;
     }
     const projection = projectionOf(response);
@@ -1232,7 +1247,8 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
 
   function bestEffortUnbind() {
     // Also withdraw a bind whose successful response may have been lost.
-    if (!identity || !viewBindingId || bindAttempts === 0 || tornDown) return;
+    if (!identity || !viewBindingId || bindAttempts === 0 || tornDown
+      || (standbyView && !bindingId)) return;
     const diagnostic = appCallArguments(exactArgs({ binding_id: viewBindingId }));
     bridge.sendUntracked("tools/call", {
       name: "unbind_agent_continuation",

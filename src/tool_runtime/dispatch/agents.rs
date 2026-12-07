@@ -39,8 +39,9 @@ impl ToolRuntime {
                 endpoint_id,
                 expected_controller_generation,
                 binding_id,
+                standby,
             } => self.agent_continuation_bind_and_recover_for_window(
-                auth, window, agent_id, endpoint_id, expected_controller_generation, binding_id,
+                auth, window, agent_id, endpoint_id, expected_controller_generation, binding_id, standby,
             ).await,
 
             ToolCall::AgentContinuationRecoverEndpoint {

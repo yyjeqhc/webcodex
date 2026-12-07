@@ -435,6 +435,7 @@ impl AgentContinuationController {
         controller_generation: i64,
         binding_id: String,
         client_window_key: Option<&str>,
+        standby: bool,
     ) -> Result<AgentEndpointRecord, CommunicationStoreError> {
         let _transition = self
             .state
@@ -465,6 +466,26 @@ impl AgentContinuationController {
                 .db
                 .renew_agent_endpoint(&principal, &endpoint_id, controller_generation)?
                 .endpoint);
+        }
+        if standby {
+            // A superseded View is a standby, not an instruction to replace
+            // the current carrier. The transition lock makes this decision
+            // atomic with registration, unbind and other standby contenders.
+            let Some(window_key) = client_window_key else {
+                return Err(stale_host_binding());
+            };
+            if self.state.bindings.lock()
+                .expect("Agent continuation registry mutex poisoned")
+                .contains_key(&agent_id) {
+                return Err(CommunicationStoreError::new(
+                    "host_view_superseded", "A live same-Window View owns the carrier",
+                ));
+            }
+            if self.state.db.verify_mcp_app_window_continuity(
+                &principal, &agent_id, &endpoint_id, controller_generation, window_key,
+            )?.is_none() {
+                return Err(stale_host_binding());
+            }
         }
         self.disable_exact_binding_for_replacement(
             &principal,

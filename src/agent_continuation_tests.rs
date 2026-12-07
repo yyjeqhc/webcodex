@@ -1365,6 +1365,44 @@ fn mcp_app_restart_recovery_fingerprint_fences_replaced_and_unbound_views() {
     }
 }
 
+#[tokio::test]
+async fn standby_card_recovers_only_after_same_window_successor_disappears() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = Arc::new(Database::open(&temp.path().join("standby-card.db")).unwrap());
+    let runtime = runtime_with_db(db.clone());
+    let agent = create_agent(&runtime, "standby-card-agent", "Standby Card Agent",
+        "standby recovery", "standby-label", "standby-create");
+    let (endpoint, generation) = attach(&runtime, &agent, "standby-endpoint");
+    let window = crate::client_window::ClientWindow::for_test("standby-window");
+    let foreign = crate::client_window::ClientWindow::for_test("standby-foreign-window");
+    let a = "wc_host_binding_qqqqqqqqqqqqqqqqqqqqqg".to_string();
+    let b = "wc_host_binding_EREREREREREREREREREREQ".to_string();
+    for binding in [&a, &b] {
+        assert!(runtime.agent_continuation_bind_for_window(None, Some(&window),
+            agent.clone(), endpoint.clone(), generation, binding.clone()).success);
+    }
+    let standby = runtime.agent_continuation_bind_and_recover_for_window(
+        None, Some(&window), agent.clone(), endpoint.clone(), generation, a.clone(), true,
+    ).await;
+    assert_eq!(standby.output, serde_json::json!({"view_superseded": true, "state_changed": false}));
+    let denied = runtime.agent_continuation_bind_and_recover_for_window(
+        None, Some(&foreign), agent.clone(), endpoint.clone(), generation, a.clone(), true,
+    ).await;
+    assert!(!denied.success);
+    assert!(runtime.agent_continuation_unbind_for_window(None, Some(&window),
+        agent.clone(), endpoint.clone(), generation, b.clone()).success);
+    let recovered = runtime.agent_continuation_bind_and_recover_for_window(
+        None, Some(&window), agent.clone(), endpoint.clone(), generation, a.clone(), true,
+    ).await;
+    assert!(recovered.success, "{:?}", recovered.output);
+    assert_eq!(recovered.output["agent_continuation"]["host_binding"]["bound"], true);
+    assert_eq!(recovered.output["agent_continuation"]["controller_generation"], generation);
+    let former = runtime.agent_continuation_bind_and_recover_for_window(
+        None, Some(&window), agent.clone(), endpoint.clone(), generation, b, true,
+    ).await;
+    assert_eq!(former.output, serde_json::json!({"view_superseded": true, "state_changed": false}));
+}
+
 #[test]
 fn newer_same_window_card_retires_old_view_without_rotating_endpoint() {
     let temp = tempfile::tempdir().unwrap();
@@ -1804,7 +1842,7 @@ async fn mcp_app_expired_endpoint_replacement_recovers_same_window_card_and_pend
     // but the Host sideband still proves the same canonical Window.
     let refreshed_binding = "wc_host_binding_MzMzMzMzMzMzMzMzMzMzMw".to_string();
     let bind_observation = runtime.agent_continuation_bind_and_recover_for_window(
-        None, Some(&window_a), receiver.clone(), endpoint.clone(), generation, refreshed_binding.clone(),
+        None, Some(&window_a), receiver.clone(), endpoint.clone(), generation, refreshed_binding.clone(), false,
     ).await;
     assert!(bind_observation.success, "{:?}", bind_observation.output);
     assert_eq!(bind_observation.output, serde_json::json!({

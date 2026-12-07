@@ -2630,7 +2630,7 @@ async fn reconnect_immediately_recovers_expired_unconsumed_goal_attempt_once() {
     let window = crate::client_window::ClientWindow::for_test(WINDOW);
     for _ in 0..2 {
         let bound = fixture.runtime.agent_continuation_bind_and_recover_for_window(
-            Some(&fixture.auth), Some(&window), fixture.agent_id.clone(), endpoint_id.clone(), generation, binding.clone(),
+            Some(&fixture.auth), Some(&window), fixture.agent_id.clone(), endpoint_id.clone(), generation, binding.clone(), false,
         ).await;
         assert!(bound.success, "{:?}", bound.output);
         assert_eq!(bound.output["state_changed"], true);

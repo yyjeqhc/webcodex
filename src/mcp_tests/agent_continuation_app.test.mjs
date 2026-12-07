@@ -2039,29 +2039,36 @@ for (const loss of ["timeout", "missing", "wrong type", "blank", "oversized", "w
   });
 }
 
-test("superseded old card stops all polling even after reentry without unbinding successor", async () => {
+test("superseded card remains standby without stealing dispatch and recovers after successor loss", async () => {
   const first = await boundView();
   const second = await boundView();
   const oldState = first.calls("get_agent_continuation_state")[0];
   await first.reply(oldState, toolResult({ view_superseded: true }));
   assert.equal(first.nodes.binding.textContent, "Superseded");
-  assert.equal(first.nodes.status.textContent, "Continuation moved to a newer card.");
-  const sent = first.sent.length;
+  assert.equal(first.nodes.status.textContent, "Another card is active · standby recovery");
   await first.intersection(false);
   await first.intersection(true);
   await first.visibility(false);
-  await first.fireTimers(15000);
-  assert.equal(first.sent.length, sent);
-  // Host teardown may receive its normal JSON-RPC acknowledgement.
-  await first.teardown();
-  assert.equal(first.timers.size, 0);
-  assert.equal(first.calls("unbind_agent_continuation").length, 0);
-  assert.equal(first.calls("recover_agent_continuation_endpoint").length, 0);
+  await first.fireTimers(30000);
+  const standby = first.calls("bind_agent_continuation").at(-1);
+  assert.equal(standby.params.arguments.standby, true);
+  await first.reply(standby, toolResult({ view_superseded: true, state_changed: false }));
+  assert.equal(first.calls("acquire_agent_continuation_wake").length, 0);
   assert.equal(hostMessages(first).length, 0);
   await second.reply(second.calls("get_agent_continuation_state")[0],
     toolResult({ agent_continuation: projection }));
   assert.equal(second.nodes.binding.textContent, "Connected");
   assert.equal(second.calls("acquire_agent_continuation_wake").length, 1);
+  await second.teardown();
+  await first.fireTimers(30000);
+  const recovery = first.calls("bind_agent_continuation").at(-1);
+  assert.notEqual(recovery.id, standby.id);
+  assert.equal(recovery.params.arguments.standby, true);
+  await first.reply(recovery, toolResult({ agent_continuation: projection, state_changed: true }));
+  assert.equal(first.nodes.binding.textContent, "Connected");
+  await first.reply(first.calls("get_agent_continuation_state").at(-1), toolResult({ agent_continuation: projection }));
+  assert.equal(first.calls("acquire_agent_continuation_wake").length, 1);
+  assert.equal(hostMessages(first).length, 0);
 });
 
 for (const stage of ["state", "acquire", "finish"]) {

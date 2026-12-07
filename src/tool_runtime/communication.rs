@@ -822,11 +822,15 @@ impl ToolRuntime {
         endpoint_id: String,
         expected_controller_generation: i64,
         binding_id: String,
+        standby: bool,
     ) -> ToolResult {
-        let result = self.agent_continuation_bind_for_window(
+        let result = self.agent_continuation_bind_mode_for_window(
             auth, window, agent_id.clone(), endpoint_id.clone(),
-            expected_controller_generation, binding_id.clone(),
+            expected_controller_generation, binding_id.clone(), standby,
         );
+        if result.success && result.output["view_superseded"] == true {
+            return result;
+        }
         if !result.success {
             // A failed tools/call may become an opaque Host RPC error. Preserve
             // the exact expiry decision as an observation, not a successful bind.
@@ -873,6 +877,7 @@ impl ToolRuntime {
         result
     }
 
+    #[cfg(test)]
     pub(crate) fn agent_continuation_bind_for_window(
         &self,
         auth: Option<&AuthContext>,
@@ -881,6 +886,21 @@ impl ToolRuntime {
         endpoint_id: String,
         expected_controller_generation: i64,
         binding_id: String,
+    ) -> ToolResult {
+        self.agent_continuation_bind_mode_for_window(
+            auth, window, agent_id, endpoint_id, expected_controller_generation, binding_id, false,
+        )
+    }
+
+    fn agent_continuation_bind_mode_for_window(
+        &self,
+        auth: Option<&AuthContext>,
+        window: Option<&crate::client_window::ClientWindow>,
+        agent_id: String,
+        endpoint_id: String,
+        expected_controller_generation: i64,
+        binding_id: String,
+        standby: bool,
     ) -> ToolResult {
         let principal = match communication_principal(auth) {
             Ok(principal) => principal,
@@ -899,8 +919,11 @@ impl ToolRuntime {
             expected_controller_generation,
             binding_id,
             window.map(crate::client_window::ClientWindow::key),
+            standby,
         ) {
             Ok(result) => result,
+            Err(error) if error.code() == "host_view_superseded" =>
+                return ToolResult::ok(json!({"view_superseded": true, "state_changed": false})),
             Err(error) => return communication_error(error, RecoveryKind::Reconcile),
         };
         let bootstrap = match db.bootstrap_agent_conversation(

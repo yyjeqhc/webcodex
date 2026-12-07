@@ -2578,6 +2578,9 @@ pub enum ToolCall {
         expected_controller_generation: i64,
         #[schemars(regex(pattern = "^wc_host_binding_[A-Za-z0-9_-]{21}[AQgw]$"))]
         binding_id: String,
+        /// Standby View may recover an abandoned same-Window carrier, never replace a live one.
+        #[serde(default)]
+        standby: bool,
     },
 
     /// App-only same-Window recovery for one exact naturally expired Endpoint.

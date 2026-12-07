@@ -366,13 +366,14 @@ pub fn output_schema_for_tool(name: &str) -> Option<Value> {
                 "const": true,
                 "description": "The exact Endpoint was expired. No binding or state change; invoke the separately authorized Endpoint recovery operation."
             })),
+            ("view_superseded", json!({"const": true, "description": "Standby View must not replace a live successor."})),
             ("state_changed", schema_type("boolean", "Whether binding changed durable state.")),
         ]),
         "get_agent_continuation_state" => wrapped_output_schema(vec![
             ("agent_continuation", agent_continuation_projection_schema()),
             ("view_superseded", json!({
                 "const": true,
-                "description": "Exact old View replaced by another same-Window binding; stop polling and do not unbind or recover."
+                "description": "Exact old View replaced by another same-Window binding; stop dispatching and use standby-only bind recovery without unbinding the successor."
             })),
         ]),
         "recover_agent_continuation_endpoint" => wrapped_output_schema(vec![

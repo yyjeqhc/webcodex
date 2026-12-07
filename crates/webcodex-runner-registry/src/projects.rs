@@ -218,7 +218,9 @@ impl RunnerRegistry {
             });
         // Keep the registry guard until after the SQLite transition returns:
         // new pending requests/Jobs cannot enter during check + commit.
-        let result = decide(live && !busy);
+        let admitted_call = inner.goal_project_calls.get(runtime_project)
+            .is_some_and(|count| count.load(std::sync::atomic::Ordering::SeqCst) != 0);
+        let result = decide(live && !busy && !admitted_call);
         drop(inner);
         result
     }

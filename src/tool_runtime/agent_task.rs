@@ -22,12 +22,12 @@ impl ToolRuntime {
     /// Validate an explicitly fenced project invocation using the existing
     /// Attempt authority. Unsupported targets fail closed. This is an admission
     /// check, not permission to recover consumed turns or replay their effects.
-    pub(super) async fn validate_pinned_project_invocation(
+    pub(super) async fn admit_pinned_project_invocation(
         &self,
         auth: Option<&AuthContext>,
         raw_ref: &str,
         request: &super::kernel::ToolCallRequest,
-    ) -> Result<(), ToolResult> {
+    ) -> Result<webcodex_runner_registry::RuntimeCallPermit, ToolResult> {
         let index = parse_agent_task_attempt_ref(raw_ref).ok_or_else(||
             attempt_selector_error("invalid_agent_task_attempt_ref", "Expected an exact Attempt reference"))?;
         let principal = super::communication::communication_principal(auth)?;
@@ -44,8 +44,10 @@ impl ToolRuntime {
             attempt_selector_error("agent_task_project_required", "Attempt-bound invocation requires an exact Project tool"))?;
         let resolved = self.resolve_project_metadata_for_auth(project, auth).await.map_err(|_|
             attempt_selector_error("agent_task_project_mismatch", "Attempt Project could not be resolved"))?;
-        db.validate_agent_task_project_attempt(&principal, &reference, &resolved.resolved_id)
-            .map_err(|error| super::communication::communication_error(error, RecoveryKind::Reconcile))
+        self.runner_registry.admit_goal_project_call(&resolved.resolved_id, || {
+            db.validate_agent_task_project_attempt(&principal, &reference, &resolved.resolved_id)
+                .map_err(|error| super::communication::communication_error(error, RecoveryKind::Reconcile))
+        }).await
     }
 }
 

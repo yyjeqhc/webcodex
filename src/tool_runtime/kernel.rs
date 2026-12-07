@@ -408,19 +408,22 @@ impl ToolRuntime {
         };
         // An explicitly pinned Attempt must be validated before any business
         // dispatch, including specialized gateways or control sidecar effects.
-        if let Some(reference) = invocation_metadata.attempt_ref.as_deref() {
+        let _attempt_project_permit = if let Some(reference) = invocation_metadata.attempt_ref.as_deref() {
             // A second control mutation is not covered by the Project selector.
             if control.is_some() || recorder_metadata.session_message_resolution.is_some() {
                 return ToolCallOutcome::rejected(ToolCallErrorStatus::InvalidArguments {
                     message: "Attempt-bound invocation cannot combine independent control mutations".into(),
                 });
             }
-            if let Err(result) = self.validate_pinned_project_invocation(
+            match self.admit_pinned_project_invocation(
                 context.auth, reference, &request,
             ).await {
-                return ToolCallOutcome::rejected_result(result);
+                Ok(permit) => Some(permit),
+                Err(result) => return ToolCallOutcome::rejected_result(result),
             }
-        }
+        } else {
+            None
+        };
         // Action-dependent gateways resolve exact policy before the generic
         // static Session/permission lifecycle and own one specialized ledger.
         if let Some(mut outcome) =

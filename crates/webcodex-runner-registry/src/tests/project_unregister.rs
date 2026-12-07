@@ -244,6 +244,17 @@ async fn goal_project_quiescence_requires_live_inventory_and_no_pending_or_activ
     registered.registration_incarnation = Some(uuid::Uuid::new_v4().to_string());
     registry.upsert_runner_project_for_instance("oe", "goal-fence", registered).await.unwrap();
     assert!(check().await);
+    // A validated invocation may still be between admission and Runner enqueue.
+    // Handoff and the watchdog must both see it as busy.
+    let permit = registry.admit_goal_project_call(project, || Ok::<_, ()>(())).await.unwrap();
+    assert!(!check().await, "admitted call blocks transition before any Job exists");
+    let second = registry.admit_goal_project_call(project, || Ok::<_, ()>(())).await.unwrap();
+    drop(permit);
+    assert!(!check().await, "all admitted calls must leave before transition");
+    drop(second);
+    assert!(check().await);
+    assert!(registry.admit_goal_project_call(project, || Err::<(), _>("stale attempt")).await.is_err());
+    assert!(check().await, "rejected admission must not leave a phantom permit");
     assert!(!registry.with_goal_project_quiescence(Some(&foreign), project, |quiet| quiet).await);
     // Another Project's exact admitted Job and pending start must not block this
     // Goal on the shared Runner. Unknown/missing attribution remains blocking.

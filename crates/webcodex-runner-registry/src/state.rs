@@ -507,6 +507,8 @@ impl Default for ShellJobLogState {
 pub(super) struct RunnerRegistryInner {
     pub(super) maintenance: Option<crate::maintenance::MaintenanceLeaseState>,
     pub(super) runtime_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Admitted Attempt-bound calls not yet finished, including pre-Job effects.
+    pub(super) goal_project_calls: HashMap<String, std::sync::Arc<std::sync::atomic::AtomicUsize>>,
     pub(super) runners: HashMap<String, RunnerRecord>,
     pub(super) pending_by_id: HashMap<String, PendingShellRequest>,
     /// Waiters for explicit persistent-shell lifecycle results. Kept separate

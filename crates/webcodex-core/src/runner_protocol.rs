@@ -1508,7 +1508,9 @@ pub struct RunnerProjectSummary {
     /// root. Missing means the Runner could not prove a current root identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_fingerprint: Option<String>,
-    /// Registered path for a root that passive inventory intentionally does not open.
+    /// Registered path for a root that passive inventory cannot currently prove,
+    /// including intentionally deferred probes and unavailable local directories.
+    /// Explicit access must re-observe the exact registration under Runner policy.
     /// After an explicit observation, path may hold the canonical root instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deferred_root_path: Option<String>,

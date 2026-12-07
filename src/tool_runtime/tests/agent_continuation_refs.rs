@@ -60,6 +60,7 @@ fn present_ref(
 ) -> crate::tool_runtime::ToolResult {
     runtime.present_agent_continuation_with_selector(
         auth,
+        None,
         Some(agent_continuation_ref.to_string()),
         None,
         None,
@@ -134,6 +135,7 @@ fn agent_continuation_ref_presents_the_pinned_tuple_and_fails_closed() {
     let explicit = runtime.present_agent_continuation_with_selector(
         Some(&alice),
         None,
+        None,
         Some(agent_id.clone()),
         Some(first_endpoint.clone()),
         Some(first_generation),
@@ -180,6 +182,7 @@ fn agent_continuation_ref_presents_the_pinned_tuple_and_fails_closed() {
     assert!(!stale.output.to_string().contains(second_endpoint));
     let stale_tuple = runtime.present_agent_continuation_with_selector(
         Some(&alice),
+        None,
         None,
         Some(agent_id.clone()),
         Some(first_endpoint.clone()),
@@ -250,6 +253,7 @@ fn agent_continuation_ref_presents_the_pinned_tuple_and_fails_closed() {
 
     let ambiguous = runtime.present_agent_continuation_with_selector(
         Some(&alice),
+        None,
         Some(second_ref.clone()),
         Some(agent_id.clone()),
         None,
@@ -261,6 +265,7 @@ fn agent_continuation_ref_presents_the_pinned_tuple_and_fails_closed() {
     );
     let incomplete = runtime.present_agent_continuation_with_selector(
         Some(&alice),
+        None,
         None,
         Some(agent_id.clone()),
         None,

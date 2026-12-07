@@ -1661,8 +1661,8 @@ fn mcp_app_restart_refresh_recovers_only_same_client_window_without_attachment_s
     assert_eq!(expired.output["error_kind"], "endpoint_expired");
 }
 
-#[test]
-fn mcp_app_expired_endpoint_replacement_recovers_same_window_card_and_pending_wake() {
+#[tokio::test]
+async fn mcp_app_expired_endpoint_replacement_recovers_same_window_card_and_pending_wake() {
     let temp = tempfile::tempdir().unwrap();
     let db = Arc::new(Database::open(&temp.path().join("expired-endpoint-recovery.db")).unwrap());
     let runtime = runtime_with_db(db.clone());
@@ -1707,6 +1707,19 @@ fn mcp_app_expired_endpoint_replacement_recovers_same_window_card_and_pending_wa
         endpoint_client_window_key(&db, &endpoint).as_deref(),
         Some(window_a.key())
     );
+
+    // The model-facing presentation must not open a card that cannot bind.
+    for (window, allowed) in [(&window_a, true), (&window_b, false)] {
+        let presented = runtime.present_agent_continuation_with_selector(
+            None, Some(window), None, Some(receiver.clone()), Some(endpoint.clone()), Some(generation),
+        );
+        assert_eq!(presented.success, allowed, "{:?}", presented.output);
+        if !allowed {
+            assert_eq!(presented.output["error_kind"], "host_window_mismatch");
+            assert_eq!(presented.output["state_changed"], false);
+        }
+    }
+    assert_eq!(endpoint_client_window_key(&db, &endpoint).as_deref(), Some(window_a.key()));
 
     let live_probe = runtime.agent_continuation_recover_endpoint_for_window(
         None,
@@ -1790,6 +1803,14 @@ fn mcp_app_expired_endpoint_replacement_recovers_same_window_card_and_pending_wa
     // Reopening/refreshing the original Conversation creates a new iframe fence,
     // but the Host sideband still proves the same canonical Window.
     let refreshed_binding = "wc_host_binding_MzMzMzMzMzMzMzMzMzMzMw".to_string();
+    let bind_observation = runtime.agent_continuation_bind_and_recover_for_window(
+        None, Some(&window_a), receiver.clone(), endpoint.clone(), generation, refreshed_binding.clone(),
+    ).await;
+    assert!(bind_observation.success, "{:?}", bind_observation.output);
+    assert_eq!(bind_observation.output, serde_json::json!({
+        "endpoint_recovery_required": true, "state_changed": false,
+    }));
+    assert_eq!(db.agent_wake(&wake_id).unwrap().unwrap().state, AgentWakeState::Pending);
     let recovered = runtime.agent_continuation_recover_endpoint_for_window(
         None,
         Some(&window_a),

@@ -2119,7 +2119,7 @@ async fn final_goal_checkpoint_dispatch_checks_project_jobs_and_queues_once() {
     assert_eq!(result.output["goal"]["summary"]["revision"], revision + 1);
     let card_ref = result.output["agent_continuation_ref"].as_str().unwrap();
     let card = runtime.present_agent_continuation_with_selector(
-        Some(&auth), Some(card_ref.to_owned()), None, None, None);
+        Some(&auth), None, Some(card_ref.to_owned()), None, None, None);
     assert!(card.success, "{:?}", card.output);
     assert_eq!(card.output["agent_continuation"]["endpoint_id"], endpoint_id);
     assert_eq!(card.output["agent_continuation"]["controller_generation"], generation);

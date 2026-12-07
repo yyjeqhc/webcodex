@@ -27,6 +27,7 @@ impl ToolRuntime {
                 expected_controller_generation,
             } => self.present_agent_continuation_with_selector(
                 auth,
+                window,
                 agent_continuation_ref,
                 agent_id,
                 endpoint_id,

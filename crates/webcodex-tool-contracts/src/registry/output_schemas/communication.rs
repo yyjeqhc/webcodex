@@ -360,6 +360,14 @@ pub fn output_schema_for_tool(name: &str) -> Option<Value> {
             "agent_continuation",
             agent_continuation_projection_schema(),
         )]),
+        "bind_agent_continuation" => wrapped_output_schema(vec![
+            ("agent_continuation", agent_continuation_projection_schema()),
+            ("endpoint_recovery_required", json!({
+                "const": true,
+                "description": "The exact Endpoint was expired. No binding or state change; invoke the separately authorized Endpoint recovery operation."
+            })),
+            ("state_changed", schema_type("boolean", "Whether binding changed durable state.")),
+        ]),
         "get_agent_continuation_state" => wrapped_output_schema(vec![
             ("agent_continuation", agent_continuation_projection_schema()),
             ("view_superseded", json!({

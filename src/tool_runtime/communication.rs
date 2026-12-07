@@ -691,6 +691,7 @@ impl ToolRuntime {
     pub(crate) fn present_agent_continuation_with_selector(
         &self,
         auth: Option<&AuthContext>,
+        window: Option<&crate::client_window::ClientWindow>,
         agent_continuation_ref: Option<String>,
         agent_id: Option<String>,
         endpoint_id: Option<String>,
@@ -707,12 +708,28 @@ impl ToolRuntime {
             Ok(tuple) => tuple,
             Err(result) => return result,
         };
-        self.present_agent_continuation(auth, agent_id, endpoint_id, expected_controller_generation)
+        self.present_agent_continuation_for_window(
+            auth, window, agent_id, endpoint_id, expected_controller_generation,
+        )
     }
 
+    #[cfg(test)]
     pub(crate) fn present_agent_continuation(
         &self,
         auth: Option<&AuthContext>,
+        agent_id: String,
+        endpoint_id: String,
+        expected_controller_generation: i64,
+    ) -> ToolResult {
+        self.present_agent_continuation_for_window(
+            auth, None, agent_id, endpoint_id, expected_controller_generation,
+        )
+    }
+
+    fn present_agent_continuation_for_window(
+        &self,
+        auth: Option<&AuthContext>,
+        window: Option<&crate::client_window::ClientWindow>,
         agent_id: String,
         endpoint_id: String,
         expected_controller_generation: i64,
@@ -735,6 +752,21 @@ impl ToolRuntime {
             Ok(bootstrap) => bootstrap,
             Err(error) => return communication_error(error, RecoveryKind::Reconcile),
         };
+        // Presentation must not promise a bindable card for an Endpoint reserved
+        // for another Host Window. Only an explicit authorized rotation may move it.
+        if let Some(window) = window {
+            match db.mcp_app_registration_window_allows(
+                &principal, &agent_id, &endpoint_id, expected_controller_generation,
+                Some(window.key()),
+            ) {
+                Ok(true) => {}
+                Ok(false) => return ToolResult::err_with_output(
+                    "This Endpoint belongs to another Host Window. Return to that Window or explicitly rotate the Endpoint to move continuation here.",
+                    json!({"error_kind": "host_window_mismatch", "state_changed": false}),
+                ).with_recovery(RecoveryKind::UserAction),
+                Err(error) => return communication_error(error, RecoveryKind::Reconcile),
+            }
+        }
         let binding = self
             .agent_continuations
             .as_ref()
@@ -795,7 +827,18 @@ impl ToolRuntime {
             auth, window, agent_id.clone(), endpoint_id.clone(),
             expected_controller_generation, binding_id.clone(),
         );
-        if !result.success { return result; }
+        if !result.success {
+            // A failed tools/call may become an opaque Host RPC error. Preserve
+            // the exact expiry decision as an observation, not a successful bind.
+            // Recovery still independently verifies Window continuity and generation.
+            if result.output["error_kind"] == "endpoint_expired" {
+                return ToolResult::ok(json!({
+                    "endpoint_recovery_required": true,
+                    "state_changed": false,
+                }));
+            }
+            return result;
+        }
         // Bind has authenticated this exact Agent/Endpoint. Recover only its
         // expired unconsumed Goal Attempts using the watchdog's existing fence.
         if let (Ok(principal), Some(db)) = (communication_principal(auth), self.communication_db.as_ref()) {

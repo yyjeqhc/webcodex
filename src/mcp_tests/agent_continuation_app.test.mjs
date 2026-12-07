@@ -1922,6 +1922,25 @@ test("bind response-loss retries are bounded even with repeated bootstrap notifi
   assert.equal(view.calls("unbind_agent_continuation")[0].params.arguments.binding_id, bindingId(view));
 });
 
+test("authoritative expired-bind observation survives Host error projection and recovers the exact Endpoint", async () => {
+  const view = app("mcp_agent_continuation_app.html");
+  await view.initialize();
+  view.toolInput(input);
+  const first = view.calls("bind_agent_continuation")[0];
+  await view.reply(first, toolResult({ endpoint_recovery_required: true, state_changed: false }));
+  const recovery = view.calls("recover_agent_continuation_endpoint")[0];
+  assert.ok(recovery, "an authoritative expiry observation must enter recovery immediately");
+  assert.deepEqual(businessArgs(recovery), businessArgs(first));
+  assert.equal(hostMessages(view).length, 0);
+  await view.reply(recovery, toolResult(replacementOutput()));
+  const rebound = view.calls("bind_agent_continuation")[1];
+  assert.ok(rebound);
+  assert.equal(rebound.params.arguments.expected_controller_generation, 2);
+  await view.reply(rebound, toolResult({ agent_continuation: { ...replacementOutput().agent_continuation, wake: null, host_binding: { bound: true } } }));
+  assert.equal(view.nodes.binding.textContent, "Connected");
+  assert.equal(hostMessages(view).length, 0);
+});
+
 test("exhausted initial bind checks natural expiry after a live lease", async () => {
   const view = app("mcp_agent_continuation_app.html");
   await view.initialize();

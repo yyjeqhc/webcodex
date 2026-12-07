@@ -778,6 +778,12 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
     if (tornDown || !snapshotIsCurrent(selector)) return false;
     const callResult = callToolResultOf(response);
     const structured = structuredOf(callResult);
+    // Hosts may erase failed ToolResult payloads. A successful, non-mutating
+    // expiry observation still requires the separately authorized recovery call.
+    if (toolCallSucceeded(callResult) && structured.output?.endpoint_recovery_required === true
+      && structured.output.state_changed === false && structured.output.agent_continuation == null) {
+      throw Object.assign(definitiveFailure(), { endpointExpired: true });
+    }
     if (callResult && (callResult.isError === true || (structured && structured.success === false))) {
       // Expiry forbids rebinding this generation, but the dedicated recovery
       // operation may authorize its successor. Other business failures stay final.

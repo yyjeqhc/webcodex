@@ -8,7 +8,9 @@ pub(crate) async fn recover_expired_attempt(
     controller: Option<&AgentContinuationController>,
     row: &ExecutionProgressObservation,
 ) -> bool {
-    if row.state != ExecutionProgressState::AttemptExpired || row.wake_consumed_at_ms.is_some() {
+    let consumed=row.state==ExecutionProgressState::ConsumedAttemptExpired
+        && row.wake_consumed_at_ms.is_some();
+    if !consumed && (row.state != ExecutionProgressState::AttemptExpired || row.wake_consumed_at_ms.is_some()) {
         return false;
     }
     let Some(project) = row.project_id.as_deref() else {
@@ -17,14 +19,15 @@ pub(crate) async fn recover_expired_attempt(
     let Some(controller) = controller else {
         return false;
     };
-    let recovery = registry
-        .with_goal_project_quiescence(None, project, |quiescent| {
-            if !quiescent {
-                return Ok(None);
-            }
-            controller.recover_goal_with_live_carrier(row, chrono::Utc::now().timestamp_millis())
-        })
-        .await;
+    let decide=|quiescent: bool| -> Result<Option<String>, webcodex_store::CommunicationStoreError> {
+        if !quiescent {return Ok(None);}
+        controller.recover_goal_with_live_carrier(row,chrono::Utc::now().timestamp_millis())
+    };
+    let recovery=if consumed {
+        registry.with_goal_consumed_recovery_quiescence(project,decide).await
+    } else {
+        registry.with_goal_project_quiescence(None,project,decide).await
+    };
     match recovery {
         Ok(Some(agent)) => {
             tracing::info!(goal_id=%row.goal_id, task_id=%row.task_id, "Requeued expired Goal Attempt");

@@ -193,7 +193,9 @@ impl Database {
                AND (?5 IS NULL OR g.goal_id = ?5)
                AND (?6 IS NULL OR (g.owner_principal_kind = ?6 AND g.owner_principal_digest = ?7))
                AND (?8 IS NULL OR (g.controller_agent_id = ?8
-                    AND a.lease_expires_at_unix_ms <= ?1 AND w.consumed_at_unix_ms IS NULL))
+                    AND a.lease_expires_at_unix_ms <= ?1
+                    AND (w.consumed_at_unix_ms IS NULL OR EXISTS (
+                        SELECT 1 FROM wc_goal_task_project_fences f WHERE f.task_id=t.task_id))))
              ORDER BY g.goal_id, t.task_id LIMIT ?4")?;
         let candidates = statement
             .query_map(

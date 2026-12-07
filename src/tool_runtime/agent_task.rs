@@ -19,35 +19,90 @@ use webcodex_core::coding_agent::{
 };
 
 impl ToolRuntime {
-    /// Validate an explicitly fenced project invocation using the existing
-    /// Attempt authority. Unsupported targets fail closed. This is an admission
-    /// check, not permission to recover consumed turns or replay their effects.
-    pub(super) async fn admit_pinned_project_invocation(
+    /// Central admission for ordinary project calls and opt-in fenced Goal
+    /// windows. Hold the project permit through dispatch, not just validation.
+    pub(super) async fn admit_goal_project_invocation(
         &self,
         auth: Option<&AuthContext>,
-        raw_ref: &str,
+        window: Option<&crate::client_window::ClientWindow>,
+        raw_ref: Option<&str>,
         request: &super::kernel::ToolCallRequest,
-    ) -> Result<webcodex_runner_registry::RuntimeCallPermit, ToolResult> {
-        let index = parse_agent_task_attempt_ref(raw_ref).ok_or_else(||
-            attempt_selector_error("invalid_agent_task_attempt_ref", "Expected an exact Attempt reference"))?;
-        let principal = super::communication::communication_principal(auth)?;
-        let db = self.communication_db.as_ref().ok_or_else(||
-            attempt_selector_error("communication_store_unavailable", "Attempt authority is unavailable"))?;
-        let reference = db.lookup_agent_task_attempt_reference(&principal, index)
-            .map_err(|error| super::communication::communication_error(error, RecoveryKind::Reconcile))?
-            .ok_or_else(|| attempt_selector_error("agent_task_attempt_ref_not_found", "Attempt reference is unavailable"))?;
-        let call = super::ToolCall::from_tool_name(
-            &request.tool_name,
-            super::sessions::strip_tool_call_expectation_metadata(request.arguments.clone()),
-        ).map_err(|_| attempt_selector_error("agent_task_project_required", "Attempt-bound invocation requires an exact Project tool"))?;
-        let project = call.project().ok_or_else(||
-            attempt_selector_error("agent_task_project_required", "Attempt-bound invocation requires an exact Project tool"))?;
-        let resolved = self.resolve_project_metadata_for_auth(project, auth).await.map_err(|_|
-            attempt_selector_error("agent_task_project_mismatch", "Attempt Project could not be resolved"))?;
-        self.runner_registry.admit_goal_project_call(&resolved.resolved_id, || {
-            db.validate_agent_task_project_attempt(&principal, &reference, &resolved.resolved_id)
-                .map_err(|error| super::communication::communication_error(error, RecoveryKind::Reconcile))
-        }).await
+        independent_control: bool,
+    ) -> Result<Option<webcodex_runner_registry::RuntimeCallPermit>, ToolResult> {
+        let effectful = !webcodex_tool_contracts::tool_metadata(&request.tool_name)
+            .effect.read_only_hint() || independent_control;
+        if !effectful && raw_ref.is_none() { return Ok(None); }
+        let Some(db)=self.communication_db.as_ref() else {
+            return if raw_ref.is_some() {
+                Err(attempt_selector_error("communication_store_unavailable", "Attempt authority is unavailable"))
+            } else { Ok(None) };
+        };
+        let store_error = |error| super::communication::communication_error(error, RecoveryKind::Reconcile);
+        let window_task=match window {
+            Some(w)=>db.protected_goal_window_task(w.key()).map_err(store_error)?,
+            None=>None,
+        };
+        let reference=if let Some(raw_ref)=raw_ref {
+            let index=parse_agent_task_attempt_ref(raw_ref).ok_or_else(||
+                attempt_selector_error("invalid_agent_task_attempt_ref","Expected an exact Attempt reference"))?;
+            let principal=super::communication::communication_principal(auth)?;
+            Some((principal.clone(),db.lookup_agent_task_attempt_reference(&principal,index)
+                .map_err(store_error)?.ok_or_else(||attempt_selector_error(
+                    "agent_task_attempt_ref_not_found","Attempt reference is unavailable"))?))
+        } else {None};
+        let call=super::ToolCall::from_tool_name(&request.tool_name,
+            super::sessions::strip_tool_call_expectation_metadata(request.arguments.clone())).ok();
+        let project=call.as_ref().and_then(|c|c.project())
+            .or_else(||request.arguments.get("project").and_then(Value::as_str));
+        if project.is_none() {
+            if reference.is_some() {
+                return Err(attempt_selector_error("agent_task_project_required","Attempt-bound invocation requires an exact Project tool"));
+            }
+            if window_task.is_some() && effectful {
+                // These coordination calls have their own exact durable proof.
+                let coordinated=matches!(request.tool_name.as_str(),
+                    "bootstrap_agent_conversation"|"consume_agent_wake"|"heartbeat_agent_task_attempt"|
+                    "complete_agent_task_attempt")
+                    || (request.tool_name=="checkpoint_goal"
+                        && request.arguments.get("handoff_attempt_ref").and_then(Value::as_str).is_some());
+                // MCP App coordination is independently endpoint/window fenced.
+                let app=matches!(request.tool_name.as_str(),
+                    "bind_agent_continuation"|"recover_agent_continuation_endpoint"|
+                    "get_agent_continuation_state"|"acquire_agent_continuation_wake"|
+                    "prepare_agent_continuation_wake"|"finish_agent_continuation_wake"|
+                    "unbind_agent_continuation");
+                if independent_control || !(coordinated || app) {
+                    return Err(attempt_selector_error("goal_project_attempt_required",
+                        "Protected Goal Window requires an exact fenced Project operation or Attempt coordination"));
+                }
+            }
+            return Ok(None);
+        }
+        let project=project.expect("checked project");
+        let resolved=match self.resolve_project_metadata_for_auth(project,auth).await {
+            Ok(resolved)=>resolved,
+            Err(_) if reference.is_none() && window_task.is_none()=>return Ok(None),
+            Err(_)=>return Err(attempt_selector_error("agent_task_project_mismatch","Attempt Project could not be resolved")),
+        };
+        let permit=self.runner_registry.admit_goal_project_call(&resolved.resolved_id,|| {
+            if let Some(w)=window {
+                if let Some((task,protected_project))=db.protected_goal_window_task(w.key()).map_err(store_error)? {
+                    if protected_project!=resolved.resolved_id
+                        || reference.as_ref().is_none_or(|(_,r)|r.task_id!=task) {
+                        return Err(attempt_selector_error("goal_project_attempt_required",
+                            "Protected Goal Window requires the original Task Attempt on its exact Project"));
+                    }
+                }
+            }
+            db.require_goal_project_fence(&resolved.resolved_id,reference.as_ref().map(|(_,r)|r))
+                .map_err(store_error)?;
+            if let Some((principal,reference))=&reference {
+                db.validate_agent_task_project_attempt(principal,reference,&resolved.resolved_id)
+                    .map_err(store_error)?;
+            }
+            Ok(())
+        }).await?;
+        Ok(Some(permit))
     }
 }
 

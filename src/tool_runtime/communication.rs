@@ -1667,14 +1667,25 @@ impl ToolRuntime {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     pub(crate) fn consume_agent_wake(
+        &self, auth: Option<&AuthContext>, agent_id: String, endpoint_id: String,
+        expected_controller_generation: i64, wake_id: String, consume_token: String,
+    ) -> ToolResult {
+        self.consume_agent_wake_mode(auth, None, agent_id, endpoint_id, expected_controller_generation,
+            wake_id, consume_token, false)
+    }
+
+    pub(crate) fn consume_agent_wake_mode(
         &self,
         auth: Option<&AuthContext>,
+        window: Option<&crate::client_window::ClientWindow>,
         agent_id: String,
         endpoint_id: String,
         expected_controller_generation: i64,
         wake_id: String,
         consume_token: String,
+        require_project_fence: bool,
     ) -> ToolResult {
         let principal = match communication_principal(auth) {
             Ok(principal) => principal,
@@ -1683,14 +1694,17 @@ impl ToolRuntime {
         let Some(db) = self.communication_db.as_ref() else {
             return communication_store_unavailable();
         };
-        match db.consume_agent_wake(
-            &principal,
-            &agent_id,
-            &endpoint_id,
-            expected_controller_generation,
-            &wake_id,
-            &consume_token,
-        ) {
+        let result = if require_project_fence {
+            let Some(window)=window else {
+                return ToolResult::err("Strict execution requires canonical Host Window provenance");
+            };
+            db.consume_agent_wake_with_project_fence(&principal,&agent_id,&endpoint_id,
+                expected_controller_generation,&wake_id,&consume_token,window.key())
+        } else {
+            db.consume_agent_wake(&principal,&agent_id,&endpoint_id,
+                expected_controller_generation,&wake_id,&consume_token)
+        };
+        match result {
             Ok(result) => {
                 if result.state_changed {
                     if let Some(controller) = self.agent_continuations.as_ref() {

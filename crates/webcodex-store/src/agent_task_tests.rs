@@ -6128,6 +6128,8 @@ fn execution_progress_real_consumed_wake_and_diagnostics() {
     let expired = db.execution_progress_page(initial.lease_expires_at_ms, None).unwrap().observations.pop().unwrap();
     assert_eq!(expired.state, ConsumedAttemptExpired);
     assert!(db.recover_unconsumed_goal_attempt(&expired,initial.lease_expires_at_ms).unwrap().is_none());
+    assert!(db.recover_fenced_consumed_goal_attempt(&expired,initial.lease_expires_at_ms).unwrap().is_none(),
+        "legacy consumed Wake must not be retroactively declared protected");
     assert!(db.reconnect_goal_recovery_candidates(&owner,&fixture.assignee,initial.lease_expires_at_ms).unwrap().observations.is_empty());
     assert_eq!(expired.state_with_active_project_jobs(1), ActiveProjectJobs);
     // The canonical expiry transition persists Ready, not Active. The

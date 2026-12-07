@@ -826,6 +826,7 @@ fn agent_wake_consume_audit_omits_raw_consume_token_and_payload_fields() {
         expected_controller_generation: 7,
         wake_id: "wc_wake_iavN7wEjRWeJq83v".to_string(),
         consume_token: PRIVATE_TOKEN.to_string(),
+        require_project_fence: false,
     }
     .session_log_arguments();
     assert_eq!(typed_request["consume_token_present"], true);

@@ -1237,7 +1237,19 @@ impl Database {
             wake_id,
             consume_token,
             now_unix_ms(),
+            None,
         )
+    }
+
+    /// Opt in only during fresh consumption, never on a consumed Wake replay.
+    #[allow(clippy::too_many_arguments)]
+    pub fn consume_agent_wake_with_project_fence(
+        &self, principal: &CommunicationPrincipal, agent_id: &str,
+        endpoint_id: &str, generation: i64, wake_id: &str, token: &str,
+        window_key: &str,
+    ) -> Result<AgentWakeConsumeResult, CommunicationStoreError> {
+        self.consume_agent_wake_with_now(
+            principal, agent_id, endpoint_id, generation, wake_id, token, now_unix_ms(), Some(window_key))
     }
 
     #[cfg(test)]
@@ -1260,6 +1272,7 @@ impl Database {
             wake_id,
             consume_token,
             now,
+            None,
         )
     }
 
@@ -1273,7 +1286,9 @@ impl Database {
         wake_id: &str,
         consume_token: &str,
         now: i64,
+        fence_window: Option<&str>,
     ) -> Result<AgentWakeConsumeResult, CommunicationStoreError> {
+        let require_project_fence = fence_window.is_some();
         validate_communication_principal(principal)?;
         validate_id(agent_id, DURABLE_AGENT_ID_PREFIX, "invalid_agent_id")?;
         validate_id(endpoint_id, AGENT_ENDPOINT_ID_PREFIX, "invalid_endpoint_id")?;
@@ -1350,7 +1365,33 @@ impl Database {
                 "consume_token does not identify the exact Agent Wake continuation",
             ));
         }
+        let protected_window:Option<String>=transaction.query_row(
+            "SELECT client_window_key FROM wc_goal_task_project_fences WHERE task_id=?1",
+            [wake.source_task_id.as_deref()],|r|r.get(0)).optional().map_err(store_error)?;
+        if protected_window.as_deref().is_some_and(|w|Some(w)!=fence_window) {
+            return Err(CommunicationStoreError::new("goal_project_fence_window_mismatch",
+                "Protected Task continuation requires strict consume in its original Host Window"));
+        }
+        if let Some(window) = fence_window {
+            let matches: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM wc_agent_endpoints
+                 WHERE endpoint_id=?1 AND mcp_app_client_window_key=?2 AND wake_capable=1)",
+                params![endpoint_id,window],|r|r.get(0)).map_err(store_error)?;
+            if !matches {
+                return Err(CommunicationStoreError::new("goal_project_fence_window_mismatch",
+                    "Protected execution requires the exact live canonical Host Window"));
+            }
+        }
         if wake.state == AgentWakeState::Consumed {
+            if let Some(window) = fence_window {
+                let installed:bool=transaction.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM wc_goal_task_project_fences WHERE task_id=?1 AND client_window_key=?2)",
+                    params![wake.source_task_id,window],|r|r.get(0)).map_err(store_error)?;
+                if !installed {
+                    return Err(CommunicationStoreError::new("goal_project_fence_unavailable",
+                        "Historical consumed Wake cannot be enrolled by replay"));
+                }
+            }
             if wake.consumed_by_endpoint_id.as_deref() != Some(endpoint_id)
                 || wake.consumed_controller_generation != Some(expected_controller_generation)
             {
@@ -1449,8 +1490,40 @@ impl Database {
                             params![task_id, now],
                         )
                         .map_err(store_error)?;
+                    if let Some(window) = fence_window {
+                        let installed = transaction.execute(
+                            "INSERT OR IGNORE INTO wc_goal_task_project_fences(task_id,project_id,first_attempt_id,client_window_key,created_at_unix_ms)
+                             SELECT t.task_id,t.referenced_project_id,?2,?4,?3
+                             FROM wc_agent_tasks t
+                             JOIN wc_goal_correlations c ON c.kind='agent_task' AND c.reference_id=t.task_id
+                             JOIN wc_goals g ON g.goal_id=c.goal_id
+                             WHERE t.task_id=?1 AND t.referenced_project_id LIKE 'agent:%'
+                               AND g.lifecycle='active' AND g.controller_agent_id=t.assignee_agent_id
+                               AND g.owner_principal_kind=t.owner_principal_kind
+                               AND g.owner_principal_digest=t.owner_principal_digest
+                               AND NOT EXISTS (SELECT 1 FROM wc_agent_wakes w
+                                   WHERE w.source_task_id=t.task_id AND w.consumed_at_unix_ms IS NOT NULL)
+                               AND NOT EXISTS (SELECT 1 FROM wc_goal_task_project_fences f
+                                   JOIN wc_agent_tasks other ON other.task_id=f.task_id
+                                   WHERE (f.project_id=t.referenced_project_id OR f.client_window_key=?4)
+                                     AND other.task_id!=t.task_id AND other.state IN ('active','ready'))",
+                            params![task_id,task_attempt_id,now,window]).map_err(store_error)?;
+                        let existing: bool=transaction.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM wc_goal_task_project_fences WHERE task_id=?1 AND client_window_key=?2)",
+                            params![task_id,window], |r|r.get(0)).map_err(store_error)?;
+                        if installed==0 && !existing {
+                            return Err(CommunicationStoreError::new("goal_project_fence_unavailable",
+                                "Strict project execution requires a new, unambiguous Goal Task with no historical consumed Wake"));
+                        }
+                    }
+                } else if require_project_fence {
+                    return Err(CommunicationStoreError::new("agent_task_attempt_stale",
+                        "Cannot establish strict project execution on an expired Attempt"));
                 }
             }
+        } else if require_project_fence {
+            return Err(CommunicationStoreError::new("goal_project_fence_unavailable",
+                "Strict project execution requires a Goal Task Wake"));
         }
 
         if wake.trigger_kind == WAKE_TRIGGER_AGENT_WAIT_EVENTS {
@@ -3013,8 +3086,14 @@ fn wake_envelope(
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .map_err(store_error)?;
+        let protected:bool=transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM wc_goal_task_project_fences WHERE task_id=?1)",
+            [task_id],|r|r.get(0)).map_err(store_error)?;
+        let strict_hint=if protected {
+            " Consume with require_project_fence=true. For every project effect use original _wc.attempt_ref; never refresh stale authority."
+        } else {""};
         let resume_hint = format!(
-                "WebCodex AgentTask continuation.\n\nagent_id={}\nendpoint_id={}\ncontroller_generation={}\nwake_id={}\nconsume_token={}\ntask_id={}\nattempt_id={}\nattempt_fence={}\nattempt_controller_generation={}\n\nbootstrap_agent_conversation; consume_agent_wake immediately; read_agent_task. Consume: bounded 30-minute active-turn reservation if still current. Latest Attempt, same assignee/fence/generation.\nUnfinished Goal: before final reply MUST finish Jobs, reconcile effects, get_goal; checkpoint_goal(handoff_attempt_ref=attempt_ref from read_agent_task). Require successful atomic handoff; stop old work. No final reply instead of handoff; report blocker. Mid-turn omit ref. After successful handoff, reuse the existing Agent Continuation card for later Wakes; never present per Wake. Present only for initial setup or when no live View exists; use current ref. Never rotate blindly; final reply. Standalone: handoff=true. Done: complete_agent_task_attempt. heartbeat_agent_task_attempt with wake_id/consume_token before expiry (active-turn proof).\n",
+                "WebCodex AgentTask continuation.\n\nagent_id={}\nendpoint_id={}\ncontroller_generation={}\nwake_id={}\nconsume_token={}\ntask_id={}\nattempt_id={}\nattempt_fence={}\nattempt_controller_generation={}\n\nbootstrap_agent_conversation; consume_agent_wake immediately; read_agent_task. Consume: bounded 30-minute active-turn reservation if still current. Latest Attempt, same assignee/fence/generation.\nUnfinished Goal: before final reply MUST finish Jobs, reconcile effects, get_goal; checkpoint_goal(handoff_attempt_ref=attempt_ref from read_agent_task). Require successful atomic handoff; stop old work. No final reply instead of handoff; report blocker. Mid-turn omit ref. After successful handoff, reuse the existing Agent Continuation card for later Wakes; never present per Wake. Present only for initial setup or when no live View exists; use current ref. Never rotate blindly; final reply. Standalone: handoff=true. Done: complete_agent_task_attempt. heartbeat_agent_task_attempt with wake_id/consume_token before expiry (active-turn proof).{}\n",
                 wake.target_agent_id,
                 endpoint_id,
                 controller_generation,
@@ -3024,6 +3103,7 @@ fn wake_envelope(
                 task_attempt_id,
                 attempt_fence,
                 attempt_controller_generation,
+                strict_hint,
             );
         (0, 0, resume_hint)
     } else if wake.trigger_kind == WAKE_TRIGGER_ATTENTION_EVENT {

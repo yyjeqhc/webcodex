@@ -1345,7 +1345,11 @@ impl AgentContinuationController {
         // Store CAS independently checks the exact Attempt, owner, Goal and
         // delivery history. Rotation cannot authorize a different generation:
         // a newly rotated Endpoint has wake_capable=false until it binds.
-        self.state.db.recover_unconsumed_goal_attempt(row, now)
+        if row.state==webcodex_store::ExecutionProgressState::ConsumedAttemptExpired {
+            self.state.db.recover_fenced_consumed_goal_attempt(row,now)
+        } else {
+            self.state.db.recover_unconsumed_goal_attempt(row, now)
+        }
     }
 
     pub(crate) fn mcp_app_binding_observation(

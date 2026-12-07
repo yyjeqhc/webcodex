@@ -1256,6 +1256,7 @@ impl ToolCallAuditProjection for ToolCall {
                 expected_controller_generation,
                 wake_id,
                 consume_token,
+                ..
             } => typed_communication_request_audit(
                 CommunicationRequestAudit::ConsumeWake,
                 &serde_json::json!({

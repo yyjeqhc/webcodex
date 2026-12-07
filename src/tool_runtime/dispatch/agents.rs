@@ -177,13 +177,16 @@ impl ToolRuntime {
                 expected_controller_generation,
                 wake_id,
                 consume_token,
-            } => self.consume_agent_wake(
+                require_project_fence,
+            } => self.consume_agent_wake_mode(
                 auth,
+                window,
                 agent_id,
                 endpoint_id,
                 expected_controller_generation,
                 wake_id,
                 consume_token,
+                require_project_fence,
             ),
             _ => ToolResult::err("tool does not belong to the agents dispatch family"),
         }

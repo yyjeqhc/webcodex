@@ -109,6 +109,18 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_wc_agent_task_attempts_assignee
                 ON wc_agent_task_attempts(assignee_agent_id, state, lease_expires_at_unix_ms);
 
+            -- Opt-in protected Goal Task. A first fresh consumed Wake installs
+            -- this contract; historical consumption is never retroactively certified.
+            CREATE TABLE IF NOT EXISTS wc_goal_task_project_fences (
+                task_id TEXT PRIMARY KEY REFERENCES wc_agent_tasks(task_id),
+                project_id TEXT NOT NULL,
+                first_attempt_id TEXT NOT NULL REFERENCES wc_agent_task_attempts(attempt_id),
+                client_window_key TEXT NOT NULL,
+                created_at_unix_ms INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_wc_goal_task_project_fences_project
+                ON wc_goal_task_project_fences(project_id);
+
             -- Model-facing selector only. Rows are immutable: a newer Attempt,
             -- assignee, fence, or controller generation inserts a new index and
             -- never rewrites an older one. The stored fence is the same proof
@@ -472,7 +484,73 @@ impl Database {
                 "Attempt does not authorize this exact Project",
             ));
         }
+        let protected_but_not_consumed:bool=conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM wc_goal_task_project_fences f WHERE f.task_id=?1
+               AND NOT EXISTS(SELECT 1 FROM wc_agent_task_endpoint_executions x
+                 JOIN wc_agent_wakes w ON w.wake_id=x.wake_id
+                 JOIN wc_agent_wake_attempts wa ON wa.attempt_id=w.claimed_attempt_id AND wa.wake_id=w.wake_id
+                 JOIN wc_agent_endpoints e ON e.endpoint_id=w.consumed_by_endpoint_id
+                 WHERE x.task_id=f.task_id AND x.attempt_id=?2 AND w.state='consumed'
+                   AND wa.state='consumed' AND wa.consumed_at_unix_ms=w.consumed_at_unix_ms
+                   AND e.mcp_app_client_window_key=f.client_window_key))",
+            params![reference.task_id,reference.attempt_id],|r|r.get(0)).map_err(store_error)?;
+        if protected_but_not_consumed {
+            return Err(CommunicationStoreError::new("goal_project_attempt_not_consumed",
+                "Protected successor must consume its own exact Wake before project effects"));
+        }
         Ok(())
+    }
+
+    /// Mandatory admission for an exact canonical Project under a protected Goal.
+    /// This guard is global to that Project, not merely the recording Session.
+    pub fn require_goal_project_fence(
+        &self,
+        project: &str,
+        reference: Option<&crate::AgentTaskAttemptReferenceRecord>,
+    ) -> Result<(), CommunicationStoreError> {
+        let conn = self.lock_connection(crate::StoreDomain::AgentTask);
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT f.task_id FROM wc_goal_task_project_fences f
+             JOIN wc_agent_tasks t ON t.task_id=f.task_id
+             JOIN wc_goal_correlations c ON c.kind='agent_task' AND c.reference_id=t.task_id
+             JOIN wc_goals g ON g.goal_id=c.goal_id
+             WHERE f.project_id=?1 AND t.referenced_project_id=f.project_id
+               AND t.state IN ('active','ready') AND g.lifecycle='active'
+               AND g.controller_agent_id=t.assignee_agent_id
+               AND g.owner_principal_kind=t.owner_principal_kind
+               AND g.owner_principal_digest=t.owner_principal_digest LIMIT 2"
+        ).map_err(store_error)?;
+        let tasks = stmt.query_map([project], |r| r.get::<_,String>(0)).map_err(store_error)?
+            .collect::<Result<Vec<_>,_>>().map_err(store_error)?;
+        if tasks.is_empty() || (tasks.len()==1 && reference.is_some_and(|r| r.task_id==tasks[0])) {
+            return Ok(());
+        }
+        Err(CommunicationStoreError::new("goal_project_attempt_required",
+            "Protected Goal Project requires its exact current Attempt reference"))
+    }
+
+    /// Return the protected Task for an exact Host Window. Keep protection
+    /// while the Goal Task is ready (including expired Attempt gaps).
+    pub fn protected_goal_window_task(
+        &self, window_key: &str,
+    ) -> Result<Option<(String,String)>, CommunicationStoreError> {
+        let conn = self.lock_connection(crate::StoreDomain::AgentTask);
+        let mut stmt=conn.prepare(
+            "SELECT DISTINCT f.task_id,f.project_id FROM wc_goal_task_project_fences f
+             JOIN wc_agent_tasks t ON t.task_id=f.task_id
+             JOIN wc_goal_correlations c ON c.kind='agent_task' AND c.reference_id=t.task_id
+             JOIN wc_goals g ON g.goal_id=c.goal_id
+             WHERE f.client_window_key=?1 AND t.state IN ('ready','active')
+               AND g.lifecycle='active' AND g.controller_agent_id=t.assignee_agent_id
+               AND g.owner_principal_kind=t.owner_principal_kind
+               AND g.owner_principal_digest=t.owner_principal_digest LIMIT 2"
+        ).map_err(store_error)?;
+        let tasks=stmt.query_map([window_key],|r|Ok((r.get(0)?,r.get(1)?))).map_err(store_error)?
+            .collect::<Result<Vec<_>,_>>().map_err(store_error)?;
+        if tasks.len()>1 {
+            return Err(CommunicationStoreError::new("goal_project_fence_ambiguous","Host Window has multiple protected Tasks"));
+        }
+        Ok(tasks.into_iter().next())
     }
 
     pub(crate) fn read_agent_task_at(
@@ -1094,6 +1172,25 @@ impl Database {
     pub fn recover_unconsumed_goal_attempt(
         &self, observed: &crate::ExecutionProgressObservation, now: i64,
     ) -> Result<Option<String>, CommunicationStoreError> {
+        self.recover_expired_goal_attempt_inner(observed, now, false)
+    }
+
+    /// Only the runtime's live carrier + consumed recovery quiescence may call this.
+    /// The persisted opt-in, exact consumed receipt and original Window are
+    /// independently checked inside the writer transaction.
+    pub fn recover_fenced_consumed_goal_attempt(
+        &self, observed: &crate::ExecutionProgressObservation, now: i64,
+    )->Result<Option<String>,CommunicationStoreError> {
+        if observed.state!=crate::ExecutionProgressState::ConsumedAttemptExpired
+            || observed.wake_consumed_at_ms.is_none() {
+            return Ok(None);
+        }
+        self.recover_expired_goal_attempt_inner(observed,now,true)
+    }
+
+    fn recover_expired_goal_attempt_inner(
+        &self, observed:&crate::ExecutionProgressObservation, now:i64, allow_consumed:bool,
+    )->Result<Option<String>,CommunicationStoreError> {
         let mut conn = self.lock_connection(crate::StoreDomain::AgentTask);
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(store_error)?;
         // Recheck the exact observed generation and Goal owner/controller in
@@ -1126,7 +1223,22 @@ impl Database {
                             OR (w.state IN ('delivered','delivery_unknown') AND w.updated_at_unix_ms<=?7))
                         AND w.consumed_at_unix_ms IS NULL
                         AND NOT EXISTS (SELECT 1 FROM wc_agent_wake_attempts wa
-                            WHERE wa.wake_id=w.wake_id AND wa.consumed_at_unix_ms IS NOT NULL)))
+                            WHERE wa.wake_id=w.wake_id AND wa.consumed_at_unix_ms IS NOT NULL))
+                    OR (?8=1 AND x.pinned_endpoint_id IS NULL AND w.trigger_kind='agent_task_attempt'
+                        AND w.state='consumed' AND w.consumed_at_unix_ms IS NOT NULL
+                        AND w.consumed_at_unix_ms=?9
+                        AND EXISTS (SELECT 1 FROM wc_goal_task_project_fences f
+                            JOIN wc_agent_endpoints e ON e.agent_id=t.assignee_agent_id
+                            WHERE f.task_id=t.task_id AND f.project_id=t.referenced_project_id
+                              AND f.created_at_unix_ms<=w.consumed_at_unix_ms
+                              AND e.controller_generation=i.current_controller_generation
+                              AND e.mcp_app_client_window_key=f.client_window_key
+                              AND e.lifecycle='attached' AND e.wake_capable=1 AND e.lease_expires_at_unix_ms>?5)
+                        AND EXISTS (SELECT 1 FROM wc_agent_wake_attempts wa
+                            WHERE wa.attempt_id=w.claimed_attempt_id AND wa.wake_id=w.wake_id
+                              AND wa.state='consumed' AND wa.consumed_at_unix_ms=w.consumed_at_unix_ms
+                              AND wa.endpoint_id=w.consumed_by_endpoint_id
+                              AND wa.controller_generation=w.consumed_controller_generation)))
                AND NOT EXISTS (SELECT 1 FROM wc_agent_wakes other
                    WHERE other.target_agent_id=t.assignee_agent_id
                      AND (w.wake_id IS NULL OR other.wake_id!=w.wake_id)
@@ -1136,15 +1248,18 @@ impl Database {
                      AND e.lifecycle='attached' AND e.wake_capable=1 AND e.lease_expires_at_unix_ms>?5)",
             params![observed.goal_id, observed.task_id, observed.attempt_id,
                 observed.attempt_controller_generation,now,observed.project_id,
-                now.saturating_sub(super::agent_wake::STALE_TASK_DELIVERY_UNKNOWN_MS)],
+                now.saturating_sub(super::agent_wake::STALE_TASK_DELIVERY_UNKNOWN_MS),
+                allow_consumed,observed.wake_consumed_at_ms],
             |row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
         ).optional().map_err(store_error)?;
         let Some((kind,digest,agent,wake_id))=binding else {return Ok(None);};
         // Retire the exact abandoned dispatch even when a View stops acquiring
         // after its read-only projection hides the expired Wake.
-        if let Some(wake_id)=wake_id.as_deref() {
-            super::agent_wake::retire_stale_unconsumed_task_wakes_for_agent(
-                &tx,&agent,Some(wake_id),now)?;
+        if observed.wake_consumed_at_ms.is_none() {
+            if let Some(wake_id)=wake_id.as_deref() {
+                super::agent_wake::retire_stale_unconsumed_task_wakes_for_agent(
+                    &tx,&agent,Some(wake_id),now)?;
+            }
         }
         let principal=CommunicationPrincipal{kind,digest};
         let mut task=load_owned_task(&tx,&principal,&observed.task_id,now)?;

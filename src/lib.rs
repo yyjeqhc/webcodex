@@ -857,7 +857,8 @@ explicitly allow remote shared-key auth."
                     for row in page.observations {
                         let state = row.state_with_active_project_jobs(row.project_id.as_ref()
                             .and_then(|project| active_jobs.get(project)).copied().unwrap_or(0));
-                        if state == webcodex_store::ExecutionProgressState::AttemptExpired
+                        if matches!(state,webcodex_store::ExecutionProgressState::AttemptExpired |
+                            webcodex_store::ExecutionProgressState::ConsumedAttemptExpired)
                             && goal_wake_recovery::recover_expired_attempt(
                                 &progress_db, &progress_registry, progress_continuations.as_ref(), &row,
                             ).await

@@ -178,6 +178,26 @@ impl RunnerRegistry {
         runtime_project: &str,
         decide: impl FnOnce(bool) -> R,
     ) -> R {
+        self.with_goal_project_quiescence_mode(access,runtime_project,false,decide).await
+    }
+
+    /// Consumed recovery is more conservative than ordinary handoff: pre-mode
+    /// or unattributed kernel requests must also drain before takeover.
+    pub async fn with_goal_consumed_recovery_quiescence<R>(
+        &self,
+        runtime_project: &str,
+        decide: impl FnOnce(bool)->R,
+    )->R {
+        self.with_goal_project_quiescence_mode(None,runtime_project,true,decide).await
+    }
+
+    async fn with_goal_project_quiescence_mode<R>(
+        &self,
+        access:Option<&crate::RunnerAccess>,
+        runtime_project:&str,
+        require_kernel_idle:bool,
+        decide:impl FnOnce(bool)->R,
+    )->R {
         let Some((client, project)) = runtime_project.strip_prefix("agent:").and_then(|id| id.split_once(':')) else {
             return decide(false);
         };
@@ -220,7 +240,9 @@ impl RunnerRegistry {
         // new pending requests/Jobs cannot enter during check + commit.
         let admitted_call = inner.goal_project_calls.get(runtime_project)
             .is_some_and(|count| count.load(std::sync::atomic::Ordering::SeqCst) != 0);
-        let result = decide(live && !busy && !admitted_call);
+        let kernel_idle=!require_kernel_idle ||
+            inner.runtime_calls.load(std::sync::atomic::Ordering::SeqCst)==0;
+        let result = decide(live && !busy && !admitted_call && kernel_idle);
         drop(inner);
         result
     }

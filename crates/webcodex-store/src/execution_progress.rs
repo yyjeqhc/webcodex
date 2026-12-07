@@ -166,8 +166,7 @@ impl Database {
                     COALESCE(w.created_at_unix_ms, a.created_at_unix_ms),
                     COALESCE(w.state, 'unbound'),
                     a.state,
-                    (SELECT CASE WHEN COUNT(*) = 1 THEN MIN(s.reference_id) ELSE NULL END
-                     FROM wc_goal_correlations s
+                    EXISTS (SELECT 1 FROM wc_goal_correlations s
                      WHERE s.goal_id = g.goal_id AND s.kind = 'workflow_session')
              FROM wc_goals g
              JOIN wc_goal_correlations c ON c.goal_id = g.goal_id AND c.kind = 'agent_task'
@@ -218,7 +217,7 @@ impl Database {
                         row.get::<_, i64>(8)?,
                         row.get::<_, String>(9)?,
                         row.get::<_, String>(10)?,
-                        row.get::<_, Option<String>>(11)?,
+                        row.get::<_, bool>(11)?,
                     ))
                 },
             )?
@@ -228,7 +227,9 @@ impl Database {
         let mut audit = conn.prepare(
             "SELECT e.operation, l.linked_at_ms, e.status
              FROM action_event_workflow_links l JOIN action_events e ON e.event_id = l.event_id
-             WHERE l.workflow_session_id = ?1 AND l.linked_at_ms >= ?2
+             WHERE l.workflow_session_id IN (SELECT s.reference_id FROM wc_goal_correlations s
+                     WHERE s.goal_id = ?1 AND s.kind = 'workflow_session')
+               AND l.linked_at_ms >= ?2 AND l.linked_at_ms <= ?5
                AND l.project = ?3 AND e.project = ?3
              ORDER BY l.linked_at_ms DESC LIMIT ?4",
         )?;
@@ -244,14 +245,16 @@ impl Database {
             wake_created,
             wake_state,
             attempt_state,
-            session,
+            has_session,
         ) in candidates.into_iter().take(PAGE_SIZE)
         {
-            let (last, partial) = match (project.as_deref(), session.as_deref(), consumed) {
-                (Some(project), Some(session), Some(consumed)) => {
+            // A Goal may legitimately span several Workflow Sessions after recovery.
+            // These links are diagnostic evidence only, never an Attempt authority fence.
+            let (last, partial) = match (project.as_deref(), has_session, consumed) {
+                (Some(project), true, Some(consumed)) => {
                     let evidence = audit
                         .query_map(
-                            params![session, consumed, project, (AUDIT_LIMIT + 1) as i64],
+                            params![goal_id, consumed, project, (AUDIT_LIMIT + 1) as i64, now],
                             |row| {
                                 Ok((
                                     row.get::<_, Option<String>>(0)?,

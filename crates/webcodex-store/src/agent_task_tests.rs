@@ -6104,13 +6104,17 @@ fn execution_progress_real_consumed_wake_and_diagnostics() {
         }
     }
     assert_eq!(db.execution_progress_page(consumed + 92_000, None).unwrap().observations[0].state, NoObservedStart);
+    // A resumed Goal keeps its earlier Session correlations for audit history.
+    let resumed_session = "wc_sess_fedcba0987654321";
+    db.associate_goal_workflow_session(&owner, &goal_id, resumed_session, "progress-resumed-session").unwrap();
+    assert_eq!(db.execution_progress_page(consumed + 92_000, None).unwrap().observations[0].state, NoObservedStart);
     {
         let conn = db.lock_connection(crate::StoreDomain::Audit);
         let at = consumed + 93_000;
         conn.execute("INSERT INTO action_events (event_id,session_id,started_at,ended_at,duration_ms,endpoint,operation,action_name,project,status,changed_files_json,ids_json,summary_json,window_ended_at_ms,window_meaningful)
             VALUES ('work','progress-audit',0,0,0,'/mcp','edit_project_files','toolsCall','agent:special:reference-only','success','[]','{}','{}',?1,1)", params![at]).unwrap();
         conn.execute("INSERT INTO action_event_workflow_links (event_id,workflow_session_id,workflow_session_relation,project,linked_at_ms)
-            VALUES ('work',?1,'recording','agent:special:reference-only',?2)", params![session,at]).unwrap();
+            VALUES ('work',?1,'recording','agent:special:reference-only',?2)", params![resumed_session,at]).unwrap();
     }
     let recent = db.execution_progress_page(consumed + 94_000, None).unwrap().observations.pop().unwrap();
     assert_eq!(recent.state, RecentExecutionEvidence);

@@ -663,6 +663,7 @@ pub fn output_schema_for_tool(name: &str) -> Option<Value> {
             ("already_consumed", schema_type("boolean", "True when this exact continuation had already been consumed by the same Endpoint generation.")),
             ("consumed_at_unix_ms", schema_type("integer", "Stable consume time in Unix milliseconds.")),
             ("state_changed", schema_type("boolean", "True only for the first exact consume; Inbox Delivery state is unaffected.")),
+            ("project_fence_required", schema_type("boolean", "Server-managed Goal Project admission is active; use the original exact Attempt reference for every Project effect.")),
         ]),
         _ => return None,
     };

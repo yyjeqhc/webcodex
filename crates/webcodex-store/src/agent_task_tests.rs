@@ -3332,7 +3332,7 @@ fn endpoint_continuation_start_is_endpoint_independent_replay_safe_and_payload_f
         .expect("Task continuation must read authoritative Task state after takeover");
     assert!(bootstrap_pos < consume_pos && consume_pos < read_pos);
     for required_semantic in [
-        "bounded 30-minute active-turn reservation",
+        "5-minute protected Goal lease; unprotected 30 minutes",
         "still current",
         "same assignee/fence/generation",
         "complete_agent_task_attempt",

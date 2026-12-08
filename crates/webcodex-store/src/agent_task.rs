@@ -43,6 +43,8 @@ pub(crate) const AGENT_TASK_ENDPOINT_DISPATCH_GRACE_MS: i64 = 5 * 60_000;
 // another post-dispatch Wake holds the Agent's single-flight slot.
 pub(crate) const AGENT_TASK_ENDPOINT_QUEUED_WAKE_LEASE_MS: i64 = 21 * 60_000;
 pub(crate) const AGENT_TASK_ENDPOINT_TAKEOVER_LEASE_MS: i64 = 30 * 60_000;
+// Only protected Goal Turns are safely recoverable when a live model stops renewing.
+pub(crate) const FENCED_GOAL_ACTIVE_TURN_LEASE_MS: i64 = 5 * 60_000;
 const OP_CREATE_AGENT_TASK: &str = "create_agent_task";
 const OP_START_AGENT_TASK_ATTEMPT: &str = "start_agent_task_attempt";
 const OP_COMPLETE_AGENT_TASK_ATTEMPT: &str = "complete_agent_task_attempt";

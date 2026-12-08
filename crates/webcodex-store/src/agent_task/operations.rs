@@ -109,8 +109,8 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_wc_agent_task_attempts_assignee
                 ON wc_agent_task_attempts(assignee_agent_id, state, lease_expires_at_unix_ms);
 
-            -- Opt-in protected Goal Task. A first fresh consumed Wake installs
-            -- this contract; historical consumption is never retroactively certified.
+            -- Protected Goal Task. Fresh consume or a quiescent atomic handoff
+            -- installs this contract; historical turns are never retroactively certified.
             CREATE TABLE IF NOT EXISTS wc_goal_task_project_fences (
                 task_id TEXT PRIMARY KEY REFERENCES wc_agent_tasks(task_id),
                 project_id TEXT NOT NULL,
@@ -1397,6 +1397,33 @@ impl Database {
             now,
             AGENT_TASK_ENDPOINT_QUEUED_WAKE_LEASE_MS,
         )?;
+        // A voluntary, quiescent Goal checkpoint is a migration boundary.
+        // Bind only the new successor, using the exact consumed MCP App Window.
+        // Missing provenance or a competing Goal leaves this legacy task unchanged.
+        if atomic_goal_checkpoint {
+            let window: Option<String> = transaction.query_row(
+                "SELECT e.mcp_app_client_window_key
+                 FROM wc_agent_task_endpoint_executions x
+                 JOIN wc_agent_wakes w ON w.wake_id=x.wake_id
+                 JOIN wc_agent_wake_attempts wa ON wa.attempt_id=w.claimed_attempt_id AND wa.wake_id=w.wake_id
+                 JOIN wc_agent_endpoints e ON e.endpoint_id=w.consumed_by_endpoint_id
+                 JOIN wc_agent_identities i ON i.agent_id=e.agent_id
+                 WHERE x.task_id=?1 AND x.attempt_id=?2 AND w.source_task_id=x.task_id
+                   AND w.source_task_attempt_id=x.attempt_id AND w.state='consumed'
+                   AND wa.state='consumed' AND wa.adapter_kind='mcp_app'
+                   AND wa.consumed_at_unix_ms=w.consumed_at_unix_ms
+                   AND wa.endpoint_id=e.endpoint_id AND wa.controller_generation=e.controller_generation
+                   AND w.consumed_controller_generation=e.controller_generation
+                   AND e.controller_generation=i.current_controller_generation
+                   AND e.lifecycle='attached' AND e.wake_capable=1 AND e.lease_expires_at_unix_ms>?3
+                   AND e.mcp_app_client_window_key IS NOT NULL",
+                params![task_id,source_attempt_id,now], |r| r.get(0),
+            ).optional().map_err(store_error)?;
+            if let Some(window) = window {
+                super::agent_wake::install_goal_project_fence(transaction, task_id,
+                    &successor_id, now, &window, Some(source_attempt_id))?;
+            }
+        }
         let successor = AttemptAuthority {
             task_id,
             attempt_id: &successor_id,
@@ -1615,7 +1642,14 @@ impl Database {
                     "active-turn proof does not identify the exact consumed A4b model turn",
                 ));
             }
-            AGENT_TASK_ENDPOINT_TAKEOVER_LEASE_MS
+            let protected: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM wc_goal_task_project_fences f
+                 JOIN wc_agent_wakes w ON w.source_task_id=f.task_id
+                 WHERE f.task_id=?1 AND w.source_task_attempt_id=?2 AND w.wake_id=?3
+                   AND f.created_at_unix_ms<=w.consumed_at_unix_ms)",
+                params![task_id,attempt_id,wake_id], |r| r.get(0),
+            ).map_err(store_error)?;
+            if protected { FENCED_GOAL_ACTIVE_TURN_LEASE_MS } else { AGENT_TASK_ENDPOINT_TAKEOVER_LEASE_MS }
         } else {
             DEFAULT_AGENT_TASK_ATTEMPT_LEASE_MS
         };

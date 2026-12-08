@@ -4,6 +4,7 @@ use super::agent_task::{
     fence_agent_task_controllers_for_endpoint_loss,
     replace_agent_task_attempt_controller_in_transaction, AttemptAuthority, EndpointLossKind,
     AGENT_TASK_ENDPOINT_DISPATCH_GRACE_MS, AGENT_TASK_ENDPOINT_TAKEOVER_LEASE_MS,
+    FENCED_GOAL_ACTIVE_TURN_LEASE_MS,
 };
 use super::agent_wait::{
     require_agent_wait_for_wake, resume_agent_wait_for_wake_in_transaction,
@@ -1459,12 +1460,16 @@ impl Database {
                 wake.source_task_id.as_deref(),
                 wake.source_task_attempt_id.as_deref(),
             ) {
-                let takeover_lease_expires_at =
-                    now.saturating_add(AGENT_TASK_ENDPOINT_TAKEOVER_LEASE_MS);
+                let takeover_lease_expires_at = now.saturating_add(if fence_window.is_some() {
+                    FENCED_GOAL_ACTIVE_TURN_LEASE_MS
+                } else {
+                    AGENT_TASK_ENDPOINT_TAKEOVER_LEASE_MS
+                });
                 let promoted = transaction
                     .execute(
                         "UPDATE wc_agent_task_attempts
-                         SET lease_expires_at_unix_ms = MAX(lease_expires_at_unix_ms, ?4)
+                         SET lease_expires_at_unix_ms = CASE WHEN ?11 THEN ?4
+                             ELSE MAX(lease_expires_at_unix_ms, ?4) END
                          WHERE attempt_id = ?1 AND task_id = ?2
                            AND assignee_agent_id = ?3 AND state = 'active'
                            AND lease_expires_at_unix_ms > ?5
@@ -1494,6 +1499,7 @@ impl Database {
                             wake_id,
                             endpoint_id,
                             expected_controller_generation,
+                            fence_window.is_some(),
                         ],
                     )
                     .map_err(store_error)?;
@@ -1507,35 +1513,9 @@ impl Database {
                         )
                         .map_err(store_error)?;
                     if let Some(window) = fence_window {
-                        let installed = transaction.execute(
-                            "INSERT OR IGNORE INTO wc_goal_task_project_fences(task_id,project_id,first_attempt_id,client_window_key,created_at_unix_ms)
-                             SELECT t.task_id,t.referenced_project_id,?2,?4,?3
-                             FROM wc_agent_tasks t
-                             JOIN wc_goal_correlations c ON c.kind='agent_task' AND c.reference_id=t.task_id
-                             JOIN wc_goals g ON g.goal_id=c.goal_id
-                             WHERE t.task_id=?1 AND t.referenced_project_id LIKE 'agent:%'
-                               AND g.lifecycle='active' AND g.controller_agent_id=t.assignee_agent_id
-                               AND g.owner_principal_kind=t.owner_principal_kind
-                               AND g.owner_principal_digest=t.owner_principal_digest
-                               AND NOT EXISTS (SELECT 1 FROM wc_agent_wakes w
-                                   WHERE w.source_task_id=t.task_id AND w.consumed_at_unix_ms IS NOT NULL)
-                               AND NOT EXISTS (SELECT 1 FROM wc_goal_task_project_fences f
-                                   JOIN wc_agent_tasks other ON other.task_id=f.task_id
-                                   WHERE (f.project_id=t.referenced_project_id OR f.client_window_key=?4)
-                                     AND other.task_id!=t.task_id AND other.state IN ('active','ready'))
-                               AND NOT EXISTS (SELECT 1 FROM wc_agent_tasks other
-                                   JOIN wc_goal_correlations oc ON oc.kind='agent_task' AND oc.reference_id=other.task_id
-                                   JOIN wc_goals og ON og.goal_id=oc.goal_id
-                                   WHERE other.task_id!=t.task_id AND other.referenced_project_id=t.referenced_project_id
-                                     AND other.state IN ('active','ready') AND og.lifecycle='active'
-                                     AND og.controller_agent_id=other.assignee_agent_id)",
-                            params![task_id,task_attempt_id,now,window]).map_err(store_error)?;
-                        let existing: bool=transaction.query_row(
-                            "SELECT EXISTS(SELECT 1 FROM wc_goal_task_project_fences WHERE task_id=?1 AND client_window_key=?2)",
-                            params![task_id,window], |r|r.get(0)).map_err(store_error)?;
-                        if installed==0 && !existing {
+                        if !install_goal_project_fence(&transaction, task_id, task_attempt_id, now, window, None)? {
                             return Err(CommunicationStoreError::new("goal_project_fence_unavailable",
-                                "Strict project execution requires a new, unambiguous Goal Task with no historical consumed Wake"));
+                                "Strict project execution requires a fresh or safely handed-off, unambiguous Goal Task"));
                         }
                     }
                 } else if require_project_fence {
@@ -3077,8 +3057,65 @@ fn require_exact_claim(
     Ok(wake)
 }
 
-// Only a first, unconsumed controller Goal Task can establish an execution
-// fence. Keep historical and non-Goal Wake behavior unchanged.
+// Install only on a fresh consume or the exact successor of an explicit,
+// quiescent atomic Goal handoff. Never certify an abandoned historical turn.
+pub(super) fn install_goal_project_fence(
+    transaction: &Transaction<'_>, task_id: &str, attempt_id: &str, now: i64,
+    window: &str, yielded_predecessor: Option<&str>,
+) -> Result<bool, CommunicationStoreError> {
+    let installed = transaction.execute(
+        "INSERT OR IGNORE INTO wc_goal_task_project_fences(task_id,project_id,first_attempt_id,client_window_key,created_at_unix_ms)
+         SELECT t.task_id,t.referenced_project_id,?2,?4,?3
+         FROM wc_agent_tasks t
+         JOIN wc_goal_correlations c ON c.kind='agent_task' AND c.reference_id=t.task_id
+         JOIN wc_goals g ON g.goal_id=c.goal_id
+         WHERE t.task_id=?1 AND t.latest_attempt_id=?2 AND t.referenced_project_id LIKE 'agent:%'
+           AND g.lifecycle='active' AND g.controller_agent_id=t.assignee_agent_id
+           AND g.owner_principal_kind=t.owner_principal_kind AND g.owner_principal_digest=t.owner_principal_digest
+           AND ((?5 IS NULL AND NOT EXISTS (SELECT 1 FROM wc_agent_wakes w
+                 WHERE w.source_task_id=t.task_id AND w.consumed_at_unix_ms IS NOT NULL))
+             OR EXISTS (SELECT 1 FROM wc_agent_task_attempts old
+                 JOIN wc_agent_task_attempts next ON next.attempt_id=?2 AND next.task_id=old.task_id
+                 WHERE old.task_id=t.task_id AND old.attempt_id=?5 AND old.state='expired'
+                   AND old.terminal_reason='voluntary_handoff' AND old.terminal_at_unix_ms=?3
+                   AND next.attempt_number=old.attempt_number+1))
+           -- Legacy migration is single-Project only. Unresolved Session
+           -- provenance or another recorded Project is a reason to defer,
+           -- not to expand the task's execution authority.
+           AND (?5 IS NULL OR NOT EXISTS (
+               SELECT 1 FROM wc_goal_correlations s
+               WHERE s.goal_id=g.goal_id AND s.kind='workflow_session'
+                 AND (NOT EXISTS (SELECT 1 FROM action_event_workflow_links l
+                       WHERE l.workflow_session_id=s.reference_id AND l.project=t.referenced_project_id)
+                      OR EXISTS (SELECT 1 FROM action_event_workflow_links l
+                       WHERE l.workflow_session_id=s.reference_id
+                         AND (l.project IS NULL OR l.project!=t.referenced_project_id)))))
+           AND (?5 IS NULL OR NOT EXISTS (
+               SELECT 1 FROM wc_goal_correlations oc
+               JOIN wc_agent_tasks other ON other.task_id=oc.reference_id
+               WHERE oc.goal_id=g.goal_id AND oc.kind='agent_task' AND other.task_id!=t.task_id
+                 AND (other.referenced_project_id IS NULL OR other.referenced_project_id!=t.referenced_project_id)))
+           AND NOT EXISTS (SELECT 1 FROM wc_goal_task_project_fences f
+               JOIN wc_agent_tasks other ON other.task_id=f.task_id
+               WHERE (f.project_id=t.referenced_project_id OR f.client_window_key=?4)
+                 AND other.task_id!=t.task_id AND other.state IN ('active','ready'))
+           AND NOT EXISTS (SELECT 1 FROM wc_agent_tasks other
+               JOIN wc_goal_correlations oc ON oc.kind='agent_task' AND oc.reference_id=other.task_id
+               JOIN wc_goals og ON og.goal_id=oc.goal_id
+               WHERE other.task_id!=t.task_id AND other.referenced_project_id=t.referenced_project_id
+                 AND other.state IN ('active','ready') AND og.lifecycle='active'
+                 AND og.controller_agent_id=other.assignee_agent_id)",
+        params![task_id,attempt_id,now,window,yielded_predecessor],
+    ).map_err(store_error)?;
+    if installed != 0 { return Ok(true); }
+    transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM wc_goal_task_project_fences WHERE task_id=?1 AND client_window_key=?2)",
+        params![task_id,window], |r|r.get(0),
+    ).map_err(store_error)
+}
+
+// Only a first, unconsumed controller Goal Task can enroll at consume.
+// Historical Tasks migrate at a voluntary handoff, never on consume replay.
 fn fresh_goal_project_fence_candidate(
     transaction: &Transaction<'_>, task_id: Option<&str>,
 ) -> Result<bool, CommunicationStoreError> {
@@ -3133,12 +3170,12 @@ fn wake_envelope(
             "SELECT EXISTS(SELECT 1 FROM wc_goal_task_project_fences WHERE task_id=?1)",
             [task_id],|r|r.get(0)).map_err(store_error)?;
         let strict_hint=if protected || fresh_goal_project_fence_candidate(transaction, Some(task_id))? {
-            " Server-managed project admission: if consume returns project_fence_required=true, every project effect must use original _wc.attempt_ref; never refresh stale authority. Expired fenced Attempts can recover without a model handoff."
+            " If project_fence_required=true, use original _wc.attempt_ref for effects; never refresh stale authority. Expiry permits fenced recovery."
         } else {
-            " Historical unprotected Task: automatic takeover after a consumed turn is not proven safe; exact handoff is required."
+            ""
         };
         let resume_hint = format!(
-                "WebCodex AgentTask continuation.\n\nagent_id={}\nendpoint_id={}\ncontroller_generation={}\nwake_id={}\nconsume_token={}\ntask_id={}\nattempt_id={}\nattempt_fence={}\nattempt_controller_generation={}\n\nbootstrap_agent_conversation; consume_agent_wake immediately; read_agent_task. Consume: bounded 30-minute active-turn reservation if still current. Latest Attempt, same assignee/fence/generation.\nUnfinished Goal: before final reply MUST finish Jobs, reconcile effects, get_goal; checkpoint_goal(handoff_attempt_ref=attempt_ref from read_agent_task). Require successful atomic handoff; stop old work. No final reply instead of handoff; report blocker. Mid-turn omit ref. After successful handoff, reuse the existing Agent Continuation card for later Wakes; never present per Wake. Present only for initial setup or when no live View exists; use current ref. Never rotate blindly; final reply. Standalone: handoff=true. Done: complete_agent_task_attempt. heartbeat_agent_task_attempt with wake_id/consume_token before expiry (active-turn proof).{}\n",
+                "WebCodex AgentTask continuation.\n\nagent_id={}\nendpoint_id={}\ncontroller_generation={}\nwake_id={}\nconsume_token={}\ntask_id={}\nattempt_id={}\nattempt_fence={}\nattempt_controller_generation={}\n\nbootstrap_agent_conversation; consume_agent_wake immediately; read_agent_task. Consume: 5-minute protected Goal lease; unprotected 30 minutes, if still current. Latest Attempt, same assignee/fence/generation.\nUnfinished Goal: before final reply MUST finish Jobs, reconcile effects, get_goal; checkpoint_goal(handoff_attempt_ref=attempt_ref from read_agent_task). Require successful atomic handoff; stop old work. No final reply instead of handoff; report blocker. Mid-turn omit ref. After successful handoff, reuse the existing Agent Continuation card for later Wakes; never present per Wake. Present only for initial setup or when no live View exists; use current ref. Never rotate blindly; final reply. Standalone: handoff=true. Done: complete_agent_task_attempt. heartbeat_agent_task_attempt with wake_id/consume_token before expiry (active-turn proof).{}\n",
                 wake.target_agent_id,
                 endpoint_id,
                 controller_generation,

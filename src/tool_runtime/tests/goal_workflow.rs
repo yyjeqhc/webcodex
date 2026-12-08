@@ -2622,6 +2622,20 @@ async fn expired_project_attempt_is_rejected_before_generic_mutation_dispatch() 
 
 #[tokio::test]
 async fn protected_consumed_goal_attempt_recovers_once_under_mandatory_admission() {
+    assert_protected_missed_handoff_recovery(false, false).await;
+}
+
+#[tokio::test]
+async fn legacy_goal_migrates_only_at_atomic_handoff_and_recovers_short_lease() {
+    assert_protected_missed_handoff_recovery(true, false).await;
+}
+
+#[tokio::test]
+async fn legacy_goal_with_unresolved_project_scope_handoffs_without_migration() {
+    assert_protected_missed_handoff_recovery(true, true).await;
+}
+
+async fn assert_protected_missed_handoff_recovery(migrate_legacy: bool, unresolved_scope: bool) {
     use crate::tool_runtime::kernel::{ToolCallRequest, ToolCallContext, ToolInvocationMetadata,
         ToolProtocolCapabilities, ToolTransport, HostFileImportTrust};
     use crate::db::AgentWakeState;
@@ -2641,7 +2655,7 @@ async fn protected_consumed_goal_attempt_recovers_once_under_mandatory_admission
         Some(&fixture.auth),task.clone(),original.attempt.attempt_id.clone(),fixture.agent_id.clone(),
         original.attempt_fence.clone(),original.attempt.attempt_controller_generation);
     assert!(execution.success,"{:?}",execution.output);
-    let wake_id=execution.output["execution"]["wake_id"].as_str().unwrap().to_owned();
+    let mut wake_id=execution.output["execution"]["wake_id"].as_str().unwrap().to_owned();
     let endpoint=fixture.runtime.attach_agent_endpoint(Some(&fixture.auth),
         webcodex_tool_contracts::RotateAgentContinuationEndpointInput{
             agent_id:fixture.agent_id.clone(),host:"ChatGPT".into(),
@@ -2653,10 +2667,51 @@ async fn protected_consumed_goal_attempt_recovers_once_under_mandatory_admission
     let bound=fixture.runtime.agent_continuation_bind_for_window(Some(&fixture.auth),Some(&window),
         fixture.agent_id.clone(),eid.clone(),generation,binding);
     assert!(bound.success,"{:?}",bound.output);
-    let claim=fixture.db.claim_next_agent_wake(&owner,&fixture.agent_id,&eid,generation,"mcp_app")
+    let mut claim=fixture.db.claim_next_agent_wake(&owner,&fixture.agent_id,&eid,generation,"mcp_app")
         .unwrap().unwrap();
     fixture.db.prepare_agent_wake_dispatch(&owner,&fixture.agent_id,&eid,generation,
         &wake_id,&claim.attempt.attempt_id,&claim.claim_fence,&claim.consume_token).unwrap();
+    if migrate_legacy {
+        let legacy=fixture.db.consume_agent_wake(&owner,&fixture.agent_id,&eid,generation,&wake_id,&claim.consume_token).unwrap();
+        assert!(!legacy.project_fence_required);
+        let replay=fixture.runtime.consume_agent_wake_mode(Some(&fixture.auth),Some(&window),
+            fixture.agent_id.clone(),eid.clone(),generation,wake_id.clone(),claim.consume_token.clone(),false);
+        assert!(replay.success && replay.output["project_fence_required"]==false,"legacy replay cannot enroll");
+        let pin=fixture.db.live_agent_task_attempt_pin(&owner,&task).unwrap().unwrap();
+        let reference=fixture.db.get_or_create_agent_task_attempt_reference(&owner,&task,&pin.attempt_id,
+            &pin.assignee_agent_id,&pin.attempt_fence,pin.attempt_controller_generation,
+            chrono::Utc::now().timestamp_millis()).unwrap();
+        if unresolved_scope {
+            fixture.db.associate_goal_workflow_session(&owner,&fixture.goal_id,
+                "wc_sess_fedcba0987654321","unresolved-legacy-session").unwrap();
+        }
+        let revision=fixture.db.read_goal(&owner,&fixture.goal_id).unwrap().summary.revision;
+        let yielded=fixture.runtime.checkpoint_goal_with_handoff(Some(&fixture.auth),fixture.goal_id.clone(),revision,
+            GoalCheckpoint{completed_step_ids:vec![],current_step_id:None,summary:"Legacy effects reconciled".into()},
+            "legacy-safe-yield".into(),format!("~ta{}",reference.ref_index)).await;
+        assert!(yielded.success,"{:?}",yielded.output);
+        if unresolved_scope {
+            let count: i64=fixture.db.conn_for_tests().query_row(
+                "SELECT count(*) FROM wc_goal_task_project_fences WHERE task_id=?1",[&task],|r|r.get(0)).unwrap();
+            assert_eq!(count,0,"unknown legacy scope must not become a single-project fence");
+            assert_eq!(fixture.db.read_agent_task(&owner,&task).unwrap().summary.latest_attempt.unwrap().attempt_number,2,
+                "deferred migration must not stop an ordinary handoff");
+            return;
+        }
+        let migrated=fixture.db.conn_for_tests().query_row(
+            "SELECT first_attempt_id FROM wc_goal_task_project_fences WHERE task_id=?1",[&task],|r|r.get::<_,String>(0)).unwrap();
+        assert_ne!(migrated,pin.attempt_id,"historical turn is never certified");
+        assert!(fixture.db.claim_next_agent_wake(&owner,&fixture.agent_id,&eid,generation,"mcp_app").unwrap().is_none(),"voluntary handoff grace remains intact");
+        // Advance only the disposable test predecessor clock, as in Store handoff tests.
+        fixture.db.conn_for_tests().execute(
+            "UPDATE wc_agent_task_attempts SET terminal_at_unix_ms=?2 WHERE attempt_id=?1",
+            rusqlite::params![pin.attempt_id,chrono::Utc::now().timestamp_millis()-30_001],
+        ).unwrap();
+        claim=fixture.db.claim_next_agent_wake(&owner,&fixture.agent_id,&eid,generation,"mcp_app").unwrap().unwrap();
+        wake_id=claim.wake.wake_id.clone();
+        fixture.db.prepare_agent_wake_dispatch(&owner,&fixture.agent_id,&eid,generation,
+            &wake_id,&claim.attempt.attempt_id,&claim.claim_fence,&claim.consume_token).unwrap();
+    }
     let wrong=fixture.runtime.consume_agent_wake_mode(Some(&fixture.auth),Some(&foreign),
         fixture.agent_id.clone(),eid.clone(),generation,wake_id.clone(),claim.consume_token.clone(),false);
     assert!(!wrong.success,"foreign Window cannot enroll or silently consume without a fence");
@@ -2664,11 +2719,15 @@ async fn protected_consumed_goal_attempt_recovers_once_under_mandatory_admission
         fixture.agent_id.clone(),eid.clone(),generation,wake_id.clone(),claim.consume_token.clone(),false);
     assert!(consumed.success,"{:?}",consumed.output);
     assert_eq!(consumed.output["project_fence_required"], true, "server, not model, enables the fence");
+    let consumed_at=consumed.output["consumed_at_unix_ms"].as_i64().unwrap();
+    let lease=fixture.db.read_agent_task(&owner,&task).unwrap().summary.latest_attempt.unwrap().lease_expires_at_unix_ms;
+    assert_eq!(lease,consumed_at+300_000,"protected consume replaces even a long queue lease with five minutes");
     let replay=fixture.runtime.consume_agent_wake_mode(Some(&fixture.auth),Some(&window),
         fixture.agent_id.clone(),eid.clone(),generation,wake_id.clone(),claim.consume_token,false);
     assert!(replay.success,"{:?}",replay.output);
     assert_eq!(replay.output["already_consumed"],true);
     assert_eq!(replay.output["project_fence_required"],true);
+    assert_eq!(fixture.db.read_agent_task(&owner,&task).unwrap().summary.latest_attempt.unwrap().lease_expires_at_unix_ms,lease,"replay does not renew");
     // Host dispatch may rotate the Attempt controller fence. Use the pin issued
     // after consumption, as a real resumed turn must do.
     let initial_pin=fixture.db.live_agent_task_attempt_pin(&owner,&task).unwrap().unwrap();
@@ -2692,7 +2751,7 @@ async fn protected_consumed_goal_attempt_recovers_once_under_mandatory_admission
         Some(&old_ref),&request(),false).await.unwrap().unwrap();
     fixture.db.conn_for_tests().execute(
         "UPDATE wc_agent_task_attempts SET lease_expires_at_unix_ms=?1 WHERE attempt_id=?2",
-        rusqlite::params![chrono::Utc::now().timestamp_millis()-1000,original.attempt.attempt_id]).unwrap();
+        rusqlite::params![chrono::Utc::now().timestamp_millis()-1000,initial_pin.attempt_id]).unwrap();
     let expired=fixture.db.reconnect_goal_recovery_candidates(&owner,&fixture.agent_id,
         chrono::Utc::now().timestamp_millis()).unwrap().observations.pop().unwrap();
     assert_eq!(expired.state,webcodex_store::ExecutionProgressState::ConsumedAttemptExpired);
@@ -2709,7 +2768,7 @@ async fn protected_consumed_goal_attempt_recovers_once_under_mandatory_admission
     assert_eq!(fixture.db.agent_wake(&wake_id).unwrap().unwrap().state,AgentWakeState::Consumed);
     assert!(!recover().await,"old observation cannot create another successor");
     let current=fixture.db.read_agent_task(&owner,&task).unwrap().summary.latest_attempt.unwrap();
-    assert_eq!(current.attempt_number,2);
+    assert_eq!(current.attempt_number,if migrate_legacy {3} else {2});
     let stale=fixture.runtime.call_tool_with_invocation_metadata(request(),context(),
         ToolInvocationMetadata{attempt_ref:Some(old_ref),..Default::default()},
         ToolProtocolCapabilities::default()).await;
@@ -2741,7 +2800,7 @@ async fn protected_consumed_goal_attempt_recovers_once_under_mandatory_admission
         Some(&fresh_ref),&request(),false).await.is_ok());
     let count:i64=fixture.db.conn_for_tests().query_row(
         "SELECT count(*) FROM wc_agent_task_attempts WHERE task_id=?1",[&task],|r|r.get(0)).unwrap();
-    assert_eq!(count,2);
+    assert_eq!(count,if migrate_legacy {3} else {2});
 }
 
 #[tokio::test]

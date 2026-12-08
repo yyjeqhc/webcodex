@@ -2658,11 +2658,17 @@ async fn protected_consumed_goal_attempt_recovers_once_under_mandatory_admission
     fixture.db.prepare_agent_wake_dispatch(&owner,&fixture.agent_id,&eid,generation,
         &wake_id,&claim.attempt.attempt_id,&claim.claim_fence,&claim.consume_token).unwrap();
     let wrong=fixture.runtime.consume_agent_wake_mode(Some(&fixture.auth),Some(&foreign),
-        fixture.agent_id.clone(),eid.clone(),generation,wake_id.clone(),claim.consume_token.clone(),true);
-    assert!(!wrong.success,"foreign Window cannot enroll");
+        fixture.agent_id.clone(),eid.clone(),generation,wake_id.clone(),claim.consume_token.clone(),false);
+    assert!(!wrong.success,"foreign Window cannot enroll or silently consume without a fence");
     let consumed=fixture.runtime.consume_agent_wake_mode(Some(&fixture.auth),Some(&window),
-        fixture.agent_id.clone(),eid.clone(),generation,wake_id.clone(),claim.consume_token,true);
+        fixture.agent_id.clone(),eid.clone(),generation,wake_id.clone(),claim.consume_token.clone(),false);
     assert!(consumed.success,"{:?}",consumed.output);
+    assert_eq!(consumed.output["project_fence_required"], true, "server, not model, enables the fence");
+    let replay=fixture.runtime.consume_agent_wake_mode(Some(&fixture.auth),Some(&window),
+        fixture.agent_id.clone(),eid.clone(),generation,wake_id.clone(),claim.consume_token,false);
+    assert!(replay.success,"{:?}",replay.output);
+    assert_eq!(replay.output["already_consumed"],true);
+    assert_eq!(replay.output["project_fence_required"],true);
     // Host dispatch may rotate the Attempt controller fence. Use the pin issued
     // after consumption, as a real resumed turn must do.
     let initial_pin=fixture.db.live_agent_task_attempt_pin(&owner,&task).unwrap().unwrap();
@@ -2723,8 +2729,9 @@ async fn protected_consumed_goal_attempt_recovers_once_under_mandatory_admission
     fixture.db.prepare_agent_wake_dispatch(&owner,&fixture.agent_id,&eid,generation,
         &next.wake.wake_id,&next.attempt.attempt_id,&next.claim_fence,&next.consume_token).unwrap();
     let fresh=fixture.runtime.consume_agent_wake_mode(Some(&fixture.auth),Some(&window),
-        fixture.agent_id.clone(),eid,generation,next.wake.wake_id,next.consume_token,true);
+        fixture.agent_id.clone(),eid,generation,next.wake.wake_id,next.consume_token,false);
     assert!(fresh.success,"{:?}",fresh.output);
+    assert_eq!(fresh.output["project_fence_required"],true);
     let fresh_pin=fixture.db.live_agent_task_attempt_pin(&owner,&task).unwrap().unwrap();
     let fresh_ref=fixture.db.get_or_create_agent_task_attempt_reference(
         &owner,&task,&fresh_pin.attempt_id,&fresh_pin.assignee_agent_id,&fresh_pin.attempt_fence,

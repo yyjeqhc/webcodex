@@ -844,7 +844,7 @@ impl ToolRuntime {
             return result;
         }
         // Bind has authenticated this exact Agent/Endpoint. Recover only its
-        // expired unconsumed Goal Attempts using the watchdog's existing fence.
+        // expired Goal Attempts under the watchdog's existing recovery fences.
         if let (Ok(principal), Some(db)) = (communication_principal(auth), self.communication_db.as_ref()) {
             let scan_db = db.clone();
             let scan_agent = agent_id.clone();
@@ -1694,12 +1694,12 @@ impl ToolRuntime {
         let Some(db) = self.communication_db.as_ref() else {
             return communication_store_unavailable();
         };
-        let result = if require_project_fence {
-            let Some(window)=window else {
-                return ToolResult::err("Strict execution requires canonical Host Window provenance");
-            };
-            db.consume_agent_wake_with_project_fence(&principal,&agent_id,&endpoint_id,
-                expected_controller_generation,&wake_id,&consume_token,window.key())
+        let result = if let Some(window) = window {
+            db.consume_agent_wake_for_host_window(&principal, &agent_id, &endpoint_id,
+                expected_controller_generation, &wake_id, &consume_token,
+                window.key(), require_project_fence)
+        } else if require_project_fence {
+            return ToolResult::err("Strict execution requires canonical Host Window provenance");
         } else {
             db.consume_agent_wake(&principal,&agent_id,&endpoint_id,
                 expected_controller_generation,&wake_id,&consume_token)

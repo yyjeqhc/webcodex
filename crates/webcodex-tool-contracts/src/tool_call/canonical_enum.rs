@@ -2743,7 +2743,8 @@ pub enum ToolCall {
         /// Agent, Endpoint, and generation; never substitute a new token or retry key.
         #[schemars(regex(pattern = "^wc_wake_consume_[A-Za-z0-9_-]{21}[AQgw]$"))]
         consume_token: String,
-        /// Opt in to mandatory exact Attempt references for this fresh Goal Task's Project.
+        /// Request strict admission even if automatic enrollment is unavailable. Fresh eligible
+        /// Goal Tasks on canonical MCP App Windows are fenced by the server regardless of this flag.
         #[serde(default)]
         require_project_fence: bool,
     },

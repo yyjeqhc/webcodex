@@ -172,7 +172,7 @@ impl Database {
                     EXISTS (SELECT 1 FROM wc_goal_correlations s
                      WHERE s.goal_id = g.goal_id AND s.kind = 'workflow_session'),
                     t.assignee_agent_id,
-                    EXISTS (SELECT 1 FROM wc_fresh_goal_task_admission_conflicts b
+                    EXISTS (SELECT 1 FROM wc_goal_task_admission_conflicts_v2 b
                       WHERE b.task_id=t.task_id AND b.lease_expires_at_unix_ms>?1)
              FROM wc_goals g
              JOIN wc_goal_correlations c ON c.goal_id = g.goal_id AND c.kind = 'agent_task'
@@ -294,7 +294,7 @@ impl Database {
                 }
                 _ => (None, true),
             };
-            let state = if admission_blocked && consumed.is_none() {
+            let state = if admission_blocked && (consumed.is_none() || now >= lease || attempt_state == "expired") {
                 ExecutionProgressState::ProjectAdmissionBlocked
             } else if now >= lease || attempt_state == "expired" {
                 if consumed.is_some() {

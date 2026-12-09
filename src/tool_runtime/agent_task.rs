@@ -173,6 +173,7 @@ fn agent_task_recovery_kind(
 ) -> RecoveryKind {
     match error_kind {
         "communication_store_unavailable" => store_failure_recovery,
+        "goal_task_reassignment_requires_migration" => RecoveryKind::UserAction,
         "agent_task_attempt_stale"
         | "goal_worker_handoff_requires_quiescence"
         | "goal_worker_handoff_fence_changed"

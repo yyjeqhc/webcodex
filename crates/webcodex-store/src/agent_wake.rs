@@ -584,10 +584,11 @@ impl Database {
             .query_row(
                 "SELECT w.wake_id FROM wc_agent_wakes w
                  WHERE w.target_agent_id = ?1 AND w.state = 'pending'
-                   AND NOT (?2='mcp_app' AND w.trigger_kind='agent_task_attempt'
-                     AND EXISTS (SELECT 1 FROM wc_fresh_goal_task_admission_conflicts b
+                   AND NOT (w.trigger_kind='agent_task_attempt'
+                     AND EXISTS (SELECT 1 FROM wc_goal_task_admission_conflicts_v2 b
                        WHERE b.task_id=w.source_task_id AND b.endpoint_id=?3
-                         AND b.controller_generation=?4 AND b.lease_expires_at_unix_ms>?5))
+                         AND b.controller_generation=?4 AND b.lease_expires_at_unix_ms>?5
+                         AND (?2='mcp_app' OR b.existing_fence_mismatch)))
                  ORDER BY CASE WHEN w.trigger_kind = 'agent_task_attempt' THEN 0 ELSE 1 END,
                           w.created_at_unix_ms, w.wake_id LIMIT 1",
                 params![agent_id, adapter_kind, endpoint_id, expected_controller_generation, now],

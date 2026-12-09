@@ -3088,6 +3088,23 @@ async fn goal_worker_projects_hold_independent_fences_and_yield_without_goal_mut
     let expired = fixture.db.reconnect_goal_recovery_candidates(&owner, &worker_id, now).unwrap()
         .observations.into_iter().find(|row| row.task_id == tasks[1]).unwrap();
     assert_eq!(expired.assignee_agent_id, worker_id);
+    // A protected Task cannot lose its original Window through reassignment.
+    let error = fixture.db.assign_agent_task(&owner, &tasks[1], &fixture.agent_id).unwrap_err();
+    assert_eq!(error.code(), "goal_task_reassignment_requires_migration");
+    let wrong_window = crate::client_window::ClientWindow::for_test("mismatched-worker-carrier");
+    // Test-only persisted carrier mismatch; do not change the original Task fence.
+    fixture.db.conn_for_tests().execute(
+        "UPDATE wc_agent_endpoints SET mcp_app_client_window_key=?2 WHERE endpoint_id=?1",
+        rusqlite::params![eid, wrong_window.key()],
+    ).unwrap();
+    let blocked = fixture.db.reconnect_goal_recovery_candidates(&owner, &worker_id, now).unwrap()
+        .observations.into_iter().find(|row| row.task_id == tasks[1]).unwrap();
+    assert_eq!(blocked.state, webcodex_store::ExecutionProgressState::ProjectAdmissionBlocked);
+    assert!(fixture.db.recover_fenced_consumed_goal_attempt(&expired, now).unwrap().is_none());
+    fixture.db.conn_for_tests().execute(
+        "UPDATE wc_agent_endpoints SET mcp_app_client_window_key=?2 WHERE endpoint_id=?1",
+        rusqlite::params![eid, worker_window.key()],
+    ).unwrap();
     let controller = fixture.runtime.agent_continuations.as_ref().unwrap();
     assert!(crate::goal_wake_recovery::recover_expired_attempt(&fixture.db,
         &fixture.runtime.runner_registry, Some(controller), &expired).await);
@@ -3095,4 +3112,45 @@ async fn goal_worker_projects_hold_independent_fences_and_yield_without_goal_mut
         &fixture.runtime.runner_registry, Some(controller), &expired).await);
     assert_eq!(fixture.db.read_agent_task(&owner, &tasks[1]).unwrap().summary.latest_attempt.unwrap().attempt_number, 3);
     assert_eq!(fixture.db.read_agent_task(&owner, &tasks[0]).unwrap().summary.latest_attempt.unwrap().attempt_number, 1);
+    // The successor is unconsumed. A mismatched carrier must not claim or
+    // repeatedly recreate it, even after reopening the persistent database.
+    let next_attempt = fixture.db.read_agent_task(&owner, &tasks[1]).unwrap().summary.latest_attempt.unwrap();
+    fixture.db.conn_for_tests().execute(
+        "UPDATE wc_agent_endpoints SET mcp_app_client_window_key=?2 WHERE endpoint_id=?1",
+        rusqlite::params![eid, wrong_window.key()],
+    ).unwrap();
+    assert!(fixture.db.claim_next_agent_wake(&owner, &worker_id, eid, *generation, "mcp_app").unwrap().is_none());
+    fixture.db.conn_for_tests().execute(
+        "UPDATE wc_agent_task_attempts SET lease_expires_at_unix_ms=?2 WHERE attempt_id=?1",
+        rusqlite::params![next_attempt.attempt_id, now-1],
+    ).unwrap();
+    // Model an earlier installed view before restart. The v2 schema must be
+    // recreated, not silently retain that older admission predicate.
+    fixture.db.conn_for_tests().execute_batch(
+        "DROP VIEW wc_goal_task_admission_conflicts_v2;
+         CREATE VIEW IF NOT EXISTS wc_fresh_goal_task_admission_conflicts AS
+         SELECT task_id FROM wc_agent_tasks WHERE 0;",
+    ).unwrap();
+    let path = fixture.temp.path().join("goal-activity.db");
+    let Workflow { temp: _temp, runtime, db, .. } = fixture;
+    drop(runtime);
+    drop(db);
+    let reopened = crate::db::Database::open(&path).unwrap();
+    let now = chrono::Utc::now().timestamp_millis();
+    let blocked = reopened.reconnect_goal_recovery_candidates(&owner, &worker_id, now).unwrap()
+        .observations.into_iter().find(|row| row.task_id == tasks[1]).unwrap();
+    assert_eq!(blocked.state, webcodex_store::ExecutionProgressState::ProjectAdmissionBlocked);
+    for _ in 0..3 {
+        assert!(reopened.recover_unconsumed_goal_attempt(&blocked, now).unwrap().is_none());
+    }
+    assert_eq!(reopened.read_agent_task(&owner, &tasks[1]).unwrap().summary.latest_attempt.unwrap().attempt_number, 3);
+    reopened.conn_for_tests().execute(
+        "UPDATE wc_agent_endpoints SET mcp_app_client_window_key=?2 WHERE endpoint_id=?1",
+        rusqlite::params![eid, worker_window.key()],
+    ).unwrap();
+    assert!(reopened.recover_unconsumed_goal_attempt(&blocked, now).unwrap().is_some());
+    assert!(reopened.recover_unconsumed_goal_attempt(&blocked, now).unwrap().is_none());
+    assert_eq!(reopened.read_agent_task(&owner, &tasks[1]).unwrap().summary.latest_attempt.unwrap().attempt_number, 4);
+    assert_eq!(reopened.read_agent_task(&owner, &tasks[0]).unwrap().summary.latest_attempt.unwrap().attempt_number, 1);
+    assert_eq!(reopened.read_goal(&owner, &fixture.goal_id).unwrap().summary.revision, revision);
 }

@@ -951,12 +951,16 @@ progress counter. A consumed Wake alone never proves that engineering started.
 
 An unconsumed Wake is waiting for Host, then overdue after 90 seconds. An
 expired Attempt remains visible until replacement or terminal Task state.
-For a fresh Goal Task with a live MCP App carrier, `project_admission_blocked`
-indicates an existing durable Project or Host Window fence conflict. The scheduler
-skips its pending Wake and the recovery transaction checks the same dependency
-before creating a successor. The state is derived from persisted Goal, Task,
-Endpoint and fence records; it is not a new source of execution authority. The
-conflict must clear before recovery can proceed.
+For a Goal Task with a live carrier, `project_admission_blocked` indicates a
+fresh admission conflict or an existing Task fence that does not match the
+current carrier's canonical Window or Project. The scheduler skips its pending
+Wake and the recovery transaction checks the same durable dependency before
+creating a successor. The state is derived from persisted Goal, Task, Endpoint
+and fence records; it is not a new source of execution authority. The conflict
+must clear before recovery can proceed. An expired Attempt does not release
+its Task's original fence: ordinary reassignment of a protected Task fails
+closed and requires a separately authorized, reconciled migration. An updated
+schema recreates the derived predicate without changing Task or fence history.
 An expired consumed Attempt is reported separately as `consumed_attempt_expired`
 and cannot enter the unconsumed-recovery path. The Goal card explicitly reports
 that safe takeover is blocked. Generic Project mutation calls are not currently

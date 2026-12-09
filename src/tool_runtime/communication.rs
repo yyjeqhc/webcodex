@@ -205,6 +205,9 @@ fn communication_recovery_kind(
     match error_kind {
         "communication_store_unavailable" => store_failure_recovery,
         "agent_profile_changed" => RecoveryKind::Reobserve,
+        // A protected carrier conflict is not a transient transport failure.
+        // Never suggest blind redispatch or moving the existing Task fence.
+        "goal_project_fence_window_mismatch" | "goal_project_fence_unavailable" => RecoveryKind::UserAction,
         "endpoint_expired"
         | "endpoint_detached"
         | "endpoint_not_active"
@@ -1888,6 +1891,10 @@ mod tests {
             communication_recovery_kind("wake_consume_token_mismatch", RecoveryKind::RetrySame),
             RecoveryKind::FixInput
         );
+        for error_kind in ["goal_project_fence_window_mismatch", "goal_project_fence_unavailable"] {
+            assert_eq!(communication_recovery_kind(error_kind, RecoveryKind::RetrySame),
+                RecoveryKind::UserAction, "{error_kind}");
+        }
     }
 
     #[test]

@@ -643,6 +643,19 @@ impl Database {
                 state_changed: false,
             });
         }
+        // Expiry invalidates an Attempt, not the original Host Window fence.
+        // Do not strand or silently transfer a protected Task through ordinary
+        // reassignment. A separately authorized migration must reconcile it.
+        let protected: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM wc_goal_task_project_fences WHERE task_id=?1)",
+            [task_id], |row| row.get(0),
+        ).map_err(store_error)?;
+        if protected {
+            return Err(CommunicationStoreError::new(
+                "goal_task_reassignment_requires_migration",
+                "Protected Goal Task reassignment requires explicit fenced migration",
+            ));
+        }
         transaction
             .execute(
                 "UPDATE wc_agent_tasks
@@ -1218,7 +1231,7 @@ impl Database {
                AND NOT EXISTS (SELECT 1 FROM wc_agent_task_coding_runs r WHERE r.attempt_id=a.attempt_id)
                -- Re-evaluate the durable admission dependency under the same
                -- writer transaction as recovery; an observation never grants authority.
-               AND NOT EXISTS (SELECT 1 FROM wc_fresh_goal_task_admission_conflicts b
+               AND NOT EXISTS (SELECT 1 FROM wc_goal_task_admission_conflicts_v2 b
                    WHERE b.task_id=t.task_id AND b.lease_expires_at_unix_ms>?5)
                AND ((x.attempt_id IS NULL AND NOT EXISTS (
                        SELECT 1 FROM wc_agent_wakes prior WHERE prior.source_task_attempt_id=a.attempt_id))

@@ -35,6 +35,10 @@ fn persistence_observation_never_flushes_marks_dirty_or_exposes_paths() {
     let writer = observed.writer.unwrap();
     assert_eq!(writer.write_attempts, 1);
     assert_eq!(writer.failed_attempts, 0);
+    assert_eq!(
+        serde_json::to_value(&writer).unwrap()["acquisition_contention_failures"],
+        0
+    );
     assert_eq!(writer.pending_notifications, 0);
     let attempt = writer.last_attempt.unwrap();
     assert!(attempt.success);
@@ -63,6 +67,7 @@ async fn persistence_observation_distinguishes_failed_attempt_from_committed_byt
     let writer = observed.writer.unwrap();
     assert_eq!(writer.write_attempts, 1);
     assert_eq!(writer.failed_attempts, 1);
+    assert_eq!(writer.acquisition_contention_failures, 0);
     assert_eq!(
         writer.pending_notifications, 1,
         "failed writes remain uncommitted"
@@ -77,6 +82,7 @@ async fn persistence_observation_distinguishes_failed_attempt_from_committed_byt
     assert!(store.persist_after_mutation_durable().await.is_ok());
     let recovered = store.persistence_observation().writer.unwrap();
     assert_eq!(recovered.failed_attempts, 1);
+    assert_eq!(recovered.acquisition_contention_failures, 0);
     assert!(recovered.last_attempt.unwrap().success);
 }
 

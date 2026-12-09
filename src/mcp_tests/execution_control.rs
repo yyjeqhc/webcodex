@@ -54,7 +54,7 @@ async fn execution_control_unsupported_cargo_field_reports_same_target_allowlist
         assert_eq!(body["error"]["code"], -32602);
         assert_eq!(
             body["error"]["message"],
-            "unsupported _wc field 'compact_execution' for tool 'cargo_test'; supported _wc fields: record, ack, ack_ref, resolve, context, reply, control"
+            "unsupported _wc field 'compact_execution' for tool 'cargo_test'; supported _wc fields: record, ack, ack_ref, resolve, context, attempt_ref, reply, control"
         );
         assert!(body.get("result").is_none());
         assert!(runtime.runner_registry.list_jobs(None).await.is_empty());

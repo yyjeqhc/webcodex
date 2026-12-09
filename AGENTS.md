@@ -19,23 +19,23 @@ Product direction: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
 ## 2. WebCodex implementation conventions
 
-- Before nontrivial edits, locate the owning layer, trace relevant callers/data flow, and find reusable code. Read applicable design guidance; scale exploration to the task. Follow authoritative paths and naming, completing cross-layer enums, registries, schemas, adapters, persistence/recovery and projections end to end.
+- Before nontrivial edits, find owning layer, callers/data flow and reuse; read relevant guidance. Follow canonical paths/names and complete cross-layer enums, registries, schemas, adapters, persistence/recovery and projections.
 - Share typed facts, request contracts and lifecycle logic where semantics agree; keep transport authorization and presentation in adapters. Do not reparse model-facing JSON for internal queries or couple distinct domains merely for similar syntax.
 - Minimize concepts and maintenance points in a coherent root-cause fix. Include necessary local refactoring and superseded-path cleanup; keep unrelated redesign separate.
 - Existing implementation, comments, tests and compatibility code are evidence, not permanent requirements. Retire obsolete adapters/configuration/tests together when their concrete consumer is gone; preserve wire, authority, durability and release boundaries.
 - Retain supported published installation/data formats and named external protocol consumers; unreleased main history alone does not justify compatibility. Check the actual stable tag before pruning, and separate migration-only code from current installer/recovery duties. See [`docs/compatibility-policy.md`](docs/compatibility-policy.md).
-- Model-facing directness is exposure/ergonomics, not authority. Generic dispatch may serve an admitted tool only through the same canonical schema, authorization, permission, capability, and effect checks; hidden or unadmitted tools remain unavailable.
+- Model-facing directness is not authority. Generic dispatch uses the same canonical schema, authorization, permission, capability and effect checks; hidden/unadmitted tools remain unavailable.
 - ToolSpec descriptions must be self-contained about selection, authority, effects, retries, continuation, uncertainty, and recovery. Use the available description budget when semantics require it; arbitrary brevity must not erase safety or recovery meaning.
 - Prefer one unambiguous model-visible next action. If removing a result field leaves the same business interpretation and exact next action, omit the duplicate by default. See [`docs/agent/tool-contract-guidelines.md`](docs/agent/tool-contract-guidelines.md).
 - Prefer host-native artifact import/export or project transfer for binary files. Do not route complete binary payloads through model-generated Base64 merely to cross a tool boundary.
 - New execution/provider integrations must preserve process-tree ownership, credential isolation, cancellation, timeout, durable Job identity, and recovery semantics rather than bypassing ToolRuntime contracts.
-- Before filing a GitHub issue, follow **Reporting issues** in [`CONTRIBUTING.md`](CONTRIBUTING.md): distinguish directly reproduced facts from source-based inference or user reports, include discoverable evidence, and never invent missing environment details or a root cause.
+- GitHub issues: follow **Reporting issues** in [`CONTRIBUTING.md`](CONTRIBUTING.md); distinguish reproduced facts, inference and reports. Include evidence; never invent environment or causes.
 
 ## 3. Rust, tests, and validation
 
 - Use the `dogfood` Cargo profile for optimized development builds. Reserve `release` for formal release/publication artifacts.
 - Documentation-only changes use `python3 scripts/check_markdown_links.py` and diff review, not Cargo builds. Keep existing English/Chinese peers aligned under [`docs/MAINTENANCE.md`](docs/MAINTENANCE.md).
-- Rust changes normally use the smallest package/focused tests that detect the changed behavior. Full workspace/library runs, `--all-targets`, ignored tests, real-process harnesses, and E2E are for explicit need, release/deployment, cross-cutting boundaries, broad conflict resolution, or a focused-coverage gap.
+- Rust: smallest focused tests first. Full workspace/library, `--all-targets`, ignored tests, process/E2E harnesses require explicit need, release/deployment, cross-cutting changes, broad conflicts, or coverage gaps.
 - Treat `cargo fmt` as finalization after Rust source stabilizes, not a mutation-by-mutation loop. CI/release formatting remains a final-state gate.
 - Put tests in the existing domain test tree. Keep inline private-helper tests small; process/network/integration fixtures belong in dedicated modules.
 - Process fixtures must mirror production I/O ownership: absent stdin is EOF; explicit stdin is those bytes then EOF; drain/capture stdout and stderr without pipe deadlocks; never accidentally inherit the invoking terminal. Prefer child-local configuration/environment over process-global mutation.
@@ -48,7 +48,7 @@ Testing guidance: [`docs/TESTING.md`](docs/TESTING.md).
 
 ## 4. Git, deployment, and release authority
 
-- For the owner-directed local WebCodex maintenance installation at `/Users/mini/installed/easymdd/webcodex-runtime-tune`, use the original checkout on `main` as the sole active integration and maintenance branch. Coordinate overlapping changes there; do not start new long-lived fix branches or build/deploy from detached or archival worktrees. Preserve `archive/20261202/*` for historical recovery, not ongoing development. Inspect and migrate any needed legacy changes against current `main` before deleting their archive references. This local workflow does not authorize pushing to upstream.
+- Owner-directed maintenance at `/Users/mini/installed/easymdd/webcodex-runtime-tune`: use original `main` only; coordinate overlap. No long-lived fix branches or detached/archive builds or deploys. Keep `archive/20261202/*` for recovery; inspect and migrate needed legacy changes to `main` before deleting references. No implicit upstream push.
 - Push, publish, tag, release, deploy, restart services, or otherwise mutate external systems only when the user explicitly authorizes that action and target.
 - Honor existing explicit authorization for the same action and target; do not ask again at each step. Runtime authority mode does not itself authorize repository publication or deployment.
 - Do not force-push, move published tags, overwrite releases, or rewrite published history without explicit authorization naming that operation and target. Failed pre-publication tag recovery is allowed only through the documented guarded reclaim path.

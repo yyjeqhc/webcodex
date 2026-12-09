@@ -49,7 +49,7 @@ pub enum WorkspaceRequest {
 }
 
 fn route_stage(route: &str) -> &'static str {
-    match route {
+    match route.split_once('?').map_or(route, |(path, _)| path) {
         "/api/runtime-console/overview" => "workspace_overview",
         "/api/runtime-console/projects" => "workspace_projects",
         "/api/runtime-console/runner" => "workspace_runner",
@@ -104,6 +104,10 @@ fn unreachable() -> DesktopError {
     )
 }
 
+fn runner_body(client_id: &str) -> Value {
+    json!({"client_id": client_id, "project_limit": 200})
+}
+
 fn request_body(
     request: WorkspaceRequest,
     runner: Option<&str>,
@@ -118,8 +122,8 @@ fn request_body(
     Ok(match request {
         WorkspaceRequest::Overview {} => ("overview", json!({})),
         WorkspaceRequest::Projects {} => ("projects", json!({"limit": 200})),
-        WorkspaceRequest::RunnerDetails {} if runner.is_some() => {
-            ("runner", json!({"client_id": runner, "project_limit": 200}))
+        WorkspaceRequest::RunnerDetails {} => {
+            ("runner", runner_body(runner.ok_or_else(unavailable)?))
         }
         WorkspaceRequest::BrowserStatus {} if runner.is_some() => {
             ("browser-status", json!({"client_id": runner}))
@@ -168,6 +172,19 @@ fn request_body(
         }
         _ => return Err(unavailable()),
     })
+}
+
+pub(crate) async fn observe_runner(
+    runtime: &StoredRuntime,
+    client_id: &str,
+) -> DesktopResult<Value> {
+    post(
+        runtime,
+        "/api/runtime-console/runner?include_sessions=false",
+        runner_body(client_id),
+        Duration::from_secs(12),
+    )
+    .await
 }
 
 pub async fn query(runtime: &StoredRuntime, request: WorkspaceRequest) -> DesktopResult<Value> {
@@ -283,8 +300,11 @@ async fn post_authorized<T: DeserializeOwned>(
     {
         return Err(unavailable().with_stage(stage));
     }
-    url.set_path(route);
-    url.set_query(None);
+    let (path, query) = route
+        .split_once('?')
+        .map_or((route, None), |(path, query)| (path, Some(query)));
+    url.set_path(path);
+    url.set_query(query);
     url.set_fragment(None);
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())

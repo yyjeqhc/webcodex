@@ -263,19 +263,16 @@ struct OverviewInput {
     include_projects: Option<bool>,
 }
 
-impl OverviewInput {
-    fn sessions_requested(&self, req: &Request) -> bool {
-        // A query hint lets native observers keep the body accepted by older Servers.
-        // Ordinary overview calls request Sessions, and the JSON body is authoritative.
-        self.include_sessions
-            .unwrap_or_else(|| req.query::<bool>("include_sessions") != Some(false))
-    }
+// Native probes keep the JSON body accepted by older Servers. Explicit JSON wins.
+fn sessions_requested(req: &Request, include_sessions: Option<bool>) -> bool {
+    include_sessions.unwrap_or_else(|| req.query::<bool>("include_sessions") != Some(false))
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RunnerInput {
     client_id: String,
+    include_sessions: Option<bool>,
     #[serde(default)]
     project_limit: Option<usize>,
 }
@@ -1400,7 +1397,14 @@ fn scan_runtime_home(
 fn runner_fleet_rows(
     runners: &[RunnerInventoryRow],
     scan: &RuntimeConsoleHomeScan,
+    history_unavailable: bool,
 ) -> Vec<RuntimeConsoleRunnerSummary> {
+    let unscanned_runners: HashSet<_> = scan
+        .projects
+        .iter()
+        .filter(|project| project.sessions.is_none())
+        .map(|project| project.client_id.as_str())
+        .collect();
     let mut rows = runners
         .iter()
         .filter_map(|row| {
@@ -1417,7 +1421,10 @@ fn runner_fleet_rows(
                 .get(&client_id)
                 .cloned()
                 .unwrap_or_else(empty_console_aggregate);
-            sessions.sessions_truncated |= scan.project_scan_truncated;
+            let projects_scan_partial = scan.project_scan_truncated
+                || history_unavailable
+                || unscanned_runners.contains(client_id.as_str());
+            sessions.sessions_truncated |= projects_scan_partial;
             Some(RuntimeConsoleRunnerSummary {
                 computer_session_availability: client.computer_session_availability,
                 client_id,
@@ -1458,7 +1465,7 @@ fn runner_fleet_rows(
                     .as_ref()
                     .and_then(|inventory| inventory.last_sync_at),
                 projects_scanned,
-                projects_scan_partial: scan.project_scan_truncated,
+                projects_scan_partial,
                 sessions,
             })
         })
@@ -1940,10 +1947,14 @@ async fn overview_for_auth_detail(
     } else {
         RunningJobSnapshot::default()
     };
+    let history_unavailable = !include_sessions && !project_access;
     let home = visible.as_ref().map_or_else(
         || RuntimeConsoleHomeScan {
-            workflow: RuntimeConsoleWorkflowAggregate::default(),
-            recent_sessions: finalize_recent_sessions(Vec::new(), false),
+            workflow: RuntimeConsoleWorkflowAggregate {
+                truncated: history_unavailable,
+                ..Default::default()
+            },
+            recent_sessions: finalize_recent_sessions(Vec::new(), history_unavailable),
             projects: Vec::new(),
             runner_sessions: HashMap::new(),
             runner_projects_scanned: HashMap::new(),
@@ -1969,7 +1980,7 @@ async fn overview_for_auth_detail(
             }
         },
     );
-    let runners = runner_fleet_rows(&runners.runners, &home);
+    let runners = runner_fleet_rows(&runners.runners, &home, history_unavailable);
     let unavailable = runner_count.saturating_sub(online.saturating_add(stale));
     let active_windows = active_window_count_for_auth(runtime, auth).await?;
     Ok(RuntimeConsoleOverview {
@@ -2005,6 +2016,7 @@ async fn runner_for_auth(
     auth: &AuthContext,
     client_id: &str,
     project_limit: Option<usize>,
+    include_sessions: bool,
 ) -> Result<RuntimeConsoleRunner, RuntimeConsoleError> {
     require_runtime_read(auth)?;
     if client_id.is_empty()
@@ -2034,36 +2046,50 @@ async fn runner_for_auth(
     let visible_projects_truncated = visible_projects
         .as_ref()
         .is_some_and(|visible| visible.truncated);
-    let running_jobs = running_jobs_for_auth(runtime, auth, None).await?;
+    let running_jobs = if include_sessions && visible_project_count > 0 {
+        Some(running_jobs_for_auth(runtime, auth, None).await?)
+    } else {
+        None
+    };
     let (jobs, jobs_truncated) = runner_jobs_for_auth(runtime, auth, client_id).await?;
     let mut project_summaries = Vec::new();
     let mut recent_sessions = Vec::new();
-    let mut session_scan_truncated = false;
+    let mut session_scan_truncated = !include_sessions && !project_access;
     for project in visible_projects
         .map(|visible| visible.projects)
         .unwrap_or_default()
         .into_iter()
         .take(project_limit)
     {
-        let mut list = runtime
-            .workflow_sessions_console_list(&project.id, Some(CONSOLE_AGGREGATE_SESSION_LIMIT));
-        apply_running_jobs_to_list(&mut list, &project.id, &running_jobs);
-        session_scan_truncated |= list.truncated;
-        recent_sessions.extend(list.sessions.iter().cloned().map(|session| {
-            RuntimeConsoleRecentSession {
-                client_id: client_id.to_string(),
-                project_id: project.id.clone(),
-                project_name: project.name.clone(),
-                session,
+        let sessions = if let Some(running_jobs) = &running_jobs {
+            let mut list = runtime
+                .workflow_sessions_console_list(&project.id, Some(CONSOLE_AGGREGATE_SESSION_LIMIT));
+            apply_running_jobs_to_list(&mut list, &project.id, running_jobs);
+            session_scan_truncated |= list.truncated;
+            let aggregate = aggregate_console_list(&list);
+            recent_sessions.extend(list.sessions.into_iter().map(|session| {
+                RuntimeConsoleRecentSession {
+                    client_id: client_id.to_string(),
+                    project_id: project.id.clone(),
+                    project_name: project.name.clone(),
+                    session,
+                }
+            }));
+            aggregate
+        } else {
+            session_scan_truncated = true;
+            WorkflowSessionConsoleAggregate {
+                sessions_truncated: true,
+                ..empty_console_aggregate()
             }
-        }));
+        };
         project_summaries.push(RuntimeConsoleRunnerProject {
             id: project.id,
             name: project.name,
             path: project.path,
             connected: project.connected,
             runner_status: project.runner_status,
-            sessions: aggregate_console_list(&list),
+            sessions,
         });
     }
     let projects_returned = project_summaries.len();
@@ -2333,7 +2359,12 @@ async fn overview(req: &mut Request, depot: &mut Depot) -> ConsoleResult<impl Se
         }
         overview_primary::primary_for_auth(&runtime, &auth).await
     } else {
-        overview_for_auth_detail(&runtime, &auth, input.sessions_requested(req)).await
+        overview_for_auth_detail(
+            &runtime,
+            &auth,
+            sessions_requested(req, input.include_sessions),
+        )
+        .await
     };
     output.map(Json)
 }
@@ -2342,9 +2373,15 @@ async fn overview(req: &mut Request, depot: &mut Depot) -> ConsoleResult<impl Se
 async fn runner(req: &mut Request, depot: &mut Depot) -> ConsoleResult<impl Serialize> {
     let (runtime, auth) = prepared(req, depot).await?;
     let input: RunnerInput = parse_console_json(req).await?;
-    runner_for_auth(&runtime, &auth, &input.client_id, input.project_limit)
-        .await
-        .map(Json)
+    runner_for_auth(
+        &runtime,
+        &auth,
+        &input.client_id,
+        input.project_limit,
+        sessions_requested(req, input.include_sessions),
+    )
+    .await
+    .map(Json)
 }
 
 #[handler]

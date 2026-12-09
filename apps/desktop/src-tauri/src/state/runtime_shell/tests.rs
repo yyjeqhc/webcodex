@@ -91,9 +91,10 @@ async fn selection_observes_saved_runner_identity_and_jobs_instead_of_fleet_over
                     }
                 }
             };
-            let is_runner = headers.starts_with("POST /api/runtime-console/runner HTTP/1.1\r\n")
-                && serde_json::from_slice::<Value>(&body).unwrap()["client_id"]
-                    == "selected-runner";
+            let is_runner = headers.starts_with(
+                "POST /api/runtime-console/runner?include_sessions=false HTTP/1.1\r\n",
+            ) && serde_json::from_slice::<Value>(&body).unwrap()["client_id"]
+                == "selected-runner";
             let response = if is_runner {
                 response
             } else {

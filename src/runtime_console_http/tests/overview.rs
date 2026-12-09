@@ -1,24 +1,73 @@
 use super::*;
 
-#[test]
-fn overview_session_hint_keeps_default_and_explicit_json_precedence() {
-    let input = |body| serde_json::from_value::<OverviewInput>(body).unwrap();
-    let mut request = Request::new();
-    request.set_uri("/api/runtime-console/overview".parse().unwrap());
-    assert!(input(json!({})).sessions_requested(&request));
-    request.set_uri(
-        "/api/runtime-console/overview?include_sessions=false"
-            .parse()
-            .unwrap(),
-    );
-    assert!(!input(json!({})).sessions_requested(&request));
-    assert!(input(json!({"include_sessions":true})).sessions_requested(&request));
-    request.set_uri(
-        "/api/runtime-console/overview?include_sessions=true"
-            .parse()
-            .unwrap(),
-    );
-    assert!(!input(json!({"include_sessions":false})).sessions_requested(&request));
+#[tokio::test]
+async fn overview_and_runner_http_session_selection_preserves_visible_inventory() {
+    let runtime = test_runtime();
+    let auth = test_bootstrap_auth();
+    register_project(&runtime, "own", "repo", "/fixture/repo", Some(&auth)).await;
+    crate::test_support::apply_project_inventory_snapshot(
+        &runtime.runner_registry,
+        "own",
+        "inst-own",
+        vec![
+            project("repo", "/fixture/repo"),
+            project("second", "/fixture/second"),
+        ],
+    )
+    .await;
+    start_authorized_session(&runtime, "agent:own:repo", &auth).await;
+    let limited = runner_for_auth(&runtime, &auth, "own", Some(1), false)
+        .await
+        .unwrap();
+    assert_eq!(limited.visible_project_count, 2);
+    assert_eq!(limited.projects_returned, 1);
+    assert!(limited.projects_truncated && limited.recent_sessions.scan_truncated);
+    let (_tmp, service) = hosted_service_with_shared_key(runtime, "runner-session-selection");
+
+    for (query, explicit, full) in [
+        ("", None, true),
+        ("?include_sessions=false", None, false),
+        ("?include_sessions=false", Some(true), true),
+        ("?include_sessions=true", Some(false), false),
+    ] {
+        for (route, mut body) in [
+            ("overview", json!({})),
+            ("runner", json!({"client_id":"own","project_limit":2})),
+        ] {
+            if let Some(include) = explicit {
+                body["include_sessions"] = json!(include);
+            }
+            let mut response = TestClient::post(format!(
+                "http://localhost/api/runtime-console/{route}{query}"
+            ))
+            .bearer_auth("runner-session-selection")
+            .json(&body)
+            .send(&service)
+            .await;
+            assert_eq!(response.status_code, Some(StatusCode::OK), "{route}{query}");
+            let wire: Value = response.take_json().await.unwrap();
+            assert_eq!(wire["projects_available"], true);
+            assert_eq!(wire["projects_truncated"], false);
+            let rows = wire["projects"].as_array().unwrap();
+            assert_eq!(rows.len(), 2);
+            assert!(rows.iter().any(|p| p["id"] == "agent:own:repo"));
+            if route == "runner" {
+                assert!(rows
+                    .iter()
+                    .all(|p| p["sessions"]["sessions_truncated"] == !full));
+            } else {
+                assert_eq!(wire["runners"][0]["sessions"]["sessions_truncated"], !full);
+            }
+            assert_eq!(wire["recent_sessions"]["scan_truncated"], !full);
+            assert_eq!(
+                wire["recent_sessions"]["sessions"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                usize::from(full)
+            );
+        }
+    }
 }
 
 async fn fleet_test_row(runtime: &ToolRuntime, client_id: &str) -> RunnerInventoryRow {
@@ -168,7 +217,7 @@ async fn runtime_home_recent_and_project_scans_are_explicitly_bounded() {
     assert!(scan.recent_sessions.scan_truncated);
 
     let inventory = fleet_test_row(&runtime, "runner").await;
-    let rows = runner_fleet_rows(&[inventory], &scan);
+    let rows = runner_fleet_rows(&[inventory], &scan, false);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].projects_scanned, HOME_PROJECT_SCAN_LIMIT);
     assert!(rows[0].projects_scan_partial);
@@ -216,7 +265,7 @@ async fn runtime_home_projects_all_retained_sessions_without_extra_presentation_
     assert!(!project_sessions.sessions_truncated);
 
     let inventory = fleet_test_row(&runtime, "runner").await;
-    let rows = runner_fleet_rows(&[inventory], &scan);
+    let rows = runner_fleet_rows(&[inventory], &scan, false);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].projects_scanned, 1);
     assert!(!rows[0].projects_scan_partial);
@@ -257,7 +306,7 @@ async fn runtime_home_runner_fleet_joins_health_build_jobs_projects_and_sessions
         running: 2,
         queued: 1,
     };
-    let rows = runner_fleet_rows(&[inventory], &scan);
+    let rows = runner_fleet_rows(&[inventory], &scan, false);
     assert_eq!(rows.len(), 1);
     let row = &rows[0];
     let serialized = serde_json::to_value(row).unwrap();
@@ -450,6 +499,8 @@ async fn runtime_home_primary_skips_session_hydration_but_keeps_visibility_and_p
         .unwrap();
     assert_eq!(primary.detail_level, "primary");
     assert_eq!(primary.projects.len(), 1);
+    assert!(primary.runners[0].sessions.sessions_truncated);
+    assert!(primary.runners[0].projects_scan_partial);
     assert_eq!(primary.workflow_sessions.projects_scanned, 0);
     assert!(primary.workflow_sessions.truncated);
     assert!(primary.recent_sessions.sessions.is_empty());
@@ -501,7 +552,7 @@ async fn runtime_home_projects_and_recent_sessions_span_visible_runners() {
     assert_eq!(home.workflow_sessions.projects_scanned, 2);
     assert!(!home.projects_truncated);
     assert!(!home.recent_sessions.scan_truncated);
-    let runner_view = runner_for_auth(&runtime, &auth, "runner-a", Some(20))
+    let runner_view = runner_for_auth(&runtime, &auth, "runner-a", Some(20), true)
         .await
         .unwrap();
     assert_eq!(runner_view.recent_sessions.sessions.len(), 1);

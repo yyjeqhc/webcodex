@@ -1508,13 +1508,8 @@ impl NativeEnvironment {
             if let Some(client_id) = &record.runner_client_id {
                 let token = read_secret(&store.root().join("webcodex-user-token"))?;
                 Some(
-                    self.post(
-                        &record.request.server_url,
-                        "/api/runtime-console/runner",
-                        Some(token.expose()),
-                        json!({"client_id":client_id,"project_limit":1}),
-                    )
-                    .await?,
+                    self.observe_runner(record, token.expose(), client_id, 1)
+                        .await?,
                 )
             } else {
                 None
@@ -2403,12 +2398,7 @@ impl NativeEnvironment {
                 })?;
                 let user_token = read_secret(&store.root().join("webcodex-user-token"))?;
                 let runner = self
-                    .post(
-                        &journal.record.request.server_url,
-                        "/api/runtime-console/runner",
-                        Some(user_token.expose()),
-                        json!({"client_id":client_id,"project_limit":200}),
-                    )
+                    .observe_runner(&journal.record, user_token.expose(), client_id, 200)
                     .await?;
                 if runner.get("connected").and_then(Value::as_bool) != Some(true) {
                     return Err(error(

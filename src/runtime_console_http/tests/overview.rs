@@ -1,6 +1,49 @@
 use super::*;
 
 #[tokio::test]
+async fn status_routes_return_authorized_projects_while_the_session_store_is_busy() {
+    let runtime = test_runtime();
+    let auth = test_bootstrap_auth();
+    let project = "agent:own:repo";
+    register_project(&runtime, "own", "repo", "/fixture/repo", Some(&auth)).await;
+    let session = start_authorized_session(&runtime, project, &auth).await;
+    let owner = crate::tool_runtime::workflow_session_authority_fingerprint(Some(&auth)).unwrap();
+    let (_tmp, service) = hosted_service_with_shared_key(runtime.clone(), "status-probe");
+
+    let (locked, ready) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let holder = tokio::task::spawn_blocking(move || {
+        runtime
+            .sessions
+            .with_active_session_authority_fence(&session.session_id, project, &owner, || {
+                locked.send(()).unwrap();
+                // Bound the failure path if a route tries to acquire the same lock.
+                wait.recv_timeout(std::time::Duration::from_secs(15))
+            })
+            .expect("fixture Session must be active")
+            .expect("status requests waited for Session history");
+    });
+    ready.await.unwrap();
+    for (route, body) in [
+        ("overview", json!({})),
+        ("runner", json!({"client_id": "own", "project_limit": 1})),
+    ] {
+        let mut response = TestClient::post(format!(
+            "http://localhost/api/runtime-console/{route}?include_sessions=false"
+        ))
+        .bearer_auth("status-probe")
+        .json(&body)
+        .send(&service)
+        .await;
+        assert_eq!(response.status_code, Some(StatusCode::OK), "{route}");
+        let wire: Value = response.take_json().await.unwrap();
+        assert_eq!(wire["projects"][0]["id"], project, "{route}");
+    }
+    let _ = release.send(());
+    holder.await.unwrap();
+}
+
+#[tokio::test]
 async fn overview_and_runner_http_session_selection_preserves_visible_inventory() {
     let runtime = test_runtime();
     let auth = test_bootstrap_auth();
@@ -217,7 +260,7 @@ async fn runtime_home_recent_and_project_scans_are_explicitly_bounded() {
     assert!(scan.recent_sessions.scan_truncated);
 
     let inventory = fleet_test_row(&runtime, "runner").await;
-    let rows = runner_fleet_rows(&[inventory], &scan, false);
+    let rows = runner_fleet_rows(&[inventory], &scan);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].projects_scanned, HOME_PROJECT_SCAN_LIMIT);
     assert!(rows[0].projects_scan_partial);
@@ -265,7 +308,7 @@ async fn runtime_home_projects_all_retained_sessions_without_extra_presentation_
     assert!(!project_sessions.sessions_truncated);
 
     let inventory = fleet_test_row(&runtime, "runner").await;
-    let rows = runner_fleet_rows(&[inventory], &scan, false);
+    let rows = runner_fleet_rows(&[inventory], &scan);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].projects_scanned, 1);
     assert!(!rows[0].projects_scan_partial);
@@ -306,7 +349,7 @@ async fn runtime_home_runner_fleet_joins_health_build_jobs_projects_and_sessions
         running: 2,
         queued: 1,
     };
-    let rows = runner_fleet_rows(&[inventory], &scan, false);
+    let rows = runner_fleet_rows(&[inventory], &scan);
     assert_eq!(rows.len(), 1);
     let row = &rows[0];
     let serialized = serde_json::to_value(row).unwrap();

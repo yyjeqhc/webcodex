@@ -1397,14 +1397,7 @@ fn scan_runtime_home(
 fn runner_fleet_rows(
     runners: &[RunnerInventoryRow],
     scan: &RuntimeConsoleHomeScan,
-    history_unavailable: bool,
 ) -> Vec<RuntimeConsoleRunnerSummary> {
-    let unscanned_runners: HashSet<_> = scan
-        .projects
-        .iter()
-        .filter(|project| project.sessions.is_none())
-        .map(|project| project.client_id.as_str())
-        .collect();
     let mut rows = runners
         .iter()
         .filter_map(|row| {
@@ -1421,10 +1414,7 @@ fn runner_fleet_rows(
                 .get(&client_id)
                 .cloned()
                 .unwrap_or_else(empty_console_aggregate);
-            let projects_scan_partial = scan.project_scan_truncated
-                || history_unavailable
-                || unscanned_runners.contains(client_id.as_str());
-            sessions.sessions_truncated |= projects_scan_partial;
+            sessions.sessions_truncated |= scan.project_scan_truncated;
             Some(RuntimeConsoleRunnerSummary {
                 computer_session_availability: client.computer_session_availability,
                 client_id,
@@ -1465,7 +1455,7 @@ fn runner_fleet_rows(
                     .as_ref()
                     .and_then(|inventory| inventory.last_sync_at),
                 projects_scanned,
-                projects_scan_partial,
+                projects_scan_partial: scan.project_scan_truncated,
                 sessions,
             })
         })
@@ -1980,7 +1970,16 @@ async fn overview_for_auth_detail(
             }
         },
     );
-    let runners = runner_fleet_rows(&runners.runners, &home, history_unavailable);
+    let mut runners = runner_fleet_rows(&runners.runners, &home);
+    if !include_sessions {
+        let unscanned: HashSet<_> = home.projects.iter().map(|p| p.client_id.as_str()).collect();
+        for row in &mut runners {
+            if !project_access || unscanned.contains(row.client_id.as_str()) {
+                row.projects_scan_partial = true;
+                row.sessions.sessions_truncated = true;
+            }
+        }
+    }
     let unavailable = runner_count.saturating_sub(online.saturating_add(stale));
     let active_windows = active_window_count_for_auth(runtime, auth).await?;
     Ok(RuntimeConsoleOverview {

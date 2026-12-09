@@ -56,7 +56,7 @@ pub(super) fn compact_tool(tool: &mut Value) {
             "update_goal" => "Update an owned Goal's bounded metadata/controller or explicitly complete/cancel it using exact revision and idempotency key. Authorize the exact replacement controller independently. Finish all plan steps and verify evidence before completion; terminal state is immutable. Requires its own Host-reviewed callable; no gateway fallback.",
             "bootstrap_agent_conversation" => "Verify exact Agent/Endpoint generation; return bounded turn context without Message bodies. Only an explicit activation_idempotency_key activates an eligible pending Inbox Wake in this turn; omit it for already-dispatched Task/attention/wait Wakes. Never requests a new turn or consumes a Wake. Requires its own Host-reviewed callable; no gateway fallback.",
             "consume_agent_wake" => "Consume one exact durable Wake after accepting its resumed model turn. Match wake_id, consume_token, endpoint_id and controller generation; stale attachments fail. Exact replay returns already_consumed without another effect. Eligible fresh Goal Tasks on a canonical MCP App Window automatically require exact _wc.attempt_ref for Project effects (project_fence_required=true). Historical unprotected Tasks are not silently enrolled. No Inbox deliveries or additional execution authority are granted. Requires its own Host-reviewed callable; no gateway fallback.",
-            "edit_project_files" => "Edit Project-relative/in-root paths, one change per file; default edit/replace_exact. Unique exact replace/delete may omit revision. Write/delete/rename and positional/bulk edits require expected_read_revision from read_files. Reject stale revisions and ambiguity; batch preflight and Runner recheck. Stale: read_files. Unknown effects: inspect before writing.",
+            "edit_project_files" => "Edit in-root paths; one change per file. Default edit/replace_exact. Unique exact replace/delete can omit revision; write/delete/rename and positional/bulk need expected_read_revision. Supplied revisions reject stale content. Batch preflight; Runner rechecks source. Ambiguity fails closed. Stale: read_files recovery. Unknown effects: inspect before writing.",
             "project_validate" => "Validate Rust/Go/Python/Node; no installs. Rust scope.exclude_packages needs all_packages=true, 1–8 exact Cargo members and project_workspace_exclusions_v1. Lint requires scripts.lint (no fallback); Vitest/Jest need project_validation_node_json_v1. Structured evidence proves counts. Scripts may write/network. Pending same Job; observe_jobs, never retry. Other scope/filter/policy: read_tool_manifest.",
             "project_build" => "Build Rust/Go/Python/Node; no installs. Rust profile/targets/artifact_policy=observe: no creation/correctness/freshness proof. Rust scope.exclude_packages needs all_packages=true + project_workspace_exclusions_v1. Rust dependency_resolution_policy=offline: Cargo only, not OS sandbox. Other scope/policy: read_tool_manifest. Scripts may write/network. Pending same Job: observe_jobs, never retry/redispatch.",
             "wait_for_job_terminal" => "Optional durable terminal attention for an explicitly selected continuation workflow. Not a blocking wait and does not start a model turn. Ordinary work uses wait_for_job_readiness in the current turn and observe_jobs for results. Reuse exact keyed waits; never redispatch the Job.",
@@ -99,18 +99,20 @@ pub(super) fn compact_tool(tool: &mut Value) {
                 }
             }
         }
-        if let Some(envelope) = schema.pointer_mut("/properties/_wc") {
-            strip_wrapper_descriptions(envelope);
-            envelope["description"] = Value::String(
-                "Optional invocation sidecars; no authority.".into(),
-            );
-        }
         compact_discovery_validation_annotations(schema);
         if app_only {
             // Private App controllers consume exact schemas, not model selection
             // prose. Preserve every validation constraint; omit redundant
             // descriptive annotations only in this compact discovery copy.
             strip_schema_descriptions(schema);
+        }
+        // Retain the invocation-envelope marker on every advertised wrapper,
+        // including App-only descriptors.
+        if let Some(envelope) = schema.pointer_mut("/properties/_wc") {
+            strip_wrapper_descriptions(envelope);
+            envelope["description"] = Value::String(
+                "Optional invocation sidecars; no authority.".into(),
+            );
         }
     }
 }

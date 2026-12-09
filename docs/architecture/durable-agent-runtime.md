@@ -1140,6 +1140,17 @@ existing Wait or rewrite historical matches: the Wait target Agent remains the d
 historical subscription target validated at registration, and Window/Endpoint state is not
 used to choose Goal routing.
 
+For multi-Project Goals, assign each concurrent Task to its own explicit worker
+with an independent canonical Host Window. Fresh MCP App Goal workers enroll
+in the same per-Task Project/Attempt fence as controller Tasks. A Goal's
+correlations alone never confer Project or worker authority. The scheduler and
+watchdog target the actual assignee, not the coordinator. A protected worker
+handoff uses its original Attempt reference and the exact Project quiescence
+boundary; it atomically creates its successor without changing the Goal plan.
+The controller retains the existing atomic Goal checkpoint handoff. Historical
+unprotected turns are not retroactively certified, and a Window never gains
+multiple protected Task identities merely because they share a Goal.
+
 Recommended bounded orchestration order is: make Coordinator/Workers continuation-ready;
 create a Goal with explicit controller; create exact Tasks with explicit workers; explicitly
 associate the selected Tasks to the Goal; register the Goal-scoped `any` or `all` Wait with

@@ -65,13 +65,26 @@ impl ToolRuntime {
                     "complete_agent_task_attempt")
                     || (request.tool_name=="checkpoint_goal"
                         && request.arguments.get("handoff_attempt_ref").and_then(Value::as_str).is_some());
+                // A protected worker may only yield the exact Task of this
+                // Window through the independently quiescence-fenced handoff.
+                let worker_handoff = if request.tool_name == "start_agent_task_endpoint_continuation"
+                    && request.arguments.get("handoff").and_then(Value::as_bool) == Some(true) {
+                    let (task_id, _) = window_task.as_ref().expect("protected Window");
+                    let index = request.arguments.get("attempt_ref").and_then(Value::as_str)
+                        .and_then(parse_agent_task_attempt_ref);
+                    if let Some(index) = index {
+                        let principal = task_principal(auth)?;
+                        db.lookup_agent_task_attempt_reference(&principal, index).map_err(store_error)?
+                            .is_some_and(|r| r.task_id == *task_id)
+                    } else { false }
+                } else { false };
                 // MCP App coordination is independently endpoint/window fenced.
                 let app=matches!(request.tool_name.as_str(),
                     "bind_agent_continuation"|"recover_agent_continuation_endpoint"|
                     "get_agent_continuation_state"|"acquire_agent_continuation_wake"|
                     "prepare_agent_continuation_wake"|"finish_agent_continuation_wake"|
                     "unbind_agent_continuation");
-                if independent_control || !(coordinated || app) {
+                if independent_control || !(coordinated || app || worker_handoff) {
                     return Err(attempt_selector_error("goal_project_attempt_required",
                         "Protected Goal Window requires an exact fenced Project operation or Attempt coordination"));
                 }
@@ -161,6 +174,8 @@ fn agent_task_recovery_kind(
     match error_kind {
         "communication_store_unavailable" => store_failure_recovery,
         "agent_task_attempt_stale"
+        | "goal_worker_handoff_requires_quiescence"
+        | "goal_worker_handoff_fence_changed"
         | "agent_task_execution_active"
         | "agent_task_execution_outcome_unknown"
         | "agent_task_coding_run_identity_mismatch"
@@ -823,6 +838,63 @@ impl ToolRuntime {
                 "Pass attempt_ref or all of task_id, attempt_id, assignee_agent_id, attempt_fence, and attempt_controller_generation.",
             )),
         }
+    }
+
+    /// Protected worker yields hold the same Project quiescence boundary
+    /// as Goal checkpoint handoffs, but do not mutate the Goal plan.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn start_agent_task_endpoint_continuation_authorized(
+        &self,
+        auth: Option<&AuthContext>,
+        attempt_ref: Option<String>,
+        task_id: Option<String>,
+        attempt_id: Option<String>,
+        assignee_agent_id: Option<String>,
+        attempt_fence: Option<String>,
+        attempt_controller_generation: Option<i64>,
+        handoff: bool,
+    ) -> ToolResult {
+        if handoff && task_id.is_none() && attempt_id.is_none() && assignee_agent_id.is_none()
+            && attempt_fence.is_none() && attempt_controller_generation.is_none() {
+            if let Some(index) = attempt_ref.as_deref().and_then(parse_agent_task_attempt_ref) {
+                let principal = match task_principal(auth) {
+                    Ok(principal) => principal,
+                    Err(error) => return error,
+                };
+                let Some(db) = self.communication_db.as_ref() else { return agent_task_store_unavailable(); };
+                let reference = match db.lookup_agent_task_attempt_reference(&principal, index) {
+                    Ok(Some(reference)) => reference,
+                    Ok(None) => return attempt_selector_error("agent_task_attempt_ref_not_found", "Attempt reference is unavailable"),
+                    Err(error) => return agent_task_error(error, RecoveryKind::Reconcile),
+                };
+                let project = match db.protected_goal_task_project(&principal, &reference.task_id) {
+                    Ok(project) => project,
+                    Err(error) => return agent_task_error(error, RecoveryKind::Reconcile),
+                };
+                if let Some(project) = project {
+                    let Some(auth) = auth else { return ToolResult::err("Protected worker handoff requires Project authorization"); };
+                    if !self.exact_project_visible_to_auth(auth, &project).await {
+                        return ToolResult::err("Protected worker handoff requires Project authorization");
+                    }
+                    let access = crate::runner_http::runner_access_from_auth(Some(auth));
+                    let result = self.runner_registry.with_goal_project_quiescence(
+                        access.as_ref(), &project, |quiescent| {
+                            db.handoff_fenced_goal_worker_attempt(&principal, &reference, &project, quiescent)
+                        }).await;
+                    return match result {
+                        Ok(result) => {
+                            if let Some(controller) = self.agent_continuations.as_ref() {
+                                controller.schedule_agent(&reference.assignee_agent_id);
+                            }
+                            serialized_task_success(result)
+                        }
+                        Err(error) => agent_task_error(error, RecoveryKind::Reconcile),
+                    };
+                }
+            }
+        }
+        self.start_agent_task_endpoint_continuation_with_selector(auth, attempt_ref, task_id, attempt_id,
+            assignee_agent_id, attempt_fence, attempt_controller_generation, handoff)
     }
 
     #[allow(clippy::too_many_arguments)]

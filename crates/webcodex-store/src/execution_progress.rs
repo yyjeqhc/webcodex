@@ -37,7 +37,7 @@ pub struct ExecutionProgressObservation {
     pub attempt_id: String,
     pub attempt_controller_generation: i64,
     #[serde(skip)]
-    pub controller_agent_id: String,
+    pub assignee_agent_id: String,
     #[serde(skip)]
     pub project_id: Option<String>,
     pub wake_consumed_at_ms: Option<i64>,
@@ -179,7 +179,7 @@ impl Database {
              JOIN wc_agent_tasks t ON t.task_id = c.reference_id
                  AND t.owner_principal_kind = g.owner_principal_kind
                  AND t.owner_principal_digest = g.owner_principal_digest
-                 AND t.assignee_agent_id = g.controller_agent_id
+                 AND g.controller_agent_id IS NOT NULL
              JOIN wc_agent_task_attempts a ON a.attempt_id = t.latest_attempt_id
                  AND a.task_id = t.task_id AND a.assignee_agent_id = t.assignee_agent_id
              LEFT JOIN wc_agent_task_endpoint_executions x ON x.task_id = t.task_id AND x.attempt_id = a.attempt_id
@@ -195,7 +195,7 @@ impl Database {
                AND (g.goal_id > ?2 OR (g.goal_id = ?2 AND t.task_id > ?3))
                AND (?5 IS NULL OR g.goal_id = ?5)
                AND (?6 IS NULL OR (g.owner_principal_kind = ?6 AND g.owner_principal_digest = ?7))
-               AND (?8 IS NULL OR (g.controller_agent_id = ?8
+               AND (?8 IS NULL OR (t.assignee_agent_id = ?8
                     AND a.lease_expires_at_unix_ms <= ?1
                     AND (w.consumed_at_unix_ms IS NULL OR EXISTS (
                         SELECT 1 FROM wc_goal_task_project_fences f WHERE f.task_id=t.task_id))))
@@ -256,7 +256,7 @@ impl Database {
             wake_state,
             attempt_state,
             has_session,
-            controller_agent_id,
+            assignee_agent_id,
             admission_blocked,
         ) in candidates.into_iter().take(PAGE_SIZE)
         {
@@ -316,7 +316,7 @@ impl Database {
                 task_id,
                 attempt_id,
                 attempt_controller_generation: generation,
-                controller_agent_id,
+                assignee_agent_id,
                 project_id: project,
                 wake_consumed_at_ms: consumed,
                 lease_expires_at_ms: lease,

@@ -516,7 +516,7 @@ impl Database {
              JOIN wc_goals g ON g.goal_id=c.goal_id
              WHERE f.project_id=?1 AND t.referenced_project_id=f.project_id
                AND t.state IN ('active','ready') AND g.lifecycle='active'
-               AND g.controller_agent_id=t.assignee_agent_id
+               AND g.controller_agent_id IS NOT NULL
                AND g.owner_principal_kind=t.owner_principal_kind
                AND g.owner_principal_digest=t.owner_principal_digest LIMIT 2"
         ).map_err(store_error)?;
@@ -541,7 +541,7 @@ impl Database {
              JOIN wc_goal_correlations c ON c.kind='agent_task' AND c.reference_id=t.task_id
              JOIN wc_goals g ON g.goal_id=c.goal_id
              WHERE f.client_window_key=?1 AND t.state IN ('ready','active')
-               AND g.lifecycle='active' AND g.controller_agent_id=t.assignee_agent_id
+               AND g.lifecycle='active' AND g.controller_agent_id IS NOT NULL
                AND g.owner_principal_kind=t.owner_principal_kind
                AND g.owner_principal_digest=t.owner_principal_digest LIMIT 2"
         ).map_err(store_error)?;
@@ -1203,7 +1203,7 @@ impl Database {
              JOIN wc_agent_tasks t ON t.task_id=c.reference_id
                 AND t.owner_principal_kind=g.owner_principal_kind
                 AND t.owner_principal_digest=g.owner_principal_digest
-                AND t.assignee_agent_id=g.controller_agent_id
+                AND g.controller_agent_id IS NOT NULL
              JOIN wc_agent_task_attempts a ON a.attempt_id=t.latest_attempt_id
                 AND a.task_id=t.task_id AND a.assignee_agent_id=t.assignee_agent_id
              LEFT JOIN wc_agent_task_endpoint_executions x ON x.task_id=t.task_id AND x.attempt_id=a.attempt_id
@@ -1284,6 +1284,38 @@ impl Database {
         Ok(Some(agent))
     }
 
+    /// An owned Task's persisted fence is a restriction, not an authority grant.
+    pub fn protected_goal_task_project(
+        &self, principal: &CommunicationPrincipal, task_id: &str,
+    ) -> Result<Option<String>, CommunicationStoreError> {
+        let conn = self.lock_connection(crate::StoreDomain::AgentTask);
+        load_owned_task(&conn, principal, task_id, now_unix_ms())?;
+        conn.query_row(
+            "SELECT project_id FROM wc_goal_task_project_fences WHERE task_id=?1",
+            [task_id], |row| row.get(0),
+        ).optional().map_err(store_error)
+    }
+
+    /// The runtime holds the exact Project quiescence guard through this
+    /// transaction. A worker yields its own Attempt, never the Goal plan.
+    pub fn handoff_fenced_goal_worker_attempt(
+        &self, principal: &CommunicationPrincipal,
+        reference: &crate::AgentTaskAttemptReferenceRecord,
+        project: &str, project_jobs_quiescent: bool,
+    ) -> Result<AgentTaskEndpointExecutionMutation, CommunicationStoreError> {
+        let authority = AttemptAuthority::validated(principal, &reference.task_id,
+            &reference.attempt_id, &reference.assignee_agent_id, &reference.attempt_fence,
+            reference.attempt_controller_generation)?;
+        let mut conn = self.lock_connection(crate::StoreDomain::AgentTask);
+        let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(store_error)?;
+        let result = Self::handoff_agent_task_endpoint_in_transaction(
+            &transaction, principal, authority, now_unix_ms(), false,
+            Some((project, project_jobs_quiescent)),
+        )?;
+        transaction.commit().map_err(store_error)?;
+        Ok(result)
+    }
+
     fn handoff_agent_task_endpoint_continuation_with_now(
         &self,
         principal: &CommunicationPrincipal,
@@ -1295,7 +1327,7 @@ impl Database {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(store_error)?;
         let result = Self::handoff_agent_task_endpoint_in_transaction(
-            &transaction, principal, authority, now, false,
+            &transaction, principal, authority, now, false, None,
         )?;
         transaction.commit().map_err(store_error)?;
         Ok(result)
@@ -1308,6 +1340,7 @@ impl Database {
         authority: AttemptAuthority<'_>,
         now: i64,
         atomic_goal_checkpoint: bool,
+        fenced_worker_project: Option<(&str, bool)>,
     ) -> Result<AgentTaskEndpointExecutionMutation, CommunicationStoreError> {
         const OP: &str = "handoff_agent_task_endpoint_continuation";
         let task_id = authority.task_id;
@@ -1381,6 +1414,20 @@ impl Database {
                     "goal_handoff_checkpoint_required",
                     "Active Goal controller must use checkpoint_goal with the exact handoff_attempt_ref",
                 ));
+            }
+            let fenced_project: Option<String> = transaction.query_row(
+                "SELECT project_id FROM wc_goal_task_project_fences WHERE task_id=?1",
+                [task_id], |row| row.get(0),
+            ).optional().map_err(store_error)?;
+            if let Some(project) = fenced_project.as_deref() {
+                if task.referenced_project_id.as_deref() != Some(project)
+                    || fenced_worker_project != Some((project, true)) {
+                    return Err(CommunicationStoreError::new("goal_worker_handoff_requires_quiescence",
+                        "Protected worker handoff requires its exact Project and quiescent execution"));
+                }
+            } else if fenced_worker_project.is_some() {
+                return Err(CommunicationStoreError::new("goal_worker_handoff_fence_changed",
+                    "Protected worker fence is unavailable"));
             }
         }
         // Revoke the predecessor lease, without terminalizing the durable Task.

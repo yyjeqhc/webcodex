@@ -572,7 +572,7 @@ impl Database {
              JOIN wc_agent_endpoints e ON e.agent_id=i.agent_id
                  AND e.controller_generation=i.current_controller_generation
              WHERE t.state IN ('active','ready') AND t.referenced_project_id LIKE 'agent:%'
-               AND g.lifecycle='active' AND g.controller_agent_id=t.assignee_agent_id
+               AND g.lifecycle='active' AND g.controller_agent_id IS NOT NULL
                AND g.owner_principal_kind=t.owner_principal_kind
                AND g.owner_principal_digest=t.owner_principal_digest
                AND e.lifecycle='attached' AND e.wake_capable=1 AND e.mcp_app_client_window_key IS NOT NULL
@@ -587,7 +587,7 @@ impl Database {
                    JOIN wc_goals og ON og.goal_id=oc.goal_id
                    WHERE other.task_id!=t.task_id AND other.referenced_project_id=t.referenced_project_id
                      AND other.state IN ('active','ready') AND og.lifecycle='active'
-                     AND og.controller_agent_id=other.assignee_agent_id));"
+                     AND og.controller_agent_id IS NOT NULL));"
         )?;
 
         // Agent attention is a narrow semantic-fact domain. The first and only

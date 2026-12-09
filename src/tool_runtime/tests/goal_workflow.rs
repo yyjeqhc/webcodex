@@ -2951,3 +2951,148 @@ async fn fresh_goal_task_recovery_waits_for_durable_window_fence_conflict_to_cle
         fixture.agent_id.clone(), eid, generation, next.wake.wake_id, next.consume_token, false);
     assert!(consumed.success && consumed.output["project_fence_required"] == true, "{:?}", consumed.output);
 }
+#[tokio::test]
+async fn goal_worker_projects_hold_independent_fences_and_yield_without_goal_mutation() {
+    use crate::tool_runtime::kernel::{ToolCallRequest, ToolCallContext, ToolInvocationMetadata,
+        ToolProtocolCapabilities, ToolTransport, HostFileImportTrust};
+    let fixture = Workflow::new(true).await;
+    let owner = fixture.principal();
+    let worker = fixture.runtime.create_agent_identity(Some(&fixture.auth),
+        webcodex_tool_contracts::CreateAgentIdentityInput {
+            handle: "independent-goal-worker".into(),
+            display_name: "Independent Goal Worker".into(), description: None,
+            specialty_labels: vec![], idempotency_key: "independent-worker-agent".into(),
+        });
+    assert!(worker.success, "{:?}", worker.output);
+    let worker_id = worker.output["agent"]["agent_id"].as_str().unwrap().to_owned();
+    let other_root = tempfile::tempdir().unwrap();
+    let other_project = register_goal_activity_project(&fixture.runtime, "independent-goal-runner",
+        "goal-workflow-owner", "apps", other_root.path()).await;
+    let first_window = crate::client_window::ClientWindow::for_test("parallel-controller-window");
+    let worker_window = crate::client_window::ClientWindow::for_test("parallel-worker-window");
+    let mut tasks = Vec::new();
+    let mut refs = Vec::new();
+    let mut carriers = Vec::new();
+    for (label, project, agent, window) in [
+        ("platform", &fixture.project, &fixture.agent_id, &first_window),
+        ("apps", &other_project, &worker_id, &worker_window),
+    ] {
+        let task = fixture.db.create_agent_task(&owner, crate::db::NewAgentTask {
+            title: label.into(), instruction: "Work on exact assigned Project".into(),
+            assignee_agent_id: Some(agent.clone()), source_conversation_id: None, source_message_id: None,
+            referenced_project_id: Some(project.clone()), idempotency_key: format!("parallel-{label}-task"),
+        }).unwrap().task.summary.task_id;
+        fixture.db.associate_goal_agent_task(&owner, &fixture.goal_id, &task, &format!("parallel-{label}-link")).unwrap();
+        let start = fixture.db.start_agent_task_attempt(&owner, &task, agent, &format!("parallel-{label}-start")).unwrap();
+        let started = fixture.runtime.start_agent_task_endpoint_continuation(Some(&fixture.auth),
+            task.clone(), start.attempt.attempt_id.clone(), agent.clone(), start.attempt_fence.clone(),
+            start.attempt.attempt_controller_generation);
+        assert!(started.success, "{:?}", started.output);
+        let endpoint = fixture.runtime.attach_agent_endpoint(Some(&fixture.auth),
+            webcodex_tool_contracts::RotateAgentContinuationEndpointInput {
+                agent_id: agent.clone(), host: "ChatGPT".into(), client_attachment_id: Some(label.into()),
+                idempotency_key: format!("parallel-{label}-endpoint"),
+            });
+        assert!(endpoint.success, "{:?}", endpoint.output);
+        let eid = endpoint.output["endpoint"]["endpoint_id"].as_str().unwrap().to_owned();
+        let generation = endpoint.output["endpoint"]["controller_generation"].as_i64().unwrap();
+        let byte = if label == "platform" { 0x61 } else { 0x62 };
+        let binding = format!("wc_host_binding_{}", webcodex_core::compact::encode([byte;16]));
+        assert!(fixture.runtime.agent_continuation_bind_for_window(Some(&fixture.auth), Some(window),
+            agent.clone(), eid.clone(), generation, binding).success);
+        let claim = fixture.db.claim_next_agent_wake(&owner, agent, &eid, generation, "mcp_app").unwrap().unwrap();
+        let prepared = fixture.db.prepare_agent_wake_dispatch(&owner, agent, &eid, generation,
+            &claim.wake.wake_id, &claim.attempt.attempt_id, &claim.claim_fence, &claim.consume_token).unwrap();
+        if label == "apps" {
+            assert!(prepared.envelope.resume_hint.contains("Unfinished Goal worker"));
+        }
+        let consumed = fixture.runtime.consume_agent_wake_mode(Some(&fixture.auth), Some(window),
+            agent.clone(), eid.clone(), generation, claim.wake.wake_id, claim.consume_token, false);
+        assert!(consumed.success && consumed.output["project_fence_required"] == true, "{:?}", consumed.output);
+        let pin = fixture.db.live_agent_task_attempt_pin(&owner, &task).unwrap().unwrap();
+        let reference = fixture.db.get_or_create_agent_task_attempt_reference(&owner, &task,
+            &pin.attempt_id, &pin.assignee_agent_id, &pin.attempt_fence,
+            pin.attempt_controller_generation, chrono::Utc::now().timestamp_millis()).unwrap();
+        refs.push(format!("~ta{}", reference.ref_index));
+        tasks.push(task);
+        carriers.push((eid, generation));
+    }
+    let request = |project: &str| ToolCallRequest {
+        tool_name: "edit_project_files".into(),
+        arguments: json!({"project": project, "changes": [
+            {"path": "parallel-admission-test.txt", "kind": "create", "content": "test"}]}),
+    };
+    let first_request = request(&fixture.project);
+    let worker_request = request(&other_project);
+    let (first_permit, worker_permit) = tokio::join!(
+        fixture.runtime.admit_goal_project_invocation(Some(&fixture.auth), Some(&first_window),
+            Some(&refs[0]), &first_request, false),
+        fixture.runtime.admit_goal_project_invocation(Some(&fixture.auth), Some(&worker_window),
+            Some(&refs[1]), &worker_request, false),
+    );
+    let first_permit = first_permit.unwrap().unwrap();
+    let worker_permit = worker_permit.unwrap().unwrap();
+    // Both permits are held concurrently; neither requires the other's authority.
+    assert!(fixture.runtime.admit_goal_project_invocation(Some(&fixture.auth), Some(&first_window),
+        Some(&refs[1]), &worker_request, false).await.is_err());
+    assert!(fixture.runtime.admit_goal_project_invocation(Some(&fixture.auth), Some(&worker_window),
+        Some(&refs[0]), &first_request, false).await.is_err());
+    assert!(fixture.runtime.admit_goal_project_invocation(Some(&fixture.auth), None,
+        None, &worker_request, false).await.is_err());
+    drop(first_permit);
+    drop(worker_permit);
+    let revision = fixture.db.read_goal(&owner, &fixture.goal_id).unwrap().summary.revision;
+    let denied = fixture.runtime.checkpoint_goal_with_handoff(Some(&fixture.auth), fixture.goal_id.clone(),
+        revision, GoalCheckpoint { completed_step_ids: vec![], current_step_id: None, summary: "worker cannot coordinate".into() },
+        "parallel-worker-denied-checkpoint".into(), refs[1].clone()).await;
+    assert!(!denied.success);
+    let handoff_request = || ToolCallRequest {
+        tool_name: "start_agent_task_endpoint_continuation".into(),
+        arguments: json!({"attempt_ref":refs[1], "handoff":true}),
+    };
+    assert!(fixture.runtime.admit_goal_project_invocation(Some(&fixture.auth), Some(&first_window),
+        None, &handoff_request(), false).await.is_err());
+    let worker_pin = fixture.db.live_agent_task_attempt_pin(&owner, &tasks[1]).unwrap().unwrap();
+    let reference = fixture.db.get_or_create_agent_task_attempt_reference(&owner, &tasks[1],
+        &worker_pin.attempt_id, &worker_pin.assignee_agent_id, &worker_pin.attempt_fence,
+        worker_pin.attempt_controller_generation, chrono::Utc::now().timestamp_millis()).unwrap();
+    assert!(fixture.db.handoff_fenced_goal_worker_attempt(&owner, &reference, &other_project, false).is_err());
+    let context = || ToolCallContext { transport: ToolTransport::Mcp, session_id: None,
+        auth: Some(&fixture.auth), window: Some(&worker_window), record_oauth_scope_denials: false,
+        host_file_import_trust: HostFileImportTrust::Untrusted };
+    let result = fixture.runtime.call_tool_with_invocation_metadata(handoff_request(), context(),
+        ToolInvocationMetadata::default(), ToolProtocolCapabilities::default()).await;
+    assert!(result.success, "{:?}", result.result);
+    assert_eq!(fixture.db.read_goal(&owner, &fixture.goal_id).unwrap().summary.revision, revision);
+    assert_eq!(fixture.db.read_agent_task(&owner, &tasks[0]).unwrap().summary.latest_attempt.unwrap().attempt_number, 1);
+    assert_eq!(fixture.db.read_agent_task(&owner, &tasks[1]).unwrap().summary.latest_attempt.unwrap().attempt_number, 2);
+    assert!(fixture.runtime.admit_goal_project_invocation(Some(&fixture.auth), Some(&worker_window),
+        Some(&refs[1]), &worker_request, false).await.is_err());
+    fixture.db.conn_for_tests().execute(
+        "UPDATE wc_agent_task_attempts SET terminal_at_unix_ms=?2 WHERE attempt_id=?1",
+        rusqlite::params![worker_pin.attempt_id, chrono::Utc::now().timestamp_millis()-30_001],
+    ).unwrap();
+    let (eid, generation) = &carriers[1];
+    let next = fixture.db.claim_next_agent_wake(&owner, &worker_id, eid, *generation, "mcp_app").unwrap().unwrap();
+    fixture.db.prepare_agent_wake_dispatch(&owner, &worker_id, eid, *generation,
+        &next.wake.wake_id, &next.attempt.attempt_id, &next.claim_fence, &next.consume_token).unwrap();
+    let consumed = fixture.runtime.consume_agent_wake_mode(Some(&fixture.auth), Some(&worker_window),
+        worker_id.clone(), eid.clone(), *generation, next.wake.wake_id, next.consume_token, false);
+    assert!(consumed.success && consumed.output["project_fence_required"] == true, "{:?}", consumed.output);
+    let current = fixture.db.live_agent_task_attempt_pin(&owner, &tasks[1]).unwrap().unwrap();
+    let now = chrono::Utc::now().timestamp_millis();
+    fixture.db.conn_for_tests().execute(
+        "UPDATE wc_agent_task_attempts SET lease_expires_at_unix_ms=?2 WHERE attempt_id=?1",
+        rusqlite::params![current.attempt_id, now-1],
+    ).unwrap();
+    let expired = fixture.db.reconnect_goal_recovery_candidates(&owner, &worker_id, now).unwrap()
+        .observations.into_iter().find(|row| row.task_id == tasks[1]).unwrap();
+    assert_eq!(expired.assignee_agent_id, worker_id);
+    let controller = fixture.runtime.agent_continuations.as_ref().unwrap();
+    assert!(crate::goal_wake_recovery::recover_expired_attempt(&fixture.db,
+        &fixture.runtime.runner_registry, Some(controller), &expired).await);
+    assert!(!crate::goal_wake_recovery::recover_expired_attempt(&fixture.db,
+        &fixture.runtime.runner_registry, Some(controller), &expired).await);
+    assert_eq!(fixture.db.read_agent_task(&owner, &tasks[1]).unwrap().summary.latest_attempt.unwrap().attempt_number, 3);
+    assert_eq!(fixture.db.read_agent_task(&owner, &tasks[0]).unwrap().summary.latest_attempt.unwrap().attempt_number, 1);
+}

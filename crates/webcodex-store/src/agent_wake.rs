@@ -3074,7 +3074,10 @@ pub(super) fn install_goal_project_fence(
          JOIN wc_goal_correlations c ON c.kind='agent_task' AND c.reference_id=t.task_id
          JOIN wc_goals g ON g.goal_id=c.goal_id
          WHERE t.task_id=?1 AND t.latest_attempt_id=?2 AND t.referenced_project_id LIKE 'agent:%'
-           AND g.lifecycle='active' AND g.controller_agent_id=t.assignee_agent_id
+           AND g.lifecycle='active' AND g.controller_agent_id IS NOT NULL
+           -- A fresh, explicitly assigned worker may be protected independently
+           -- of the Goal coordinator. Legacy migration remains controller-only.
+           AND (?5 IS NULL OR g.controller_agent_id=t.assignee_agent_id)
            AND g.owner_principal_kind=t.owner_principal_kind AND g.owner_principal_digest=t.owner_principal_digest
            AND ((?5 IS NULL AND NOT EXISTS (SELECT 1 FROM wc_agent_wakes w
                  WHERE w.source_task_id=t.task_id AND w.consumed_at_unix_ms IS NOT NULL))
@@ -3108,7 +3111,7 @@ pub(super) fn install_goal_project_fence(
                JOIN wc_goals og ON og.goal_id=oc.goal_id
                WHERE other.task_id!=t.task_id AND other.referenced_project_id=t.referenced_project_id
                  AND other.state IN ('active','ready') AND og.lifecycle='active'
-                 AND og.controller_agent_id=other.assignee_agent_id)",
+                 AND og.controller_agent_id IS NOT NULL)",
         params![task_id,attempt_id,now,window,yielded_predecessor],
     ).map_err(store_error)?;
     if installed != 0 { return Ok(true); }
@@ -3118,7 +3121,7 @@ pub(super) fn install_goal_project_fence(
     ).map_err(store_error)
 }
 
-// Only a first, unconsumed controller Goal Task can enroll at consume.
+// Only a first, unconsumed, explicitly correlated Goal Task can enroll at consume.
 // Historical Tasks migrate at a voluntary handoff, never on consume replay.
 fn fresh_goal_project_fence_candidate(
     transaction: &Transaction<'_>, task_id: Option<&str>,
@@ -3129,7 +3132,7 @@ fn fresh_goal_project_fence_candidate(
            JOIN wc_goals g ON g.goal_id=c.goal_id
            WHERE t.task_id=?1 AND t.referenced_project_id LIKE 'agent:%'
              AND t.state='active' AND g.lifecycle='active'
-             AND g.controller_agent_id=t.assignee_agent_id
+             AND g.controller_agent_id IS NOT NULL
              AND g.owner_principal_kind=t.owner_principal_kind
              AND g.owner_principal_digest=t.owner_principal_digest
              AND NOT EXISTS (SELECT 1 FROM wc_agent_wakes w
@@ -3178,8 +3181,26 @@ fn wake_envelope(
         } else {
             ""
         };
+        let worker_only: bool = transaction.query_row(
+            "SELECT EXISTS (SELECT 1 FROM wc_goal_correlations c JOIN wc_goals g ON g.goal_id=c.goal_id
+                JOIN wc_agent_tasks t ON t.task_id=c.reference_id
+                WHERE c.kind='agent_task' AND t.task_id=?1 AND g.lifecycle='active'
+                  AND g.owner_principal_kind=t.owner_principal_kind AND g.owner_principal_digest=t.owner_principal_digest
+                  AND g.controller_agent_id IS NOT NULL)
+             AND NOT EXISTS (SELECT 1 FROM wc_goal_correlations c JOIN wc_goals g ON g.goal_id=c.goal_id
+                JOIN wc_agent_tasks t ON t.task_id=c.reference_id
+                WHERE c.kind='agent_task' AND t.task_id=?1 AND g.lifecycle='active'
+                  AND g.owner_principal_kind=t.owner_principal_kind AND g.owner_principal_digest=t.owner_principal_digest
+                  AND g.controller_agent_id=t.assignee_agent_id)",
+            [task_id], |r|r.get(0),
+        ).map_err(store_error)?;
+        let handoff_hint = if worker_only {
+            "Unfinished Goal worker: before final reply MUST finish Jobs, reconcile effects; start_agent_task_endpoint_continuation(handoff=true, attempt_ref=original ref from read_agent_task). Do not checkpoint the Goal on behalf of its controller."
+        } else {
+            "Unfinished Goal controller: before final reply MUST finish Jobs, reconcile effects, get_goal; checkpoint_goal(handoff_attempt_ref=attempt_ref from read_agent_task)."
+        };
         let resume_hint = format!(
-                "WebCodex AgentTask continuation.\n\nagent_id={}\nendpoint_id={}\ncontroller_generation={}\nwake_id={}\nconsume_token={}\ntask_id={}\nattempt_id={}\nattempt_fence={}\nattempt_controller_generation={}\n\nbootstrap_agent_conversation; consume_agent_wake immediately; read_agent_task. Consume: 5-minute protected Goal lease; unprotected 30 minutes, if still current. Latest Attempt, same assignee/fence/generation.\nUnfinished Goal: before final reply MUST finish Jobs, reconcile effects, get_goal; checkpoint_goal(handoff_attempt_ref=attempt_ref from read_agent_task). Require successful atomic handoff; stop old work. No final reply instead of handoff; report blocker. Mid-turn omit ref. After successful handoff, reuse the existing Agent Continuation card for later Wakes; never present per Wake. Present only for initial setup or when no live View exists; use current ref. Never rotate blindly; final reply. Standalone: handoff=true. Done: complete_agent_task_attempt. heartbeat_agent_task_attempt with wake_id/consume_token before expiry (active-turn proof).{}\n",
+                "WebCodex AgentTask continuation.\n\nagent_id={}\nendpoint_id={}\ncontroller_generation={}\nwake_id={}\nconsume_token={}\ntask_id={}\nattempt_id={}\nattempt_fence={}\nattempt_controller_generation={}\n\nbootstrap_agent_conversation; consume_agent_wake immediately; read_agent_task. Consume: 5-minute protected Goal lease; unprotected 30 minutes, if still current. Latest Attempt, same assignee/fence/generation.\n{} Require successful atomic handoff; stop old work. No final reply instead of handoff; report blocker. Mid-turn omit ref. After successful handoff, reuse the existing Agent Continuation card for later Wakes; never present per Wake. Present only for initial setup or when no live View exists; use current ref. Never rotate blindly; final reply. Standalone: handoff=true. Done: complete_agent_task_attempt. heartbeat_agent_task_attempt with wake_id/consume_token before expiry (active-turn proof).{}\n",
                 wake.target_agent_id,
                 endpoint_id,
                 controller_generation,
@@ -3189,6 +3210,7 @@ fn wake_envelope(
                 task_attempt_id,
                 attempt_fence,
                 attempt_controller_generation,
+                handoff_hint,
                 strict_hint,
             );
         (0, 0, resume_hint)

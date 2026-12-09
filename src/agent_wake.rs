@@ -1329,7 +1329,7 @@ impl AgentContinuationController {
         let (principal, endpoint_id, generation) = {
             let bindings = self.state.bindings.lock()
                 .expect("Agent continuation registry mutex poisoned");
-            let Some(binding) = bindings.get(&row.controller_agent_id) else {
+            let Some(binding) = bindings.get(&row.assignee_agent_id) else {
                 return Ok(None);
             };
             if !binding.carrier.production_auto_resume_available(self.mcp_app_resume_mode) {
@@ -1338,7 +1338,7 @@ impl AgentContinuationController {
             (binding.principal.clone(), binding.endpoint_id.clone(), binding.controller_generation)
         };
         if !self.state.db.verify_current_agent_endpoint(
-            &principal, &row.controller_agent_id, &endpoint_id, generation,
+            &principal, &row.assignee_agent_id, &endpoint_id, generation,
         ).ok().is_some_and(|endpoint| endpoint.wake_capable) {
             return Ok(None);
         }

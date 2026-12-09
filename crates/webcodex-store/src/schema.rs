@@ -560,6 +560,35 @@ impl Database {
         // Goal is independent high-level durable intent/control state. It may
         // correlate AgentTasks and Workflow Sessions, but owns no execution authority.
         Self::ensure_goal_schema(&mut conn)?;
+        // A derived blocker survives process restart without duplicating durable
+        // Task, Goal, Endpoint or Fence state. Consumers supply their exact clock.
+        conn.execute_batch(
+            "CREATE VIEW IF NOT EXISTS wc_fresh_goal_task_admission_conflicts AS
+             SELECT t.task_id, e.endpoint_id, e.controller_generation, e.lease_expires_at_unix_ms
+             FROM wc_agent_tasks t
+             JOIN wc_goal_correlations c ON c.kind='agent_task' AND c.reference_id=t.task_id
+             JOIN wc_goals g ON g.goal_id=c.goal_id
+             JOIN wc_agent_identities i ON i.agent_id=t.assignee_agent_id
+             JOIN wc_agent_endpoints e ON e.agent_id=i.agent_id
+                 AND e.controller_generation=i.current_controller_generation
+             WHERE t.state IN ('active','ready') AND t.referenced_project_id LIKE 'agent:%'
+               AND g.lifecycle='active' AND g.controller_agent_id=t.assignee_agent_id
+               AND g.owner_principal_kind=t.owner_principal_kind
+               AND g.owner_principal_digest=t.owner_principal_digest
+               AND e.lifecycle='attached' AND e.wake_capable=1 AND e.mcp_app_client_window_key IS NOT NULL
+               AND NOT EXISTS (SELECT 1 FROM wc_agent_wakes prior
+                   WHERE prior.source_task_id=t.task_id AND prior.consumed_at_unix_ms IS NOT NULL)
+               AND (EXISTS (SELECT 1 FROM wc_goal_task_project_fences f
+                   JOIN wc_agent_tasks other ON other.task_id=f.task_id
+                   WHERE other.task_id!=t.task_id AND other.state IN ('active','ready')
+                     AND (f.project_id=t.referenced_project_id OR f.client_window_key=e.mcp_app_client_window_key))
+                 OR EXISTS (SELECT 1 FROM wc_agent_tasks other
+                   JOIN wc_goal_correlations oc ON oc.kind='agent_task' AND oc.reference_id=other.task_id
+                   JOIN wc_goals og ON og.goal_id=oc.goal_id
+                   WHERE other.task_id!=t.task_id AND other.referenced_project_id=t.referenced_project_id
+                     AND other.state IN ('active','ready') AND og.lifecycle='active'
+                     AND og.controller_agent_id=other.assignee_agent_id));"
+        )?;
 
         // Agent attention is a narrow semantic-fact domain. The first and only
         // event kind records terminal Goal-correlated AgentTask facts; it is not

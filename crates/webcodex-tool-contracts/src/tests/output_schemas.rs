@@ -1003,7 +1003,7 @@ fn goal_plan_observability_schema_is_bounded_soft_and_payload_free() {
         json!(["not_confirmed", "confirmed", "not_applicable"])
     );
     assert_eq!(plan["properties"]["execution_progress"]["enum"], json!([
-        "awaiting_host", "wake_unconsumed", "attempt_expired", "consumed_attempt_expired",
+        "awaiting_host", "wake_unconsumed", "project_admission_blocked", "attempt_expired", "consumed_attempt_expired",
         "awaiting_evidence", "no_observed_start", "recent_execution_evidence",
         "no_recent_execution_evidence", "checkpoint_overdue", "evidence_coverage_unknown",
         "active_project_jobs"

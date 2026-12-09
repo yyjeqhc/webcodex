@@ -1216,6 +1216,10 @@ impl Database {
                AND a.lease_expires_at_unix_ms<=?5
                AND t.referenced_project_id=?6
                AND NOT EXISTS (SELECT 1 FROM wc_agent_task_coding_runs r WHERE r.attempt_id=a.attempt_id)
+               -- Re-evaluate the durable admission dependency under the same
+               -- writer transaction as recovery; an observation never grants authority.
+               AND NOT EXISTS (SELECT 1 FROM wc_fresh_goal_task_admission_conflicts b
+                   WHERE b.task_id=t.task_id AND b.lease_expires_at_unix_ms>?5)
                AND ((x.attempt_id IS NULL AND NOT EXISTS (
                        SELECT 1 FROM wc_agent_wakes prior WHERE prior.source_task_attempt_id=a.attempt_id))
                     OR (x.pinned_endpoint_id IS NULL AND w.trigger_kind='agent_task_attempt'

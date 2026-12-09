@@ -870,6 +870,11 @@ explicitly allow remote shared-key auth."
                         if seen.insert(key, state) == Some(state) { continue; }
                         use webcodex_store::ExecutionProgressState::*;
                         match state {
+                            ProjectAdmissionBlocked => {
+                                tracing::warn!(goal_id = %row.goal_id, task_id = %row.task_id,
+                                    attempt_id = %row.attempt_id,
+                                    "Project admission blocked by durable Fence conflict; no automatic replacement until the dependency changes");
+                            }
                             ConsumedAttemptExpired => {
                                 tracing::warn!(goal_id = %row.goal_id, task_id = %row.task_id,
                                     attempt_id = %row.attempt_id,

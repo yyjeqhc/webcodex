@@ -18,6 +18,7 @@ const AUDIT_LIMIT: usize = 128;
 pub enum ExecutionProgressState {
     AwaitingHost,
     WakeUnconsumed,
+    ProjectAdmissionBlocked,
     AttemptExpired,
     ConsumedAttemptExpired,
     AwaitingEvidence,
@@ -170,7 +171,9 @@ impl Database {
                     a.state,
                     EXISTS (SELECT 1 FROM wc_goal_correlations s
                      WHERE s.goal_id = g.goal_id AND s.kind = 'workflow_session'),
-                    t.assignee_agent_id
+                    t.assignee_agent_id,
+                    EXISTS (SELECT 1 FROM wc_fresh_goal_task_admission_conflicts b
+                      WHERE b.task_id=t.task_id AND b.lease_expires_at_unix_ms>?1)
              FROM wc_goals g
              JOIN wc_goal_correlations c ON c.goal_id = g.goal_id AND c.kind = 'agent_task'
              JOIN wc_agent_tasks t ON t.task_id = c.reference_id
@@ -224,6 +227,7 @@ impl Database {
                         row.get::<_, String>(10)?,
                         row.get::<_, bool>(11)?,
                         row.get::<_, String>(12)?,
+                        row.get::<_, bool>(13)?,
                     ))
                 },
             )?
@@ -253,6 +257,7 @@ impl Database {
             attempt_state,
             has_session,
             controller_agent_id,
+            admission_blocked,
         ) in candidates.into_iter().take(PAGE_SIZE)
         {
             // A Goal may legitimately span several Workflow Sessions after recovery.
@@ -289,7 +294,9 @@ impl Database {
                 }
                 _ => (None, true),
             };
-            let state = if now >= lease || attempt_state == "expired" {
+            let state = if admission_blocked && consumed.is_none() {
+                ExecutionProgressState::ProjectAdmissionBlocked
+            } else if now >= lease || attempt_state == "expired" {
                 if consumed.is_some() {
                     ExecutionProgressState::ConsumedAttemptExpired
                 } else {

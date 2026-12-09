@@ -2860,3 +2860,94 @@ async fn reconnect_immediately_recovers_expired_unconsumed_goal_attempt_once() {
     let count: i64 = conn.query_row("SELECT COUNT(*) FROM wc_agent_task_attempts WHERE task_id=?1", [&task], |row| row.get(0)).unwrap();
     assert_eq!(count, 2, "Reconnect must create exactly one safe successor, not duplicate dispatch");
 }
+
+#[tokio::test]
+async fn fresh_goal_task_recovery_waits_for_durable_window_fence_conflict_to_clear() {
+    let fixture = Workflow::new(true).await;
+    let owner = fixture.principal();
+    let first = fixture.db.create_agent_task(&owner, crate::db::NewAgentTask {
+        title: "First project".into(), instruction: "Retain its fence".into(),
+        assignee_agent_id: Some(fixture.agent_id.clone()), source_conversation_id: None,
+        source_message_id: None, referenced_project_id: Some(fixture.project.clone()),
+        idempotency_key: "conflict-first-task".into(),
+    }).unwrap().task.summary.task_id;
+    fixture.db.associate_goal_agent_task(&owner, &fixture.goal_id, &first, "conflict-first-link").unwrap();
+    let original = fixture.db.start_agent_task_attempt(&owner, &first, &fixture.agent_id, "conflict-first-start").unwrap();
+    let execution = fixture.runtime.start_agent_task_endpoint_continuation(
+        Some(&fixture.auth), first.clone(), original.attempt.attempt_id.clone(), fixture.agent_id.clone(),
+        original.attempt_fence.clone(), original.attempt.attempt_controller_generation,
+    );
+    assert!(execution.success, "{:?}", execution.output);
+    let endpoint = fixture.runtime.attach_agent_endpoint(Some(&fixture.auth),
+        webcodex_tool_contracts::RotateAgentContinuationEndpointInput {
+            agent_id: fixture.agent_id.clone(), host: "ChatGPT".into(),
+            client_attachment_id: Some("conflict-view".into()), idempotency_key: "conflict-endpoint".into(),
+        });
+    assert!(endpoint.success, "{:?}", endpoint.output);
+    let eid = endpoint.output["endpoint"]["endpoint_id"].as_str().unwrap().to_owned();
+    let generation = endpoint.output["endpoint"]["controller_generation"].as_i64().unwrap();
+    let binding = format!("wc_host_binding_{}", webcodex_core::compact::encode([0x61;16]));
+    let window = crate::client_window::ClientWindow::for_test(WINDOW);
+    assert!(fixture.runtime.agent_continuation_bind_for_window(Some(&fixture.auth), Some(&window),
+        fixture.agent_id.clone(), eid.clone(), generation, binding).success);
+    let claim = fixture.db.claim_next_agent_wake(&owner, &fixture.agent_id, &eid, generation, "mcp_app").unwrap().unwrap();
+    fixture.db.prepare_agent_wake_dispatch(&owner, &fixture.agent_id, &eid, generation,
+        &claim.wake.wake_id, &claim.attempt.attempt_id, &claim.claim_fence, &claim.consume_token).unwrap();
+    let consumed = fixture.runtime.consume_agent_wake_mode(Some(&fixture.auth), Some(&window),
+        fixture.agent_id.clone(), eid.clone(), generation, claim.wake.wake_id, claim.consume_token, false);
+    assert!(consumed.success && consumed.output["project_fence_required"] == true, "{:?}", consumed.output);
+    let second_root = tempfile::tempdir().unwrap();
+    let second_project = register_goal_activity_project(&fixture.runtime, "goal-conflict-runner",
+        "goal-workflow-owner", "second", second_root.path()).await;
+    assert_ne!(fixture.project, second_project);
+    let second = fixture.db.create_agent_task(&owner, crate::db::NewAgentTask {
+        title: "Second project".into(), instruction: "Wait until safe".into(),
+        assignee_agent_id: Some(fixture.agent_id.clone()), source_conversation_id: None,
+        source_message_id: None, referenced_project_id: Some(second_project),
+        idempotency_key: "conflict-second-task".into(),
+    }).unwrap().task.summary.task_id;
+    fixture.db.associate_goal_agent_task(&owner, &fixture.goal_id, &second, "conflict-second-link").unwrap();
+    let pending = fixture.db.start_agent_task_attempt(&owner, &second, &fixture.agent_id, "conflict-second-start").unwrap();
+    let execution = fixture.runtime.start_agent_task_endpoint_continuation(
+        Some(&fixture.auth), second.clone(), pending.attempt.attempt_id.clone(), fixture.agent_id.clone(),
+        pending.attempt_fence.clone(), pending.attempt.attempt_controller_generation,
+    );
+    assert!(execution.success, "{:?}", execution.output);
+    for _ in 0..3 {
+        assert!(fixture.db.claim_next_agent_wake(&owner, &fixture.agent_id, &eid, generation, "mcp_app").unwrap().is_none(),
+            "Do not spend a Wake claim on a known admission conflict");
+    }
+    let now = chrono::Utc::now().timestamp_millis();
+    let state = fixture.db.execution_progress_page(now, None).unwrap().observations
+        .into_iter().find(|row| row.task_id == second).unwrap().state;
+    assert_eq!(state, webcodex_store::ExecutionProgressState::ProjectAdmissionBlocked);
+    fixture.db.conn_for_tests().execute(
+        "UPDATE wc_agent_task_attempts SET lease_expires_at_unix_ms=?1 WHERE attempt_id=?2",
+        rusqlite::params![now-1, pending.attempt.attempt_id],
+    ).unwrap();
+    let observed = fixture.db.reconnect_goal_recovery_candidates(&owner, &fixture.agent_id, now).unwrap()
+        .observations.into_iter().find(|r| r.task_id == second).unwrap();
+    assert_eq!(observed.state, webcodex_store::ExecutionProgressState::ProjectAdmissionBlocked);
+    for _ in 0..3 {
+        assert!(fixture.db.recover_unconsumed_goal_attempt(&observed, now).unwrap().is_none(),
+            "Unchanged durable conflict must not create more Attempts");
+    }
+    assert_eq!(fixture.db.read_agent_task(&owner, &second).unwrap().summary.latest_attempt.unwrap().attempt_number, 1);
+    let pin = fixture.db.live_agent_task_attempt_pin(&owner, &first).unwrap().unwrap();
+    let done = fixture.runtime.complete_agent_task_attempt(Some(&fixture.auth), first, pin.attempt_id,
+        pin.assignee_agent_id, pin.attempt_fence, pin.attempt_controller_generation,
+        "succeeded".into(), Some("First project finished".into()), None, "conflict-first-complete".into());
+    assert!(done.success, "{:?}", done.output);
+    let now = chrono::Utc::now().timestamp_millis();
+    assert!(fixture.db.recover_unconsumed_goal_attempt(&observed, now).unwrap().is_some(),
+        "A real durable change permits one safe successor");
+    assert!(fixture.db.recover_unconsumed_goal_attempt(&observed, now).unwrap().is_none());
+    assert_eq!(fixture.db.read_agent_task(&owner, &second).unwrap().summary.latest_attempt.unwrap().attempt_number, 2);
+    let next = fixture.db.claim_next_agent_wake(&owner, &fixture.agent_id, &eid, generation, "mcp_app").unwrap().unwrap();
+    assert_eq!(next.wake.source_task_id.as_deref(), Some(second.as_str()));
+    fixture.db.prepare_agent_wake_dispatch(&owner, &fixture.agent_id, &eid, generation,
+        &next.wake.wake_id, &next.attempt.attempt_id, &next.claim_fence, &next.consume_token).unwrap();
+    let consumed = fixture.runtime.consume_agent_wake_mode(Some(&fixture.auth), Some(&window),
+        fixture.agent_id.clone(), eid, generation, next.wake.wake_id, next.consume_token, false);
+    assert!(consumed.success && consumed.output["project_fence_required"] == true, "{:?}", consumed.output);
+}

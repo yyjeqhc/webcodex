@@ -582,11 +582,15 @@ impl Database {
         }
         let wake_id: Option<String> = transaction
             .query_row(
-                "SELECT wake_id FROM wc_agent_wakes
-                 WHERE target_agent_id = ?1 AND state = 'pending'
-                 ORDER BY CASE WHEN trigger_kind = 'agent_task_attempt' THEN 0 ELSE 1 END,
-                          created_at_unix_ms, wake_id LIMIT 1",
-                params![agent_id],
+                "SELECT w.wake_id FROM wc_agent_wakes w
+                 WHERE w.target_agent_id = ?1 AND w.state = 'pending'
+                   AND NOT (?2='mcp_app' AND w.trigger_kind='agent_task_attempt'
+                     AND EXISTS (SELECT 1 FROM wc_fresh_goal_task_admission_conflicts b
+                       WHERE b.task_id=w.source_task_id AND b.endpoint_id=?3
+                         AND b.controller_generation=?4 AND b.lease_expires_at_unix_ms>?5))
+                 ORDER BY CASE WHEN w.trigger_kind = 'agent_task_attempt' THEN 0 ELSE 1 END,
+                          w.created_at_unix_ms, w.wake_id LIMIT 1",
+                params![agent_id, adapter_kind, endpoint_id, expected_controller_generation, now],
                 |row| row.get(0),
             )
             .optional()

@@ -1086,6 +1086,7 @@ Object.assign(RUNTIME_ZH_TEXT, {
   "Consumed Attempt expired · handoff unconfirmed": "已消费 Attempt 过期 · 未确认交接",
   "Wake retry limit reached · owner action required": "Wake 重试次数已耗尽 · 需要所有者处理",
   "Consumed turn retry limit reached · reconcile before resuming": "已消费轮次重试次数耗尽 · 恢复前需核对执行结果",
+  "External dependency blocked · verify before resuming": "外部依赖受阻 · 恢复前需验证",
   "Project admission blocked": "项目准入受阻",
   "Attempt lease expired": "Attempt 租约已过期",
   "Wake consumption unconfirmed": "Wake 消费未确认",

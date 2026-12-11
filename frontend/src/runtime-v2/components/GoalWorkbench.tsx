@@ -66,6 +66,7 @@ function executionObservationLabel(state: string | null | undefined): string {
     case "consumed_attempt_expired": return "Consumed Attempt expired · handoff unconfirmed";
     case "unconsumed_recovery_exhausted": return "Wake retry limit reached · owner action required";
     case "consumed_recovery_exhausted": return "Consumed turn retry limit reached · reconcile before resuming";
+    case "external_dependency_blocked": return "External dependency blocked · verify before resuming";
     case "project_admission_blocked": return "Project admission blocked";
     case "attempt_expired": return "Attempt lease expired";
     case "wake_unconsumed": return "Wake consumption unconfirmed";

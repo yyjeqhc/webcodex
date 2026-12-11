@@ -860,6 +860,7 @@ impl ToolCallAuditProjection for ToolCall {
                 completed_step_ids,
                 current_step_id,
                 handoff_attempt_ref,
+                park_after_checkpoint,
                 summary,
                 idempotency_key,
             } => serde_json::json!({
@@ -868,6 +869,7 @@ impl ToolCallAuditProjection for ToolCall {
                 "completed_step_count": completed_step_ids.len(),
                 "current_step_present": current_step_id.is_some(),
                 "handoff_requested": handoff_attempt_ref.is_some(),
+                "park_requested": park_after_checkpoint,
                 "summary_bytes": summary.len(),
                 "idempotency_key_present": !idempotency_key.is_empty(),
             }),

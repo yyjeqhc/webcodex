@@ -898,7 +898,7 @@ impl Database {
         idempotency_key: &str,
         now: i64,
     ) -> Result<GoalMutation, GoalStoreError> {
-        self.checkpoint_goal_inner(principal, goal_id, expected_revision, checkpoint, idempotency_key, now, None, true)
+        self.checkpoint_goal_inner(principal, goal_id, expected_revision, checkpoint, idempotency_key, now, None, true, false)
     }
 
     /// Explicit final checkpoint of a consumed Goal turn. Progress and the
@@ -913,7 +913,24 @@ impl Database {
         handoff: &crate::AgentTaskAttemptReferenceRecord,
         project_jobs_quiescent: bool,
     ) -> Result<GoalMutation, GoalStoreError> {
-        self.checkpoint_goal_inner(principal, goal_id, expected_revision, checkpoint, idempotency_key, now_unix_ms(), Some(handoff), project_jobs_quiescent)
+        self.checkpoint_goal_inner(principal, goal_id, expected_revision, checkpoint, idempotency_key, now_unix_ms(), Some(handoff), project_jobs_quiescent, false)
+    }
+
+    /// Save an explicit external-dependency blocker and stop the consumed
+    /// controller turn without allocating a successor. Summary records the
+    /// dependency and the evidence required before explicit resumption.
+    pub fn checkpoint_goal_and_park(
+        &self,
+        principal: &CommunicationPrincipal,
+        goal_id: &str,
+        expected_revision: i64,
+        checkpoint: GoalCheckpoint,
+        idempotency_key: &str,
+        handoff: &crate::AgentTaskAttemptReferenceRecord,
+        project_jobs_quiescent: bool,
+    ) -> Result<GoalMutation, GoalStoreError> {
+        self.checkpoint_goal_inner(principal, goal_id, expected_revision, checkpoint,
+            idempotency_key, now_unix_ms(), Some(handoff), project_jobs_quiescent, true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -927,6 +944,7 @@ impl Database {
         now: i64,
         handoff: Option<&crate::AgentTaskAttemptReferenceRecord>,
         project_jobs_quiescent: bool,
+        park: bool,
     ) -> Result<GoalMutation, GoalStoreError> {
         validate_goal_principal(principal)?;
         validate_goal_id(goal_id)?;
@@ -951,6 +969,9 @@ impl Database {
                 "generation": handoff.attempt_controller_generation,
                 "ref_index": handoff.ref_index,
             });
+        }
+        if park {
+            request["park_after_checkpoint"] = json!(true);
         }
         // Ordinary checkpoints keep their historical idempotency hash.
         let hash = goal_request_hash(&request);
@@ -1009,11 +1030,17 @@ impl Database {
                 principal, &handoff.task_id, &handoff.attempt_id, &handoff.assignee_agent_id,
                 &handoff.attempt_fence, handoff.attempt_controller_generation,
             ).map_err(|e| GoalStoreError::new(e.code(), e.message()))?;
-            let successor = Self::handoff_agent_task_endpoint_in_transaction(
-                &transaction, principal, authority, now, true, None,
-            ).map_err(|e| GoalStoreError::new(e.code(), e.message()))?;
-            if successor.replayed {
-                return Err(GoalStoreError::new("goal_handoff_stale", "This predecessor has already yielded"));
+            if park {
+                Self::park_goal_controller_attempt_in_transaction(
+                    &transaction, principal, authority, now,
+                ).map_err(|e| GoalStoreError::new(e.code(), e.message()))?;
+            } else {
+                let successor = Self::handoff_agent_task_endpoint_in_transaction(
+                    &transaction, principal, authority, now, true, None,
+                ).map_err(|e| GoalStoreError::new(e.code(), e.message()))?;
+                if successor.replayed {
+                    return Err(GoalStoreError::new("goal_handoff_stale", "This predecessor has already yielded"));
+                }
             }
         }
         transaction.execute(

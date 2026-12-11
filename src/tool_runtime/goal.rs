@@ -741,6 +741,7 @@ impl ToolRuntime {
     }
 
     /// Final checkpoint is an explicit yield, not a guess from idle telemetry.
+    #[cfg(test)]
     pub(crate) async fn checkpoint_goal_with_handoff(
         &self,
         auth: Option<&AuthContext>,
@@ -749,6 +750,21 @@ impl ToolRuntime {
         checkpoint: GoalCheckpoint,
         idempotency_key: String,
         attempt_ref: String,
+    ) -> ToolResult {
+        self.checkpoint_goal_with_closeout(auth, goal_id, expected_revision, checkpoint,
+            idempotency_key, attempt_ref, false).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn checkpoint_goal_with_closeout(
+        &self,
+        auth: Option<&AuthContext>,
+        goal_id: String,
+        expected_revision: i64,
+        checkpoint: GoalCheckpoint,
+        idempotency_key: String,
+        attempt_ref: String,
+        park: bool,
     ) -> ToolResult {
         let principal = match goal_principal(auth) {
             Ok(principal) => principal,
@@ -780,17 +796,24 @@ impl ToolRuntime {
         let access = crate::runner_http::runner_access_from_auth(Some(auth));
         let mutation = self.runner_registry.with_goal_project_quiescence(
             access.as_ref(), project, |quiescent| {
-                db.checkpoint_goal_and_handoff(&principal, &goal_id, expected_revision,
-                    checkpoint, &idempotency_key, &reference, quiescent)
+                if park {
+                    db.checkpoint_goal_and_park(&principal, &goal_id, expected_revision,
+                        checkpoint, &idempotency_key, &reference, quiescent)
+                } else {
+                    db.checkpoint_goal_and_handoff(&principal, &goal_id, expected_revision,
+                        checkpoint, &idempotency_key, &reference, quiescent)
+                }
             }).await;
         match mutation {
             Ok(result) => {
-                if let Some(controller) = self.agent_continuations.as_ref() {
-                    controller.schedule_agent(&reference.assignee_agent_id);
+                if !park {
+                    if let Some(controller) = self.agent_continuations.as_ref() {
+                        controller.schedule_agent(&reference.assignee_agent_id);
+                    }
                 }
                 // Presentation is intentionally outside the committed handoff:
                 // an unavailable carrier must not undo or retry that transition.
-                let presentation_ref = if auth.has_scope(SCOPE_COMMUNICATION_READ)
+                let presentation_ref = if !park && auth.has_scope(SCOPE_COMMUNICATION_READ)
                     && result.goal.summary.lifecycle == GoalLifecycle::Active
                     && result.goal.controller_agent_id.as_deref() == Some(reference.assignee_agent_id.as_str())
                 {

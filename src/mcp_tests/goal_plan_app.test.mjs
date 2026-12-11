@@ -353,6 +353,8 @@ test("Execution evidence is independent of consumed Wake and updates without a G
   assert.equal(view.nodes["execution-progress"].textContent, "Wake recovery paused · inspect Host and resume explicitly");
   view.toolResult({ goal_plan: {...plan, execution_progress: "consumed_recovery_exhausted"} });
   assert.equal(view.nodes["execution-progress"].textContent, "Consumed turn recovery paused · reconcile execution before resuming");
+  view.toolResult({ goal_plan: {...plan, execution_progress: "external_dependency_blocked"} });
+  assert.equal(view.nodes["execution-progress"].textContent, "External dependency blocked · verify before resuming");
   view.toolResult({ goal_plan: {...plan, execution_progress: "project_admission_blocked"} });
   assert.equal(view.nodes["execution-progress"].textContent, "Project admission blocked · waiting for fence conflict to clear");
   view.toolResult({ goal_plan: {...plan, execution_progress: "attempt_expired"} });

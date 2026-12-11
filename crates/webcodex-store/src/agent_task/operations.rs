@@ -1227,6 +1227,7 @@ impl Database {
                AND a.attempt_controller_generation=?4 AND g.lifecycle='active'
                AND t.state IN ('active','ready') AND a.state IN ('active','expired')
                AND a.lease_expires_at_unix_ms<=?5
+               AND COALESCE(a.terminal_reason, '') != 'external_dependency_blocked'
                AND t.referenced_project_id=?6
                AND NOT EXISTS (SELECT 1 FROM wc_agent_task_coding_runs r WHERE r.attempt_id=a.attempt_id)
                -- Re-evaluate the durable admission dependency under the same
@@ -1273,15 +1274,9 @@ impl Database {
         // Recheck the bounded retry budget inside the writer transaction.
         // A stale observation cannot authorize another automatic replacement.
         // This only restricts the existing recovery path; manual starts are unchanged.
-        let budget_exhausted = if allow_consumed {
-            crate::execution_progress::consumed_recovery_budget_exhausted(
-                &tx, &observed.task_id, now,
-            )
-        } else {
-            crate::execution_progress::unconsumed_recovery_budget_exhausted(
-                &tx, &observed.task_id, now,
-            )
-        }.map_err(store_error)?;
+        let budget_exhausted = crate::execution_progress::recovery_budget_exhausted(
+            &tx, &observed.task_id, now,
+        ).map_err(store_error)?;
         // Retire the exact abandoned dispatch even when a View stops acquiring
         // after its read-only projection hides the expired Wake.
         if observed.wake_consumed_at_ms.is_none() {
@@ -1362,6 +1357,40 @@ impl Database {
         )?;
         transaction.commit().map_err(store_error)?;
         Ok(result)
+    }
+
+    /// Restrictive closeout: the caller has validated the exact controller
+    /// Goal and holds the existing project-quiescence guard. Never create a
+    /// successor or transfer the source fence.
+    pub(crate) fn park_goal_controller_attempt_in_transaction(
+        transaction: &Transaction<'_>,
+        principal: &CommunicationPrincipal,
+        authority: AttemptAuthority<'_>,
+        now: i64,
+    ) -> Result<(), CommunicationStoreError> {
+        let task = load_owned_task(transaction, principal, authority.task_id, now)?;
+        let source = require_current_attempt(transaction, &task, authority, now)?;
+        if !load_endpoint_execution_for_attempt(transaction, authority.task_id, authority.attempt_id)?
+            .is_some_and(|execution| execution.wake_state == AgentWakeState::Consumed)
+            || load_coding_run_binding_for_attempt(transaction, authority.task_id, authority.attempt_id)?.is_some()
+        {
+            return Err(CommunicationStoreError::new(
+                "agent_task_handoff_not_consumed",
+                "Parking requires an exact consumed Endpoint continuation with no CodingAgentRun",
+            ));
+        }
+        transaction.execute(
+            "UPDATE wc_agent_task_attempts SET state='expired', lease_expires_at_unix_ms=?2,
+                terminal_at_unix_ms=?2, terminal_reason='external_dependency_blocked'
+             WHERE attempt_id=?1 AND state='active'",
+            params![source.attempt_id, now],
+        ).map_err(store_error)?;
+        transaction.execute(
+            "UPDATE wc_agent_tasks SET state='ready', updated_at_unix_ms=MAX(updated_at_unix_ms, ?2)
+             WHERE task_id=?1 AND state='active'",
+            params![authority.task_id, now],
+        ).map_err(store_error)?;
+        Ok(())
     }
 
     // One canonical handoff transition, also used by Goal checkpoint closeout.

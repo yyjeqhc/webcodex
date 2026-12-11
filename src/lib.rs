@@ -876,6 +876,11 @@ explicitly allow remote shared-key auth."
                                     attempt_id = %row.attempt_id,
                                     "Project admission blocked by durable Fence conflict; no automatic replacement until the dependency changes");
                             }
+                            ExternalDependencyBlocked => {
+                                tracing::info!(goal_id = %row.goal_id, task_id = %row.task_id,
+                                    attempt_id = %row.attempt_id,
+                                    "Goal controller parked for external dependency; no automatic successor");
+                            }
                             UnconsumedRecoveryExhausted | ConsumedRecoveryExhausted => {
                                 tracing::warn!(goal_id = %row.goal_id, task_id = %row.task_id,
                                     attempt_id = %row.attempt_id,

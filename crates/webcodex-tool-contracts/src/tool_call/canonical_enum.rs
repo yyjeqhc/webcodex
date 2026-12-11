@@ -2054,6 +2054,9 @@ pub enum ToolCall {
         #[serde(default)]
         #[schemars(regex(pattern = "^~ta[1-9][0-9]{0,18}$"))]
         handoff_attempt_ref: Option<String>,
+        /// Stop at this checkpoint for an explicit external dependency. Requires handoff_attempt_ref and reconciled effects. Describe the blocker and required verification in summary. No successor Wake is allocated.
+        #[serde(default)]
+        park_after_checkpoint: bool,
         /// Required bounded recovery point; additionally limited to 2048 UTF-8 bytes.
         #[schemars(length(min = 1, max = 2048))]
         summary: String,

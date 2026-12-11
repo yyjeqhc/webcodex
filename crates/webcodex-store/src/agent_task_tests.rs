@@ -3815,6 +3815,56 @@ fn final_goal_checkpoint_atomically_yields_and_replays_after_reopen() {
 }
 
 #[test]
+fn external_dependency_parking_persists_and_never_allocates_automatic_successor() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("goal-external-dependency.db");
+    let db = Database::open(&path).unwrap();
+    let owner = principal('3');
+    let fixture = dispatched_endpoint_takeover_fixture(&db, &owner, "park", wall_now_ms());
+    let goal = db.create_goal(&owner, NewGoal {
+        title: "Blocked Goal".into(), objective: "Wait for an external approval".into(),
+        controller_agent_id: Some(fixture.assignee.clone()),
+        completion_conditions: vec![], steps: vec![], idempotency_key: "park-goal".into(),
+    }).unwrap().goal.summary.goal_id;
+    let rev = db.associate_goal_agent_task(&owner, &goal, &fixture.task_id, "park-link")
+        .unwrap().goal.summary.revision;
+    let reference = db.get_or_create_agent_task_attempt_reference(&owner, &fixture.task_id,
+        &fixture.task_attempt_id, &fixture.assignee, &fixture.task_attempt_fence,
+        fixture.task_attempt_controller_generation, wall_now_ms()).unwrap();
+    let checkpoint = crate::GoalCheckpoint { completed_step_ids: vec![], current_step_id: None,
+        summary: "Approval absent; verify approval before resumption".into() };
+    let park = |db: &Database, quiet| db.checkpoint_goal_and_park(
+        &owner, &goal, rev, checkpoint.clone(), "park", &reference, quiet);
+    assert_eq!(park(&db, true).unwrap_err().code(), "agent_task_handoff_not_consumed");
+    db.consume_agent_wake(&owner, &fixture.assignee, &fixture.endpoint_id,
+        fixture.endpoint_controller_generation, &fixture.wake_id, &fixture.consume_token).unwrap();
+    assert_eq!(park(&db, false).unwrap_err().code(), "goal_handoff_jobs_active");
+    assert_eq!(db.read_goal(&owner, &goal).unwrap().summary.revision, rev);
+    let result = park(&db, true).unwrap();
+    assert_eq!(result.goal.summary.revision, rev + 1);
+    assert_eq!(result.goal.plan.progress_summary.as_deref(), Some(checkpoint.summary.as_str()));
+    assert_eq!(result.goal.summary.lifecycle, crate::GoalLifecycle::Active);
+    drop(db);
+    let db = Database::open(&path).unwrap();
+    assert!(park(&db, false).unwrap().replayed);
+    let now = wall_now_ms();
+    let blocked = db.execution_progress_page(now, None).unwrap().observations.into_iter()
+        .find(|row| row.goal_id == goal).unwrap();
+    assert_eq!(blocked.state, crate::ExecutionProgressState::ExternalDependencyBlocked);
+    let mut stale = blocked.clone();
+    stale.state = crate::ExecutionProgressState::ConsumedAttemptExpired;
+    assert!(db.recover_fenced_consumed_goal_attempt(&stale, now).unwrap().is_none());
+    assert!(db.recover_unconsumed_goal_attempt(&stale, now).unwrap().is_none());
+    let total: i64 = db.conn_for_tests().query_row(
+        "SELECT COUNT(*) FROM wc_agent_task_attempts WHERE task_id=?1",
+        [&fixture.task_id], |row| row.get(0)).unwrap();
+    assert_eq!(total, 1);
+    let latest = db.read_agent_task(&owner, &fixture.task_id).unwrap().summary.latest_attempt.unwrap();
+    assert_eq!(latest.attempt_id, fixture.task_attempt_id);
+    assert_eq!(latest.terminal_reason.as_deref(), Some("external_dependency_blocked"));
+}
+
+#[test]
 fn consumed_unpinned_turn_survives_expired_carrier_recovery_and_handoffs_once() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("consumed-turn-carrier-recovery.db");

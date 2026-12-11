@@ -94,6 +94,7 @@ impl ToolRuntime {
                 completed_step_ids,
                 current_step_id,
                 handoff_attempt_ref,
+                park_after_checkpoint,
                 summary,
                 idempotency_key,
             } => {
@@ -103,8 +104,10 @@ impl ToolRuntime {
                     summary,
                 };
                 if let Some(attempt_ref) = handoff_attempt_ref {
-                    self.checkpoint_goal_with_handoff(auth, goal_id, expected_revision,
-                        checkpoint, idempotency_key, attempt_ref).await
+                    self.checkpoint_goal_with_closeout(auth, goal_id, expected_revision,
+                        checkpoint, idempotency_key, attempt_ref, park_after_checkpoint).await
+                } else if park_after_checkpoint {
+                    ToolResult::err("Parking requires the exact consumed handoff_attempt_ref")
                 } else {
                     self.checkpoint_goal(auth, goal_id, expected_revision, checkpoint, idempotency_key)
                 }

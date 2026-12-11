@@ -7,13 +7,10 @@ use rusqlite::params;
 use serde::Serialize;
 
 pub const EXECUTION_PROGRESS_SWEEP_INTERVAL_SECS: u64 = 5;
-// Stop automatic replacement after three consecutive expired, never-consumed
-// attempts (the original plus two retries). A successful consume breaks the
-// streak. Explicit owner-directed task starts remain available.
-const MAX_CONSECUTIVE_UNCONSUMED_ATTEMPTS: i64 = 3;
-// A consumed turn that repeatedly expires without yielding is not an unlimited
-// retry entitlement. Count retained history; successful handoff breaks the streak.
-const MAX_CONSECUTIVE_CONSUMED_EXPIRIES: i64 = 3;
+// Both lost notifications and consumed-but-unhanded turns consume the same
+// budget: original plus two automatic replacements. Only durable closeout or
+// another execution backend breaks the consecutive failure streak.
+const MAX_CONSECUTIVE_RECOVERY_FAILURES: i64 = 3;
 const START_TIMEOUT_MS: i64 = 90_000;
 const EXECUTION_QUIET_MS: i64 = 180_000;
 const CHECKPOINT_WARNING_MS: i64 = 600_000;
@@ -27,6 +24,7 @@ pub enum ExecutionProgressState {
     WakeUnconsumed,
     UnconsumedRecoveryExhausted,
     ConsumedRecoveryExhausted,
+    ExternalDependencyBlocked,
     ProjectAdmissionBlocked,
     AttemptExpired,
     ConsumedAttemptExpired,
@@ -116,41 +114,11 @@ impl ExecutionProgressObservation {
     }
 }
 
-/// Derive the retry budget from the retained Task Attempt/Wake history. No
-/// mutable counter or process-local cache can be reset by a Server restart.
-/// Only the latest bounded suffix matters; a consumed or separately executed
-/// predecessor breaks the streak. The caller independently checks expiry and
-/// current ownership in its read snapshot or recovery writer transaction.
-pub(crate) fn unconsumed_recovery_budget_exhausted(
-    conn: &rusqlite::Connection,
-    task_id: &str,
-    now: i64,
-) -> rusqlite::Result<bool> {
-    conn.query_row(
-        "SELECT COUNT(*) = ?3 FROM (
-             SELECT attempt_id, state, lease_expires_at_unix_ms
-             FROM wc_agent_task_attempts
-             WHERE task_id = ?1
-             ORDER BY attempt_number DESC LIMIT ?3
-         ) recent
-         WHERE (recent.state = 'expired'
-                OR (recent.state = 'active' AND recent.lease_expires_at_unix_ms <= ?2))
-           AND NOT EXISTS (
-               SELECT 1 FROM wc_agent_wakes w
-               WHERE w.source_task_attempt_id = recent.attempt_id
-                 AND (w.consumed_at_unix_ms IS NOT NULL OR EXISTS (
-                     SELECT 1 FROM wc_agent_wake_attempts wa
-                     WHERE wa.wake_id = w.wake_id AND wa.consumed_at_unix_ms IS NOT NULL)))
-           AND NOT EXISTS (
-               SELECT 1 FROM wc_agent_task_coding_runs r WHERE r.attempt_id = recent.attempt_id)",
-        params![task_id, now, MAX_CONSECUTIVE_UNCONSUMED_ATTEMPTS],
-        |row| row.get(0),
-    )
-}
-
-/// Restrict automatic recovery only. A consumed receipt is evidence of takeover,
-/// not evidence that the model completed or that its side effects are replayable.
-pub(crate) fn consumed_recovery_budget_exhausted(
+/// One durable retry budget for expired Goal Endpoint attempts, including
+/// attempts that expired before binding a Wake. Consumption is not closeout:
+/// alternating consumed and unconsumed failures must still exhaust the budget.
+/// The caller separately checks exact authority, expiry, and recovery safety.
+pub(crate) fn recovery_budget_exhausted(
     conn: &rusqlite::Connection,
     task_id: &str,
     now: i64,
@@ -164,14 +132,11 @@ pub(crate) fn consumed_recovery_budget_exhausted(
          ) recent
          WHERE (recent.state = 'expired'
                 OR (recent.state = 'active' AND recent.lease_expires_at_unix_ms <= ?2))
-           AND COALESCE(recent.terminal_reason, '') != 'voluntary_handoff'
-           AND EXISTS (
-               SELECT 1 FROM wc_agent_wakes w
-               WHERE w.source_task_attempt_id = recent.attempt_id
-                 AND w.consumed_at_unix_ms IS NOT NULL)
+           AND COALESCE(recent.terminal_reason, '') NOT IN
+               ('voluntary_handoff', 'external_dependency_blocked')
            AND NOT EXISTS (
                SELECT 1 FROM wc_agent_task_coding_runs r WHERE r.attempt_id = recent.attempt_id)",
-        params![task_id, now, MAX_CONSECUTIVE_CONSUMED_EXPIRIES],
+        params![task_id, now, MAX_CONSECUTIVE_RECOVERY_FAILURES],
         |row| row.get(0),
     )
 }
@@ -242,7 +207,8 @@ impl Database {
                      WHERE s.goal_id = g.goal_id AND s.kind = 'workflow_session'),
                     t.assignee_agent_id,
                     EXISTS (SELECT 1 FROM wc_goal_task_admission_conflicts_v2 b
-                      WHERE b.task_id=t.task_id AND b.lease_expires_at_unix_ms>?1)
+                      WHERE b.task_id=t.task_id AND b.lease_expires_at_unix_ms>?1),
+                    COALESCE(a.terminal_reason, '') = 'external_dependency_blocked'
              FROM wc_goals g
              JOIN wc_goal_correlations c ON c.goal_id = g.goal_id AND c.kind = 'agent_task'
              JOIN wc_agent_tasks t ON t.task_id = c.reference_id
@@ -297,6 +263,7 @@ impl Database {
                         row.get::<_, bool>(11)?,
                         row.get::<_, String>(12)?,
                         row.get::<_, bool>(13)?,
+                        row.get::<_, bool>(14)?,
                     ))
                 },
             )?
@@ -327,6 +294,7 @@ impl Database {
             has_session,
             assignee_agent_id,
             admission_blocked,
+            external_dependency_blocked,
         ) in candidates.into_iter().take(PAGE_SIZE)
         {
             // A Goal may legitimately span several Workflow Sessions after recovery.
@@ -363,16 +331,18 @@ impl Database {
                 }
                 _ => (None, true),
             };
-            let state = if admission_blocked && (consumed.is_none() || now >= lease || attempt_state == "expired") {
+            let state = if external_dependency_blocked {
+                ExecutionProgressState::ExternalDependencyBlocked
+            } else if admission_blocked && (consumed.is_none() || now >= lease || attempt_state == "expired") {
                 ExecutionProgressState::ProjectAdmissionBlocked
             } else if now >= lease || attempt_state == "expired" {
                 if consumed.is_some() {
-                    if consumed_recovery_budget_exhausted(&conn, &task_id, now)? {
+                    if recovery_budget_exhausted(&conn, &task_id, now)? {
                         ExecutionProgressState::ConsumedRecoveryExhausted
                     } else {
                         ExecutionProgressState::ConsumedAttemptExpired
                     }
-                } else if unconsumed_recovery_budget_exhausted(&conn, &task_id, now)? {
+                } else if recovery_budget_exhausted(&conn, &task_id, now)? {
                     ExecutionProgressState::UnconsumedRecoveryExhausted
                 } else {
                     ExecutionProgressState::AttemptExpired
@@ -416,8 +386,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn consumed_recovery_budget_counts_only_consecutive_expired_unhanded_turns() {
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
+    fn recovery_budget_counts_mixed_failures_and_respects_durable_closeout() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("mixed-recovery-budget.db");
+        let conn = rusqlite::Connection::open(&path).unwrap();
         conn.execute_batch("
             CREATE TABLE wc_agent_task_attempts (
                 task_id TEXT, attempt_id TEXT, attempt_number INTEGER,
@@ -430,16 +402,28 @@ mod tests {
                 ('a','a2',2,'expired',20,NULL),
                 ('a','a3',3,'active',30,NULL),
                 ('b','b1',1,'expired',10,NULL);
-            INSERT INTO wc_agent_wakes VALUES ('a1',1),('a2',11),('a3',21),('b1',1);
+            INSERT INTO wc_agent_wakes VALUES ('a1',NULL),('a2',11),('a3',NULL),('b1',1);
         ").unwrap();
-        assert!(!consumed_recovery_budget_exhausted(&conn, "a", 29).unwrap());
-        assert!(consumed_recovery_budget_exhausted(&conn, "a", 30).unwrap());
-        assert!(!consumed_recovery_budget_exhausted(&conn, "b", 30).unwrap());
-        conn.execute("UPDATE wc_agent_task_attempts SET terminal_reason='voluntary_handoff' WHERE attempt_id='a2'", []).unwrap();
-        assert!(!consumed_recovery_budget_exhausted(&conn, "a", 30).unwrap());
+        assert!(!recovery_budget_exhausted(&conn, "a", 29).unwrap());
+        assert!(recovery_budget_exhausted(&conn, "a", 30).unwrap());
+        assert!(!recovery_budget_exhausted(&conn, "b", 30).unwrap());
+        // Receipt patterns do not reset the budget.
+        conn.execute("UPDATE wc_agent_wakes SET consumed_at_unix_ms=1 WHERE source_task_attempt_id='a3'", []).unwrap();
+        assert!(recovery_budget_exhausted(&conn, "a", 30).unwrap());
+        conn.execute("UPDATE wc_agent_wakes SET consumed_at_unix_ms=NULL", []).unwrap();
+        assert!(recovery_budget_exhausted(&conn, "a", 30).unwrap());
+        conn.execute("UPDATE wc_agent_wakes SET consumed_at_unix_ms=1", []).unwrap();
+        assert!(recovery_budget_exhausted(&conn, "a", 30).unwrap());
+        drop(conn);
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        assert!(recovery_budget_exhausted(&conn, "a", 30).unwrap());
+        for reason in ["voluntary_handoff", "external_dependency_blocked"] {
+            conn.execute("UPDATE wc_agent_task_attempts SET terminal_reason=?1 WHERE attempt_id='a2'", [reason]).unwrap();
+            assert!(!recovery_budget_exhausted(&conn, "a", 30).unwrap());
+        }
         conn.execute("UPDATE wc_agent_task_attempts SET terminal_reason=NULL WHERE attempt_id='a2'", []).unwrap();
         conn.execute("INSERT INTO wc_agent_task_coding_runs VALUES ('a2')", []).unwrap();
-        assert!(!consumed_recovery_budget_exhausted(&conn, "a", 30).unwrap());
+        assert!(!recovery_budget_exhausted(&conn, "a", 30).unwrap());
     }
 
     #[test]

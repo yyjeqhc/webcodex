@@ -11,19 +11,13 @@ mod tests;
 pub(super) async fn observe_runtime_runner(config: &StoredDesktopConfig) -> DesktopResult<Value> {
     // Fleet overview reports Server identity and aggregate jobs. Selection must
     // observe the exact saved Runner for both interruption and build checks.
-    let mut runtime = config
+    let runtime = config
         .runtime
-        .clone()
+        .as_ref()
         .ok_or_else(|| runtime_selection::error("runtime_identity_unavailable"))?;
-    runtime.runner_client_id = Some(
-        stored_runner_client_id(config)
-            .ok_or_else(|| runtime_selection::error("runtime_identity_unavailable"))?,
-    );
-    crate::workspace::query(
-        &runtime,
-        crate::workspace::WorkspaceRequest::RunnerDetails {},
-    )
-    .await
+    let client_id = stored_runner_client_id(config)
+        .ok_or_else(|| runtime_selection::error("runtime_identity_unavailable"))?;
+    crate::workspace::observe_runner(runtime, &client_id).await
 }
 
 fn verify_selected_runner(

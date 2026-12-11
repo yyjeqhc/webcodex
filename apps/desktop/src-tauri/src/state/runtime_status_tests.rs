@@ -51,7 +51,10 @@ async fn persistent_display_refreshes_after_identical_http_failures_and_recovers
             let mut stream = BufReader::new(stream);
             let mut line = String::new();
             stream.read_line(&mut line).await.unwrap();
-            assert!(line.starts_with("POST /api/runtime-console/overview "));
+            assert_eq!(
+                line.trim_end(),
+                "POST /api/runtime-console/overview?include_sessions=false HTTP/1.1"
+            );
             loop {
                 line.clear();
                 assert!(stream.read_line(&mut line).await.unwrap() > 0);

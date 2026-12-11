@@ -546,6 +546,29 @@ impl Database {
         }
         require_owned_attention_target(&transaction, principal, &candidate.controller_agent_id)?;
 
+        // An explicitly correlated controller Task with a durable endpoint
+        // execution has its own lifecycle. A passive card observation must
+        // not create a second, Task-less continuation for the same Goal,
+        // even when the Task's lease has expired or its Wake is blocked.
+        // This is only a suppression rule; it grants no execution authority.
+        let controller_task_bound: bool = transaction.query_row(
+            "SELECT EXISTS (
+                SELECT 1 FROM wc_goal_correlations c
+                JOIN wc_agent_tasks t ON t.task_id = c.reference_id
+                JOIN wc_agent_task_endpoint_executions x
+                  ON x.task_id = t.task_id AND x.attempt_id = t.latest_attempt_id
+                WHERE c.goal_id = ?1 AND c.kind = 'agent_task'
+                  AND t.owner_principal_kind = ?2 AND t.owner_principal_digest = ?3
+                  AND t.assignee_agent_id = ?4 AND t.state IN ('active', 'ready')
+            )",
+            params![candidate.goal_id, principal.kind, principal.digest, candidate.controller_agent_id],
+            |row| row.get(0),
+        ).map_err(store_error)?;
+        if controller_task_bound {
+            observe("controller_task_owns_continuity", None, None);
+            return Ok(None);
+        }
+
         // A historical association is not a current Window relation. Revalidate
         // the latest explicit durable Session links, across Projects, and reject
         // same-time ambiguity instead of choosing a Session by recency guess.

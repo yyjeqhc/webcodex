@@ -1406,6 +1406,51 @@ async fn goal_workflow_revalidates_durable_revision_and_work_snapshot_and_rolls_
 }
 
 #[tokio::test]
+async fn goal_workflow_bound_controller_task_suppresses_taskless_stall_wake() {
+    let fixture = Workflow::new(true).await;
+    let owner = fixture.principal();
+    let task = fixture.db.create_agent_task(
+        &owner,
+        crate::db::NewAgentTask {
+            title: "Controller lifecycle".into(),
+            instruction: "Observe the existing Task lifecycle".into(),
+            assignee_agent_id: Some(fixture.agent_id.clone()),
+            source_conversation_id: None,
+            source_message_id: None,
+            referenced_project_id: Some(fixture.project.clone()),
+            idempotency_key: "stall-controller-task".into(),
+        },
+    ).unwrap().task.summary.task_id;
+    fixture.db.associate_goal_agent_task(
+        &owner, &fixture.goal_id, &task, "stall-controller-link",
+    ).unwrap();
+    let attempt = fixture.db.start_agent_task_attempt(
+        &owner, &task, &fixture.agent_id, "stall-controller-attempt",
+    ).unwrap();
+    let execution = fixture.runtime.start_agent_task_endpoint_continuation(
+        Some(&fixture.auth), task.clone(), attempt.attempt.attempt_id.clone(),
+        fixture.agent_id.clone(), attempt.attempt_fence.clone(),
+        attempt.attempt.attempt_controller_generation,
+    );
+    assert!(execution.success, "{:?}", execution.output);
+
+    let now = T0 + THRESHOLD;
+    fixture.poll(now);
+    assert_no_attention(&fixture.recheck(now).await);
+    assert_eq!(
+        fixture.db.conn_for_tests().query_row(
+            "SELECT COUNT(*) FROM wc_agent_attention_events WHERE goal_id=?1",
+            [&fixture.goal_id], |row| row.get::<_, i64>(0),
+        ).unwrap(),
+        0,
+    );
+    assert_eq!(
+        fixture.db.read_agent_task(&owner, &task).unwrap().summary.latest_attempt.unwrap().attempt_id,
+        attempt.attempt.attempt_id,
+    );
+}
+
+#[tokio::test]
 async fn goal_workflow_same_durable_agent_is_worker_and_controller_and_stall_uses_existing_host_fences(
 ) {
     for delivery_unknown in [false, true] {

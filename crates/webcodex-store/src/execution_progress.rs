@@ -6,7 +6,11 @@ use super::Database;
 use rusqlite::params;
 use serde::Serialize;
 
-pub const EXECUTION_PROGRESS_SWEEP_INTERVAL_SECS: u64 = 15;
+pub const EXECUTION_PROGRESS_SWEEP_INTERVAL_SECS: u64 = 5;
+// Stop automatic replacement after three consecutive expired, never-consumed
+// attempts (the original plus two retries). A successful consume breaks the
+// streak. Explicit owner-directed task starts remain available.
+const MAX_CONSECUTIVE_UNCONSUMED_ATTEMPTS: i64 = 3;
 const START_TIMEOUT_MS: i64 = 90_000;
 const EXECUTION_QUIET_MS: i64 = 180_000;
 const CHECKPOINT_WARNING_MS: i64 = 600_000;
@@ -18,6 +22,7 @@ const AUDIT_LIMIT: usize = 128;
 pub enum ExecutionProgressState {
     AwaitingHost,
     WakeUnconsumed,
+    UnconsumedRecoveryExhausted,
     ProjectAdmissionBlocked,
     AttemptExpired,
     ConsumedAttemptExpired,
@@ -105,6 +110,38 @@ impl ExecutionProgressObservation {
             self.state
         }
     }
+}
+
+/// Derive the retry budget from the retained Task Attempt/Wake history. No
+/// mutable counter or process-local cache can be reset by a Server restart.
+/// Only the latest bounded suffix matters; a consumed or separately executed
+/// predecessor breaks the streak. The caller independently checks expiry and
+/// current ownership in its read snapshot or recovery writer transaction.
+pub(crate) fn unconsumed_recovery_budget_exhausted(
+    conn: &rusqlite::Connection,
+    task_id: &str,
+    now: i64,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT COUNT(*) = ?3 FROM (
+             SELECT attempt_id, state, lease_expires_at_unix_ms
+             FROM wc_agent_task_attempts
+             WHERE task_id = ?1
+             ORDER BY attempt_number DESC LIMIT ?3
+         ) recent
+         WHERE (recent.state = 'expired'
+                OR (recent.state = 'active' AND recent.lease_expires_at_unix_ms <= ?2))
+           AND NOT EXISTS (
+               SELECT 1 FROM wc_agent_wakes w
+               WHERE w.source_task_attempt_id = recent.attempt_id
+                 AND (w.consumed_at_unix_ms IS NOT NULL OR EXISTS (
+                     SELECT 1 FROM wc_agent_wake_attempts wa
+                     WHERE wa.wake_id = w.wake_id AND wa.consumed_at_unix_ms IS NOT NULL)))
+           AND NOT EXISTS (
+               SELECT 1 FROM wc_agent_task_coding_runs r WHERE r.attempt_id = recent.attempt_id)",
+        params![task_id, now, MAX_CONSECUTIVE_UNCONSUMED_ATTEMPTS],
+        |row| row.get(0),
+    )
 }
 
 impl Database {
@@ -299,6 +336,8 @@ impl Database {
             } else if now >= lease || attempt_state == "expired" {
                 if consumed.is_some() {
                     ExecutionProgressState::ConsumedAttemptExpired
+                } else if unconsumed_recovery_budget_exhausted(&conn, &task_id, now)? {
+                    ExecutionProgressState::UnconsumedRecoveryExhausted
                 } else {
                     ExecutionProgressState::AttemptExpired
                 }

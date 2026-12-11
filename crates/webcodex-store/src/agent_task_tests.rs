@@ -6145,6 +6145,97 @@ fn execution_progress_real_consumed_wake_and_diagnostics() {
 }
 
 #[test]
+fn watchdog_bounds_repeated_delivered_unconsumed_wakes_across_restart() {
+    use crate::ExecutionProgressState::*;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("watchdog-delivered-retry-budget.db");
+    let db = Database::open(&path).unwrap();
+    let owner = principal('b');
+    let fixture = prepared_endpoint_takeover_fixture(
+        &db, &owner, "delivered-retry-budget", wall_now_ms(),
+    );
+    let goal = db.create_goal(&owner, NewGoal {
+        title: "Recover delivered Goal".into(),
+        objective: "Resume the original task".into(),
+        controller_agent_id: Some(fixture.assignee.clone()),
+        completion_conditions: vec![],
+        steps: vec![],
+        idempotency_key: "delivered-retry-budget-goal".into(),
+    }).unwrap().goal.summary.goal_id;
+    db.associate_goal_agent_task(&owner, &goal, &fixture.task_id,
+        "delivered-retry-budget-link").unwrap();
+
+    let mut wake = fixture.wake_id.clone();
+    let mut wake_attempt = fixture.wake_attempt_id.clone();
+    let mut claim_fence = fixture.wake_claim_fence.clone();
+    let mut token = fixture.consume_token.clone();
+    let mut attempt = fixture.task_attempt_id.clone();
+
+    for round in 1..=3 {
+        let now = wall_now_ms();
+        db.complete_agent_wake_delivery_at(&owner, &fixture.assignee, &fixture.endpoint_id,
+            fixture.endpoint_controller_generation, &wake, &wake_attempt, &claim_fence, now).unwrap();
+        let live = db.execution_progress_page(now, None).unwrap().observations.pop().unwrap();
+        assert!(db.recover_unconsumed_goal_attempt(&live, now).unwrap().is_none(),
+            "a delivered Wake must retain its live dispatch lease");
+
+        let stale_at = now - super::agent_wake::STALE_TASK_DELIVERY_UNKNOWN_MS - 1;
+        {
+            let conn = db.conn_for_tests();
+            conn.execute("UPDATE wc_agent_wakes SET updated_at_unix_ms=?2 WHERE wake_id=?1",
+                params![wake, stale_at]).unwrap();
+            conn.execute("UPDATE wc_agent_task_attempts SET lease_expires_at_unix_ms=?2 WHERE attempt_id=?1",
+                params![attempt, now - 1]).unwrap();
+        }
+        let observed = db.execution_progress_page(now, None).unwrap().observations.pop().unwrap();
+        assert_eq!(observed.attempt_id, attempt);
+        assert!(db.consume_agent_wake(&owner, &fixture.assignee, &fixture.endpoint_id,
+            fixture.endpoint_controller_generation, &wake, &token).is_err(),
+            "a late Goal receipt cannot acknowledge an expired execution");
+        if round == 3 {
+            assert_eq!(observed.state, UnconsumedRecoveryExhausted);
+            assert!(db.recover_unconsumed_goal_attempt(&observed, now).unwrap().is_none());
+            assert_eq!(db.agent_wake(&wake).unwrap().unwrap().state, AgentWakeState::Retired);
+            assert!(db.consume_agent_wake(&owner, &fixture.assignee, &fixture.endpoint_id,
+                fixture.endpoint_controller_generation, &wake, &token).is_err());
+            drop(db);
+            let reopened = Database::open(&path).unwrap();
+            let after = reopened.execution_progress_page(wall_now_ms(), None).unwrap().observations.pop().unwrap();
+            assert_eq!(after.state, UnconsumedRecoveryExhausted);
+            assert!(reopened.recover_unconsumed_goal_attempt(&after, wall_now_ms()).unwrap().is_none());
+            let total: i64 = reopened.conn_for_tests().query_row(
+                "SELECT COUNT(*) FROM wc_agent_task_attempts WHERE task_id=?1",
+                [&fixture.task_id], |r| r.get(0)).unwrap();
+            assert_eq!(total, 3, "restart and repeated scans cannot allocate another Attempt");
+            return;
+        }
+
+        assert_eq!(observed.state, AttemptExpired);
+        assert_eq!(db.recover_unconsumed_goal_attempt(&observed, now).unwrap(),
+            Some(fixture.assignee.clone()));
+        assert!(db.recover_unconsumed_goal_attempt(&observed, now).unwrap().is_none(),
+            "a stale observation cannot allocate a second successor");
+        assert_eq!(db.agent_wake(&wake).unwrap().unwrap().state, AgentWakeState::Retired);
+        assert!(db.consume_agent_wake(&owner, &fixture.assignee, &fixture.endpoint_id,
+            fixture.endpoint_controller_generation, &wake, &token).is_err(),
+            "a delayed predecessor must not consume after replacement");
+        let next = db.read_agent_task(&owner, &fixture.task_id).unwrap().summary.latest_attempt.unwrap();
+        assert_ne!(next.attempt_id, attempt);
+        attempt = next.attempt_id;
+        let claim = db.claim_next_agent_wake(&owner, &fixture.assignee, &fixture.endpoint_id,
+            fixture.endpoint_controller_generation, "mcp_app").unwrap().unwrap();
+        assert_ne!(claim.wake.wake_id, wake);
+        wake = claim.wake.wake_id;
+        wake_attempt = claim.attempt.attempt_id;
+        claim_fence = claim.claim_fence;
+        token = claim.consume_token;
+        db.prepare_agent_wake_dispatch_at(&owner, &fixture.assignee, &fixture.endpoint_id,
+            fixture.endpoint_controller_generation, &wake, &wake_attempt, &claim_fence, &token,
+            wall_now_ms()).unwrap();
+    }
+}
+
+#[test]
 fn watchdog_requeues_expired_unconsumed_goal_wake_once() {
     assert_watchdog_requeue(true);
 }

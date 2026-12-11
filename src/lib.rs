@@ -858,6 +858,7 @@ explicitly allow remote shared-key auth."
                         let state = row.state_with_active_project_jobs(row.project_id.as_ref()
                             .and_then(|project| active_jobs.get(project)).copied().unwrap_or(0));
                         if matches!(state,webcodex_store::ExecutionProgressState::AttemptExpired |
+                            webcodex_store::ExecutionProgressState::UnconsumedRecoveryExhausted |
                             webcodex_store::ExecutionProgressState::ConsumedAttemptExpired)
                             && goal_wake_recovery::recover_expired_attempt(
                                 &progress_db, &progress_registry, progress_continuations.as_ref(), &row,
@@ -874,6 +875,11 @@ explicitly allow remote shared-key auth."
                                 tracing::warn!(goal_id = %row.goal_id, task_id = %row.task_id,
                                     attempt_id = %row.attempt_id,
                                     "Project admission blocked by durable Fence conflict; no automatic replacement until the dependency changes");
+                            }
+                            UnconsumedRecoveryExhausted => {
+                                tracing::warn!(goal_id = %row.goal_id, task_id = %row.task_id,
+                                    attempt_id = %row.attempt_id,
+                                    "Automatic Wake recovery budget exhausted; explicit owner recovery required");
                             }
                             ConsumedAttemptExpired => {
                                 tracing::warn!(goal_id = %row.goal_id, task_id = %row.task_id,

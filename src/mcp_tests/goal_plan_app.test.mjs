@@ -349,6 +349,8 @@ test("Execution evidence is independent of consumed Wake and updates without a G
   await view.initialize();
   view.toolResult({ goal_plan: {...plan, execution_progress: "wake_unconsumed"} });
   assert.equal(view.nodes["execution-progress"].textContent, "Wake not consumed · recover Host");
+  view.toolResult({ goal_plan: {...plan, execution_progress: "unconsumed_recovery_exhausted"} });
+  assert.equal(view.nodes["execution-progress"].textContent, "Wake recovery paused · inspect Host and resume explicitly");
   view.toolResult({ goal_plan: {...plan, execution_progress: "project_admission_blocked"} });
   assert.equal(view.nodes["execution-progress"].textContent, "Project admission blocked · waiting for fence conflict to clear");
   view.toolResult({ goal_plan: {...plan, execution_progress: "attempt_expired"} });

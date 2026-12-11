@@ -1456,10 +1456,10 @@ impl Database {
         // The first exact Task-origin consume is the model-turn takeover boundary.
         // Promote only the exact still-current, active, unexpired A4b Attempt whose
         // durable endpoint execution remains bound to this Wake/Endpoint generation.
-        // A zero-row match is intentionally not an error: a post-dispatch Wake stays
-        // consumable after its source Attempt becomes stale, but stale work is never
-        // revived or granted a fresh execution lease. Replays return above and never
-        // slide this lease again.
+        // A standalone post-dispatch Wake may still acknowledge a stale
+        // notification without reviving execution. A Goal turn must not report
+        // successful takeover after its Attempt expires: that would defeat the
+        // recovery watchdog. Replays return above and never slide the lease.
         if wake.trigger_kind == WAKE_TRIGGER_AGENT_TASK_ATTEMPT {
             if let (Some(task_id), Some(task_attempt_id)) = (
                 wake.source_task_id.as_deref(),
@@ -1523,9 +1523,20 @@ impl Database {
                                 "Strict project execution requires a fresh or safely handed-off, unambiguous Goal Task"));
                         }
                     }
-                } else if require_project_fence {
-                    return Err(CommunicationStoreError::new("agent_task_attempt_stale",
-                        "Cannot establish strict project execution on an expired Attempt"));
+                } else {
+                    let active_goal: bool = transaction.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM wc_goal_correlations c
+                           JOIN wc_goals g ON g.goal_id = c.goal_id
+                           WHERE c.kind = 'agent_task' AND c.reference_id = ?1
+                             AND g.lifecycle = 'active' AND g.controller_agent_id IS NOT NULL
+                             AND g.owner_principal_kind = ?2 AND g.owner_principal_digest = ?3)",
+                        params![task_id, principal.kind, principal.digest],
+                        |row| row.get(0),
+                    ).map_err(store_error)?;
+                    if require_project_fence || active_goal {
+                        return Err(CommunicationStoreError::new("agent_task_attempt_stale",
+                            "Cannot take over an expired Goal or protected Attempt"));
+                    }
                 }
             }
         } else if require_project_fence {

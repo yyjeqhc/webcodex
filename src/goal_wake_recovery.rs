@@ -10,7 +10,9 @@ pub(crate) async fn recover_expired_attempt(
 ) -> bool {
     let consumed=row.state==ExecutionProgressState::ConsumedAttemptExpired
         && row.wake_consumed_at_ms.is_some();
-    if !consumed && (row.state != ExecutionProgressState::AttemptExpired || row.wake_consumed_at_ms.is_some()) {
+    if !consumed && (!matches!(row.state,
+        ExecutionProgressState::AttemptExpired | ExecutionProgressState::UnconsumedRecoveryExhausted)
+        || row.wake_consumed_at_ms.is_some()) {
         return false;
     }
     let Some(project) = row.project_id.as_deref() else {

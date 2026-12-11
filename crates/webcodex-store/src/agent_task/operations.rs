@@ -1270,6 +1270,13 @@ impl Database {
             |row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
         ).optional().map_err(store_error)?;
         let Some((kind,digest,agent,wake_id))=binding else {return Ok(None);};
+        // Recheck the bounded retry budget in this same transaction; a stale
+        // observation can never authorize a fourth consecutive unconsumed
+        // attempt. Manual starts and consumed-turn recovery are unchanged.
+        let budget_exhausted = !allow_consumed
+            && crate::execution_progress::unconsumed_recovery_budget_exhausted(
+                &tx, &observed.task_id, now,
+            ).map_err(store_error)?;
         // Retire the exact abandoned dispatch even when a View stops acquiring
         // after its read-only projection hides the expired Wake.
         if observed.wake_consumed_at_ms.is_none() {
@@ -1286,6 +1293,12 @@ impl Database {
             return Ok(None);
         }
         retire_pre_dispatch_endpoint_execution_for_attempt(&tx,&observed.attempt_id,now)?;
+        if budget_exhausted {
+            // Persist retirement of the abandoned token and Attempt even
+            // when the circuit breaker prohibits creating a successor.
+            tx.commit().map_err(store_error)?;
+            return Ok(None);
+        }
         let (id,fence)=Self::insert_agent_task_attempt_in_transaction(
             &tx,&task,&agent,now,DEFAULT_AGENT_TASK_ATTEMPT_LEASE_MS)?;
         Self::start_agent_task_endpoint_continuation_in_transaction(

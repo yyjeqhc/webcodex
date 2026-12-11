@@ -110,6 +110,7 @@ describe("Goal Workbench", () => {
   it.each([
     ["consumed_attempt_expired", "Consumed Attempt expired · handoff unconfirmed"],
     ["unconsumed_recovery_exhausted", "Wake retry limit reached · owner action required"],
+    ["consumed_recovery_exhausted", "Consumed turn retry limit reached · reconcile before resuming"],
     ["project_admission_blocked", "Project admission blocked"],
     ["checkpoint_overdue", "Checkpoint overdue · execution end unconfirmed"],
     ["active_project_jobs", "Active project jobs · not Attempt-specific"],

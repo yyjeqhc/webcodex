@@ -11,6 +11,9 @@ pub const EXECUTION_PROGRESS_SWEEP_INTERVAL_SECS: u64 = 5;
 // attempts (the original plus two retries). A successful consume breaks the
 // streak. Explicit owner-directed task starts remain available.
 const MAX_CONSECUTIVE_UNCONSUMED_ATTEMPTS: i64 = 3;
+// A consumed turn that repeatedly expires without yielding is not an unlimited
+// retry entitlement. Count retained history; successful handoff breaks the streak.
+const MAX_CONSECUTIVE_CONSUMED_EXPIRIES: i64 = 3;
 const START_TIMEOUT_MS: i64 = 90_000;
 const EXECUTION_QUIET_MS: i64 = 180_000;
 const CHECKPOINT_WARNING_MS: i64 = 600_000;
@@ -23,6 +26,7 @@ pub enum ExecutionProgressState {
     AwaitingHost,
     WakeUnconsumed,
     UnconsumedRecoveryExhausted,
+    ConsumedRecoveryExhausted,
     ProjectAdmissionBlocked,
     AttemptExpired,
     ConsumedAttemptExpired,
@@ -140,6 +144,34 @@ pub(crate) fn unconsumed_recovery_budget_exhausted(
            AND NOT EXISTS (
                SELECT 1 FROM wc_agent_task_coding_runs r WHERE r.attempt_id = recent.attempt_id)",
         params![task_id, now, MAX_CONSECUTIVE_UNCONSUMED_ATTEMPTS],
+        |row| row.get(0),
+    )
+}
+
+/// Restrict automatic recovery only. A consumed receipt is evidence of takeover,
+/// not evidence that the model completed or that its side effects are replayable.
+pub(crate) fn consumed_recovery_budget_exhausted(
+    conn: &rusqlite::Connection,
+    task_id: &str,
+    now: i64,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT COUNT(*) = ?3 FROM (
+             SELECT attempt_id, state, lease_expires_at_unix_ms, terminal_reason
+             FROM wc_agent_task_attempts
+             WHERE task_id = ?1
+             ORDER BY attempt_number DESC LIMIT ?3
+         ) recent
+         WHERE (recent.state = 'expired'
+                OR (recent.state = 'active' AND recent.lease_expires_at_unix_ms <= ?2))
+           AND COALESCE(recent.terminal_reason, '') != 'voluntary_handoff'
+           AND EXISTS (
+               SELECT 1 FROM wc_agent_wakes w
+               WHERE w.source_task_attempt_id = recent.attempt_id
+                 AND w.consumed_at_unix_ms IS NOT NULL)
+           AND NOT EXISTS (
+               SELECT 1 FROM wc_agent_task_coding_runs r WHERE r.attempt_id = recent.attempt_id)",
+        params![task_id, now, MAX_CONSECUTIVE_CONSUMED_EXPIRIES],
         |row| row.get(0),
     )
 }
@@ -335,7 +367,11 @@ impl Database {
                 ExecutionProgressState::ProjectAdmissionBlocked
             } else if now >= lease || attempt_state == "expired" {
                 if consumed.is_some() {
-                    ExecutionProgressState::ConsumedAttemptExpired
+                    if consumed_recovery_budget_exhausted(&conn, &task_id, now)? {
+                        ExecutionProgressState::ConsumedRecoveryExhausted
+                    } else {
+                        ExecutionProgressState::ConsumedAttemptExpired
+                    }
                 } else if unconsumed_recovery_budget_exhausted(&conn, &task_id, now)? {
                     ExecutionProgressState::UnconsumedRecoveryExhausted
                 } else {
@@ -378,6 +414,33 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn consumed_recovery_budget_counts_only_consecutive_expired_unhanded_turns() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("
+            CREATE TABLE wc_agent_task_attempts (
+                task_id TEXT, attempt_id TEXT, attempt_number INTEGER,
+                state TEXT, lease_expires_at_unix_ms INTEGER, terminal_reason TEXT
+            );
+            CREATE TABLE wc_agent_wakes (source_task_attempt_id TEXT, consumed_at_unix_ms INTEGER);
+            CREATE TABLE wc_agent_task_coding_runs (attempt_id TEXT);
+            INSERT INTO wc_agent_task_attempts VALUES
+                ('a','a1',1,'expired',10,NULL),
+                ('a','a2',2,'expired',20,NULL),
+                ('a','a3',3,'active',30,NULL),
+                ('b','b1',1,'expired',10,NULL);
+            INSERT INTO wc_agent_wakes VALUES ('a1',1),('a2',11),('a3',21),('b1',1);
+        ").unwrap();
+        assert!(!consumed_recovery_budget_exhausted(&conn, "a", 29).unwrap());
+        assert!(consumed_recovery_budget_exhausted(&conn, "a", 30).unwrap());
+        assert!(!consumed_recovery_budget_exhausted(&conn, "b", 30).unwrap());
+        conn.execute("UPDATE wc_agent_task_attempts SET terminal_reason='voluntary_handoff' WHERE attempt_id='a2'", []).unwrap();
+        assert!(!consumed_recovery_budget_exhausted(&conn, "a", 30).unwrap());
+        conn.execute("UPDATE wc_agent_task_attempts SET terminal_reason=NULL WHERE attempt_id='a2'", []).unwrap();
+        conn.execute("INSERT INTO wc_agent_task_coding_runs VALUES ('a2')", []).unwrap();
+        assert!(!consumed_recovery_budget_exhausted(&conn, "a", 30).unwrap());
+    }
 
     #[test]
     fn diagnostics_heartbeat_and_checkpoint_do_not_count_as_execution() {

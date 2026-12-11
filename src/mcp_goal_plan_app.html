@@ -269,7 +269,7 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
     }
     if (!validActivity(value.activity)) return null;
     if (!validContinuity(value.continuity)) return null;
-    if (value.execution_progress !== undefined && !["awaiting_host", "wake_unconsumed", "unconsumed_recovery_exhausted", "project_admission_blocked", "attempt_expired", "consumed_attempt_expired", "awaiting_evidence", "no_observed_start", "recent_execution_evidence", "no_recent_execution_evidence", "checkpoint_overdue", "evidence_coverage_unknown", "active_project_jobs"].includes(value.execution_progress)) return null;
+    if (value.execution_progress !== undefined && !["awaiting_host", "wake_unconsumed", "unconsumed_recovery_exhausted", "consumed_recovery_exhausted", "project_admission_blocked", "attempt_expired", "consumed_attempt_expired", "awaiting_evidence", "no_observed_start", "recent_execution_evidence", "no_recent_execution_evidence", "checkpoint_overdue", "evidence_coverage_unknown", "active_project_jobs"].includes(value.execution_progress)) return null;
     if (value.lifecycle === "active" && value.activity.state === "not_applicable") return null;
     if (value.lifecycle !== "active" && value.activity.state !== "not_applicable") return null;
     if (value.lifecycle === "active" && value.continuity.state === "not_applicable") return null;
@@ -408,6 +408,7 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
       awaiting_host: "Waiting for Host",
       wake_unconsumed: "Wake not consumed · recover Host",
       unconsumed_recovery_exhausted: "Wake recovery paused · inspect Host and resume explicitly",
+      consumed_recovery_exhausted: "Consumed turn recovery paused · reconcile execution before resuming",
       project_admission_blocked: "Project admission blocked · waiting for fence conflict to clear",
       attempt_expired: "Attempt expired · inspect and resume",
       consumed_attempt_expired: "Consumed turn expired · safe takeover blocked",

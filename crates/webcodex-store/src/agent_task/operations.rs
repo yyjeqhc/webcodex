@@ -1270,13 +1270,18 @@ impl Database {
             |row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
         ).optional().map_err(store_error)?;
         let Some((kind,digest,agent,wake_id))=binding else {return Ok(None);};
-        // Recheck the bounded retry budget in this same transaction; a stale
-        // observation can never authorize a fourth consecutive unconsumed
-        // attempt. Manual starts and consumed-turn recovery are unchanged.
-        let budget_exhausted = !allow_consumed
-            && crate::execution_progress::unconsumed_recovery_budget_exhausted(
+        // Recheck the bounded retry budget inside the writer transaction.
+        // A stale observation cannot authorize another automatic replacement.
+        // This only restricts the existing recovery path; manual starts are unchanged.
+        let budget_exhausted = if allow_consumed {
+            crate::execution_progress::consumed_recovery_budget_exhausted(
                 &tx, &observed.task_id, now,
-            ).map_err(store_error)?;
+            )
+        } else {
+            crate::execution_progress::unconsumed_recovery_budget_exhausted(
+                &tx, &observed.task_id, now,
+            )
+        }.map_err(store_error)?;
         // Retire the exact abandoned dispatch even when a View stops acquiring
         // after its read-only projection hides the expired Wake.
         if observed.wake_consumed_at_ms.is_none() {

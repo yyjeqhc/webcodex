@@ -10,7 +10,7 @@ const controllerId = "wc_dagent_controller1234";
 const workerId = "wc_dagent_worker123456";
 const windowKey = "a".repeat(64);
 
-function client(continuityOverrides: Record<string, unknown> = {}): RuntimeV2Client {
+function client(continuityOverrides: Record<string, unknown> = {}, executionProgress?: string): RuntimeV2Client {
   return {
     post: vi.fn(async (path: string) => {
       if (path === "goals") return {
@@ -53,6 +53,7 @@ function client(continuityOverrides: Record<string, unknown> = {}): RuntimeV2Cli
             progress_summary: "Survey and design complete", checkpoint_at_unix_ms: 1_790_000_490_000, controller_agent_id: controllerId, lifecycle: "active", revision: 5, updated_at_unix_ms: 1_790_000_500_000, terminal_at_unix_ms: null, agent_task_count: 1, workflow_session_count: 1,
             activity: { available: true, state: "active", idle_threshold_ms: 300000, observation_lease_ms: 60000, last_seen_at_ms: 1_790_000_499_000, last_meaningful_activity_at_ms: 1_790_000_498_000, quiet_for_ms: 2000, linked_window_count: 1, active_meaningful_request_count: 1, coverage_partial: false },
             continuity: { available: true, state: "ready", production_auto_resume_available: true, wake_state: null, host_delivery: "not_started", fresh_turn: "not_confirmed", last_resume_at_unix_ms: 1_790_000_400_000, ...continuityOverrides },
+            execution_progress: executionProgress,
           },
           projects: [{ id: "agent:special:webcodex", client_id: "special", name: "WebCodex", path: "/root/git/webcodex", connected: true }],
           sessions: [{ session_id: sessionId, title: "Goal implementation Session", lifecycle: "active", mode: "normal", updated_at: 1_790_000_498, running_jobs: 1, project_id: "agent:special:webcodex", project_name: "WebCodex", client_id: "special" }],
@@ -104,6 +105,23 @@ describe("Goal Workbench", () => {
     expect(onOpenAgent).toHaveBeenCalledWith(controllerId);
     fireEvent.click(screen.getByText(/Window aaaaaaaaaa/));
     expect(onOpenWindow).toHaveBeenCalledWith(windowKey);
+  });
+
+  it.each([
+    ["consumed_attempt_expired", "Consumed Attempt expired · handoff unconfirmed"],
+    ["unconsumed_recovery_exhausted", "Wake retry limit reached · owner action required"],
+    ["project_admission_blocked", "Project admission blocked"],
+    ["checkpoint_overdue", "Checkpoint overdue · execution end unconfirmed"],
+    ["active_project_jobs", "Active project jobs · not Attempt-specific"],
+    [undefined, "Execution evidence unavailable"],
+    ["unknown_future_state", "Execution evidence unavailable"],
+  ])("separates execution observation from Goal lifecycle (%s)", async (state, label) => {
+    render(<UiProvider><GoalWorkbench client={client({ production_auto_resume_available: true }, state)}
+      language="en" projects={[]} onOpenSession={vi.fn()}
+      onOpenAgent={vi.fn()} onOpenWindow={vi.fn()} onUnauthorized={vi.fn()} /></UiProvider>);
+    const observation = await screen.findByTestId("goal-execution-observation");
+    expect(observation.textContent).toContain(label);
+    expect(screen.getByText("Goal lifecycle and Host delivery do not prove current execution. Missing evidence does not authorize recovery.")).toBeTruthy();
   });
 
   it("keeps Goal list and detail read-only", async () => {

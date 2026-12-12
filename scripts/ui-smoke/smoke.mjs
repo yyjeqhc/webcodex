@@ -252,13 +252,13 @@ try {
       await desktopNav('extensions');
       assert.equal(await page.getByRole('tab', { name: 'Coding agents' }).getAttribute('aria-selected'), 'true');
       assert.equal(await page.locator('.activity-project-filter').count(), 0);
-      await page.getByRole('button', { name: 'Authorize Runner Capabilities', exact: true }).click();
+      await page.getByRole('button', { name: 'Authorize Runner capabilities', exact: true }).click();
       await page.getByRole('dialog').waitFor();
       assert.equal(await page.evaluate(() => window.__fixtureCalls.some(call => call.cmd === 'authorize_runner_capabilities')), false);
-      await page.getByRole('button', { name: 'Confirm Authorize Runner Capabilities', exact: true }).click();
+      await page.getByRole('button', { name: 'Confirm Runner authorization', exact: true }).click();
       await page.getByRole('dialog').waitFor({ state: 'hidden' });
       assert.equal(await page.evaluate(() => window.__fixtureCalls.some(call => call.cmd === 'ssh_resource_list')), false);
-      await page.getByRole('button', { name: 'Add Coding Agent', exact: true }).click();
+      await page.getByRole('button', { name: 'Add coding agent', exact: true }).click();
       const codingDialog = page.getByRole('dialog');
       await codingDialog.getByLabel('Name', { exact: true }).fill('UI ACP Fixture');
       await codingDialog.getByLabel('Provider ID', { exact: true }).fill('ui-acp-fixture');
@@ -272,8 +272,8 @@ try {
       await page.getByText('Configured · Active', { exact: true }).waitFor();
       await screenshot('desktop-acp-active-1440');
       await page.getByRole('tab', { name: 'SSH resources', exact: true }).click();
-      await page.getByRole('button', { name: 'Add SSH Resource', exact: true }).click();
-      await page.getByRole('dialog').getByLabel('Resource Name', { exact: true }).waitFor();
+      await page.getByRole('button', { name: 'Add SSH resource', exact: true }).click();
+      await page.getByRole('dialog').getByLabel('Resource name', { exact: true }).waitFor();
       await screenshot('desktop-ssh-dialog-1440');
       await page.keyboard.press('Escape');
       await page.getByRole('dialog').waitFor({ state: 'hidden' });

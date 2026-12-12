@@ -21,6 +21,9 @@ describe("Cloudflare connection configuration",()=>{
     api.saveTunnelProfile.mockImplementation(async request=>{saved=structuredClone(request);return {};});
     render(wrap(<ConnectionEditor profile={null} persistentLocal onState={vi.fn()} onClose={vi.fn()} />));
     selectOption(screen.getByRole("combobox", { name: "Connection provider" }), "cloudflare_named");
+    expect(screen.getByText(/Save the planned HTTPS hostname/)).toBeVisible();
+    expect(screen.getByText("Save the connection to prepare the local address.")).toBeVisible();
+    expect(screen.queryByRole("button", {name:"Copy Service URL"})).toBeNull();
     fireEvent.change(screen.getByLabelText("Name"),{target:{value:"Named"}});
     fireEvent.change(screen.getByLabelText("Tunnel ID"),{target:{value:"named-id"}});
     fireEvent.change(screen.getByLabelText("Fixed HTTPS origin"),{target:{value:"https://mcp.example/"}});
@@ -313,6 +316,24 @@ describe("Cloudflare private native controls and OAuth handoff",()=>{
     expect(apply).toHaveBeenCalledOnce();
     expect(screen.getByRole("button", {name:"Stop"})).toBeEnabled();
     expect(screen.queryByRole("button", {name:"Open Gemini"})).toBeNull();
+  });
+
+  it("shows only the configured Service URL while status is unavailable", async () => {
+    const named = {...gemini, provider:{kind:"cloudflare_named" as const, public_origin:"https://current.example", tunnel_id:"named"}};
+    api.cloudflareConnection.mockRejectedValue(new Error("offline"));
+    render(wrap(<CloudflareConnectionCard profile={named} ingressPort={38761} canStart busy={false} onEdit={vi.fn()} onDelete={vi.fn()} />));
+    expect(await screen.findByText("http://127.0.0.1:38761")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", {name:"Copy Service URL"}));
+    expect(clipboard.writeText).toHaveBeenCalledWith("http://127.0.0.1:38761");
+    expect(screen.queryByText("https://current.example/mcp")).toBeNull();
+  });
+
+  it("does not imply authorization or ask the user to reconnect after a successful call", async () => {
+    api.cloudflareConnection.mockResolvedValue({...status, registration_available:true, observed_tool_call:true, observed_authorization:false});
+    render(card(gemini));
+    expect(await screen.findByText("Successful MCP tool call observed on this run")).toBeVisible();
+    expect(screen.queryByText("Waiting for an authorized request")).toBeNull();
+    expect(screen.queryByText("OAuth authorization observed")).toBeNull();
   });
 
   it("restores a Named connection and its independent observations on reopening without launching anything", async () => {

@@ -256,7 +256,9 @@ fn persistent_display_preserves_completed_connections_and_clears_only_the_recove
                 (first.clone(), Ok(ready(&first))),
                 (last.clone(), outcome),
             ]),
+            Some(39415),
         );
+        assert_eq!(view.cloudflare_ingress_port, Some(39415));
         assert!(!view.config_error);
         assert!(view.profiles[0].runtime.ready);
         assert_eq!(view.profiles[1].runtime.ready, !stalled);

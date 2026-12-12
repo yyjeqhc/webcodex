@@ -538,7 +538,7 @@ describe("Diagnostics are explicit and secret-free", () => {
   });
 });
 
-it("keeps the six localized navigation labels and task-based Settings categories", async () => {
+it("keeps the seven localized navigation labels and task-based Settings categories", async () => {
   localStorage.setItem("webcodex.desktop.locale", "zh-CN");
   render(wrap(<><Sidebar navigation="settings" setNavigation={vi.fn()} state={state} /><SettingsPanel state={state} onState={vi.fn()} onChangeSetup={vi.fn()} /></>));
   for (const label of ["首页", "项目", "活动", "连接", "扩展", "设置"]) expect(screen.getByRole("button", { name: label })).toBeInTheDocument();
@@ -556,7 +556,7 @@ it("keeps the six localized navigation labels and task-based Settings categories
   expect(diagnosticsPanel).not.toHaveAttribute("role", "region");
   expect(screen.queryByRole("checkbox", { name: "登录时启动 WebCodex" })).not.toBeInTheDocument();
   expect(await screen.findByRole("combobox", { name: "工具请求追踪" })).toBeInTheDocument();
-  expect(screen.getByRole("button", { name: "Runtime Console" })).toHaveAttribute("aria-keyshortcuts", "Control+7 Meta+7");
+  expect(screen.getByRole("button", { name: "运行控制台" })).toHaveAttribute("aria-keyshortcuts", "Control+7 Meta+7");
   expect(screen.getByRole("button", { name: "复制诊断报告" })).toBeInTheDocument();
 
   const runtimeTab = screen.getByRole("tab", { name: "Runtime 与服务" });

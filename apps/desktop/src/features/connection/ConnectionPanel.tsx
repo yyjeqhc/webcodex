@@ -199,14 +199,14 @@ export function ConnectionPanel({ state, onState, onSettings, initialClient, cha
       <header className="workspace-section-heading">
         <div>
           <h2 id="chatgpt-heading" tabIndex={-1}>{c("connectChatgpt")}</h2>
-          <p className="field-help">{c("chatgptSectionHelp")}</p>
+          {!openaiProfiles.length && <p className="field-help">{c("chatgptSectionHelp")}</p>}
         </div>
         {canManageConnections && !profiles.config_error && <button type="button" className={openaiProfiles.length ? "secondary-button" : "primary-button"} disabled={disabled} onClick={() => { setSaved(false); setEditor({ profile: null, chatgptPreset: true }); }}>{c("connectChatgpt")}</button>}
       </header>
       {local && !state.readiness.runtime_ready && !serverStartRequired && !serverRestartRequired && openaiProfiles.length > 0 &&
         <div className="shell-actions"><p>{c("localRuntimeNeeded")}</p>
           <button type="button" className="secondary-button" disabled={disabled} onClick={() => void desktopApi.resumeSavedRuntime().then(onState).catch(value => setFailed(normalizeDesktopError(value)))}>{p("start")} WebCodex</button></div>}
-      {openaiProfiles.some(profile => profile.ready) && <p className="field-help">{c("chatgptNextStep")}</p>}
+      {openaiProfiles.some(profile => profile.ready) && !state.chatgpt_activity?.observed && <p className="field-help">{c("chatgptNextStep")}</p>}
       {state.project?.runtime_project_id && (openaiProfiles.length > 0 || state.chatgpt_activity?.observed) && <ChatgptObservation state={state} queryStatus={chatgptActivityQueryStatus} />}
       <div className="connection-list">{openaiProfiles.map(profile => <ConnectionCard key={profile.id} profile={profile} canStart={local && state.readiness.runtime_ready} busy={disabled || !canManageConnections} pendingAction={busyId === profile.id ? tunnelAction : null} copied={copiedId === profile.id}
         onAction={action => void run(profile.id, action)} onSettings={onSettings}
@@ -217,13 +217,16 @@ export function ConnectionPanel({ state, onState, onSettings, initialClient, cha
     {state.topology?.experience === "quick_share" && state.quick_share && <button className="secondary-button" disabled={disabled} onClick={() => { void desktopApi.stopQuickShare().then(onState).catch(value => setFailed(normalizeDesktopError(value))); }}>{p("stop")} Quick Share</button>}
     <details className="connection-details" onToggle={event => setShowReadGuide(event.currentTarget.open)}>
       <summary>{t("completion.chatgptGuide")}</summary>
-      {showReadGuide && <FirstReadGuide state={state} />}
+      {showReadGuide && <>
+        {state.chatgpt_activity?.observed && openaiProfiles.some(profile => profile.ready) && <p>{c("chatgptNextStep")}</p>}
+        <FirstReadGuide state={state} />
+      </>}
     </details>
     <details className="connection-details"><summary>{t("first.advanced")}</summary>
     <div className="connection-context"><span>{presentation.connectionText}</span><div className="connection-route"><span>{c("networkRoute")}</span><strong>{route}</strong></div><button type="button" className="text-button" onClick={() => onSettings("network")}>{c("proxySettings")}</button></div>
       <button type="button" className="secondary-button" disabled={disabled || profiles.config_error || !canManageConnections} onClick={() => { setSaved(false); setEditor({ profile: null }); }}>{c("addConnection")}</button>
     </details>
-    {editor && (!editor.profile || profiles.profiles.some(item => item.id === editor.profile?.id && item.revision === editor.profile.revision && item.configuration_id === editor.profile.configuration_id)) && <ConnectionEditor environmentId={environmentId} profile={editor.profile} geminiNamed={editor.geminiNamed} chatgptPreset={editor.chatgptPreset} initialAutostart={!editor.geminiNamed || !cloudflareProfiles.some(item => item.autostart)} persistentLocal={persistentLocal} onSetup={() => requestAnimationFrame(() => document.getElementById("gemini-heading")?.focus())} onState={next => { onState(next); setSaved(true); }} onClose={() => setEditor(null)} />}
+    {editor && (!editor.profile || profiles.profiles.some(item => item.id === editor.profile?.id && item.revision === editor.profile.revision && item.configuration_id === editor.profile.configuration_id)) && <ConnectionEditor ingressPort={persistentLocal ? state.connections?.cloudflare_ingress_port : undefined} environmentId={environmentId} profile={editor.profile} geminiNamed={editor.geminiNamed} chatgptPreset={editor.chatgptPreset} initialAutostart={!editor.geminiNamed || !cloudflareProfiles.some(item => item.autostart)} persistentLocal={persistentLocal} onSetup={() => requestAnimationFrame(() => document.getElementById("gemini-heading")?.focus())} onState={next => { onState(next); setSaved(true); }} onClose={() => setEditor(null)} />}
     {deleting && <WorkspaceDialog title={c("delete") + " " + deleting.name} onClose={() => setDeleting(null)} busy={busyId !== null}>
       <p>{deleting.host_mode === "embedded" ? c("deleteServerOwnedHelp") : c("deleteConnectionHelp")}</p>
       {failed && <DesktopErrorAlert error={failed} disabled={disabled} actions={{ onOpenDiagnostics: diagnostics }} />}

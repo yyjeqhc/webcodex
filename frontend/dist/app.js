@@ -11642,6 +11642,7 @@ var B1 = "webcodex.runtime.language.v1", Sn = {
   "Configuration is unavailable from this server version.": "此服务器版本未提供配置信息。",
   "Request tracing": "请求跟踪",
   seconds: "秒",
+  "Loopback file import": "回环连接附件导入",
   "Shared key authentication": "共享密钥认证",
   "Anonymous access": "匿名访问",
   "OAuth2 authentication": "OAuth2 认证",
@@ -29671,6 +29672,7 @@ function SD({ client: n, language: a, onSelectWindow: o, title: l = "Find calls 
   });
 }
 var bx = {
+  loopback_file_import_enabled: "Loopback file import",
   shared_key_enabled: "Shared key authentication",
   anonymous_enabled: "Anonymous access",
   oauth2_enabled: "OAuth2 authentication",
@@ -29927,12 +29929,15 @@ function jD({ client: n, language: a, overview: o, overviewAvailability: l, onRe
                 children: [
                   /* @__PURE__ */ (0, r.jsx)("h3", { children: g("Authentication") }),
                   /* @__PURE__ */ (0, r.jsx)("p", { children: g("Sign-in methods accepted by this server.") }),
-                  /* @__PURE__ */ (0, r.jsx)("dl", { children: Object.entries(o.effective_config.auth).map(([E, R]) => /* @__PURE__ */ (0, r.jsxs)("div", { children: [/* @__PURE__ */ (0, r.jsx)("dt", {
+                  /* @__PURE__ */ (0, r.jsx)("dl", { children: Object.entries({
+                    loopback_file_import_enabled: null,
+                    ...o.effective_config.auth
+                  }).map(([E, R]) => /* @__PURE__ */ (0, r.jsxs)("div", { children: [/* @__PURE__ */ (0, r.jsx)("dt", {
                     title: "auth." + E,
                     children: g(bx[E] || E)
                   }), /* @__PURE__ */ (0, r.jsx)("dd", { children: /* @__PURE__ */ (0, r.jsx)("span", {
                     className: "quiet-pill",
-                    children: g(R ? "Enabled" : "Disabled")
+                    children: g(R == null ? "unknown" : R ? "Enabled" : "Disabled")
                   }) })] }, E)) })
                 ]
               }), /* @__PURE__ */ (0, r.jsxs)("section", {

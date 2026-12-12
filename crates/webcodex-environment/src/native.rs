@@ -1420,18 +1420,16 @@ impl EnvironmentBackend for NativeEnvironment {
                 if !path.exists() {
                     return Ok(Missing);
                 }
-                let content = read_secret(&path)?;
-                let expected = match &record.request.mode {
-                    EnvironmentMode::Create { listen } => listen.as_str(),
-                    _ => return Ok(Unknown),
-                };
-                if env_value(content.expose(), "WEBCODEX_ADDR").as_deref() != Some(expected) {
+                if !record.request.local_server() {
+                    return Ok(Unknown);
+                }
+                bootstrap_token(store)?;
+                if !backfill_server_defaults(store, record)? {
                     return Err(diagnostic(
                         "server_binding_conflict",
                         "The existing Server configuration has another listen address",
                     ));
                 }
-                bootstrap_token(store)?;
                 Ok(Complete)
             }
             UserAuthentication => {
@@ -1683,7 +1681,13 @@ impl EnvironmentBackend for NativeEnvironment {
                         ))
                     }
                 };
-                let content = format!("WEBCODEX_ADDR={listen}\nWEBCODEX_DATA={}\nWEBCODEX_TOKEN={}\nWEBCODEX_SHARED_KEY_ENABLED=true\n", directory.join("data").display(), generate_token("wc_boot_"));
+                let mut content = format!("WEBCODEX_ADDR={listen}\nWEBCODEX_DATA={}\nWEBCODEX_TOKEN={}\nWEBCODEX_SHARED_KEY_ENABLED=true\n", directory.join("data").display(), generate_token("wc_boot_"));
+                if loopback_listen(listen) {
+                    content.push_str(
+                        &webcodex_core::server_environment::managed_loopback_file_import_setting(),
+                    );
+                    content.push('\n');
+                }
                 atomic_private_write(&directory.join("webcodex.env"), content.as_bytes())
             }
             ServerReachability => self.wait_reachable(record).await,
@@ -2559,6 +2563,46 @@ pub(crate) fn bootstrap_token(store: &EnvironmentStore) -> SetupResultValue<Secr
         )
     })
 }
+fn loopback_listen(listen: &str) -> bool {
+    listen
+        .parse::<std::net::SocketAddr>()
+        .is_ok_and(|addr| addr.ip().is_loopback())
+}
+
+/// Backfill only the local Server whose saved binding still matches. Setup
+/// requires a match; package upgrades leave other configurations as found.
+/// Both callers hold the Environment fence.
+pub(crate) fn backfill_server_defaults(
+    store: &EnvironmentStore,
+    record: &EnvironmentRecord,
+) -> SetupResultValue<bool> {
+    use webcodex_core::server_environment::{
+        needs_managed_loopback_default, parse_env_file_line, MANAGED_LOOPBACK, SERVER_DEFAULTS,
+    };
+    let EnvironmentMode::Create { listen } = &record.request.mode else {
+        return Ok(false);
+    };
+    let path = store.root().join("server/webcodex.env");
+    let bytes = read_private(&path)?;
+    let content = std::str::from_utf8(&bytes).map_err(|_| SetupDiagnostic::io())?;
+    let mut bindings = content
+        .lines()
+        .filter_map(parse_env_file_line)
+        .flatten()
+        .filter(|(key, _)| key == "WEBCODEX_ADDR");
+    if bindings.next().is_none_or(|(_, value)| &value != listen) || bindings.next().is_some() {
+        return Ok(false);
+    }
+    if loopback_listen(listen) && needs_managed_loopback_default(content) {
+        crate::storage::append_private_env_line(
+            &path,
+            &bytes,
+            &format!("{SERVER_DEFAULTS}={MANAGED_LOOPBACK}"),
+        )?;
+    }
+    Ok(true)
+}
+
 pub(crate) fn env_value(content: &str, key: &str) -> Option<String> {
     content
         .lines()

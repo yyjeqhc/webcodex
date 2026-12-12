@@ -432,8 +432,12 @@ async fn server_and_runner_overviews_stay_within_caller_authorization_and_safe_p
     assert!(overview_view.effective_config["auth"]
         .as_object()
         .unwrap()
-        .values()
-        .all(Value::is_boolean));
+        .iter()
+        .all(|(key, value)| if key == "loopback_file_import_enabled" {
+            value.is_null() || value.is_boolean()
+        } else {
+            value.is_boolean()
+        }));
     assert_eq!(
         overview_view.effective_config["mcp_tool_exposure"]["oauth_client_overrides"],
         0,

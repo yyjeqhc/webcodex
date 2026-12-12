@@ -634,7 +634,7 @@ fn mcp_file_import_trust_decision_reports_exact_failure_stage() {
     );
     assert_eq!(
         bootstrap_flag_disabled.reason,
-        HostFileImportTrustReason::NotOAuthToken
+        HostFileImportTrustReason::LoopbackFileImportDisabled
     );
     assert_eq!(
         bootstrap_flag_disabled.trust,
@@ -794,6 +794,92 @@ fn mcp_file_import_trust_decision_reports_exact_failure_stage() {
     assert_eq!(trusted.active_client_registration_found, Some(true));
 }
 
+// Inspect the request's actual Action Audit row, through the same read-time
+// privacy filter as the operator endpoint. Each fixture has a private database.
+fn import_audit(db: &crate::Database) -> Value {
+    let sessions = db.list_action_sessions(None, 2).unwrap();
+    assert_eq!(sessions.len(), 1);
+    let events = db.list_action_events(&sessions[0].session_id, 2).unwrap();
+    let event = events
+        .iter()
+        .find(|event| event.operation.as_deref() == Some("import_host_files"))
+        .unwrap();
+    let summary: Value = serde_json::from_str(&event.summary_json).unwrap();
+    crate::action_audit_sessions::sanitize_value_for_read(&summary)["host_file_import"].clone()
+}
+
+#[test]
+fn mcp_file_import_audit_distinguishes_source_denial_and_unbound_strings() {
+    run_mcp_import_in_large_stack_test_thread(|| async {
+        let _lock = lock_mcp_import_test().await;
+        let _network = McpImportNetworkOverride::without_download();
+        for unbound in [false, true] {
+            let (_tmp, db) = test_db();
+            let root = tempfile::tempdir().unwrap();
+            let (runtime, _) = mcp_import_runtime(root.path(), None).await;
+            let mut config = (*test_config(Some("audit-fixture"))).clone();
+            config.oauth2.trust_loopback_api_token_mcp_file_import = unbound;
+            let router = build_test_router(Arc::new(config), db.clone(), runtime).push(
+                Router::with_path("api/audit/session")
+                    .hoop(crate::AuthMiddleware)
+                    .post(crate::audit_http::audit_session),
+            );
+            let service = Service::new(router);
+            let refs = if unbound {
+                json!(["private-selection-canary"])
+            } else {
+                json!([{"download_url":"https://example.invalid/private-url-canary","file_id":"private-selection-canary"}])
+            };
+            let (status, body, _) = oauth_mcp_request(&service, "audit-fixture", "tools/call", json!({
+                "name":"import_host_files", "arguments":{"project":"agent:importer:demo", "openaiFileIdRefs":refs}
+            })).await;
+            if unbound {
+                assert_eq!(status, StatusCode::BAD_REQUEST);
+            } else {
+                assert_eq!(status, StatusCode::OK);
+                assert_eq!(
+                    body["result"]["structuredContent"]["error"],
+                    "import_host_files requires trusted MCP host-file provenance"
+                );
+            }
+            assert_eq!(
+                crate::tool_runtime::conversation_import::import_test_dns_resolution_count(),
+                0
+            );
+            let sessions = db.list_action_sessions(None, 2).unwrap();
+            let request = json!({"session_id":sessions[0].session_id, "events_limit":1});
+            let url = "http://localhost/api/audit/session";
+            let denied = TestClient::post(url).json(&request).send(&service).await;
+            assert_eq!(effective_status(&denied), StatusCode::UNAUTHORIZED);
+            let mut resp = TestClient::post(url)
+                .bearer_auth("audit-fixture")
+                .json(&request)
+                .send(&service)
+                .await;
+            assert_eq!(effective_status(&resp), StatusCode::OK);
+            let audit = resp.take_json::<Value>().await.unwrap();
+            let event = &audit["events"][0];
+            assert_eq!(event["operation"], "import_host_files");
+            assert_eq!(
+                event["summary"]["host_file_import"],
+                json!({
+                    "reason": if unbound {"trusted_loopback_bootstrap"} else {"loopback_file_import_disabled"},
+                    "trusted": unbound, "auth_kind":"bootstrap", "credential_kind":"unknown",
+                    "received_refs": if unbound {"strings"} else {"file_objects"}
+                })
+            );
+            for canary in [
+                "private-selection-canary",
+                "private-url-canary",
+                "audit-fixture",
+            ] {
+                assert!(!audit.to_string().contains(canary));
+                assert!(!body.to_string().contains(canary));
+            }
+        }
+    });
+}
+
 #[test]
 fn adaptive_gateway_file_import_preserves_target_aware_host_trust() {
     run_mcp_import_in_large_stack_test_thread(
@@ -803,6 +889,12 @@ fn adaptive_gateway_file_import_preserves_target_aware_host_trust() {
 
 async fn adaptive_gateway_file_import_preserves_target_aware_host_trust_impl() {
     let _lock = lock_mcp_import_test().await;
+    for target in ["import_host_files", "  import_host_files\t"] {
+        check_gateway_import_trust(target).await;
+    }
+}
+
+async fn check_gateway_import_trust(target: &str) {
     let (_db_tmp, db) = test_db();
     let user = seed_user(&db, "alice");
     let client =
@@ -812,7 +904,7 @@ async fn adaptive_gateway_file_import_preserves_target_aware_host_trust_impl() {
     let (runtime, _registry) = mcp_import_runtime_inner(project_tmp.path(), Some("alice")).await;
     let service = Service::new(build_test_router(
         mcp_import_config(&[client.client_id.as_str()]),
-        db,
+        db.clone(),
         runtime,
     ));
 
@@ -820,23 +912,20 @@ async fn adaptive_gateway_file_import_preserves_target_aware_host_trust_impl() {
         &service,
         &token,
         "tools/call",
-        mcp_2026_params(json!({
-            "name": crate::mcp::tools::ADAPTIVE_RUNTIME_GATEWAY_TOOL_NAME,
-            "arguments": {
-                "tool": "import_host_files",
-                "arguments": {
-                    "project": "agent:importer:demo",
-                    "openaiFileIdRefs": []
-                }
-            }
-        })),
+        mcp_2026_params(adaptive_runtime_gateway_params(
+            target,
+            json!({"project": "agent:importer:demo", "openaiFileIdRefs": []}),
+        )),
     )
     .await;
 
-    let decision = take_last_mcp_host_file_import_trust_decision()
-        .expect("gateway target must be recognized before host-file trust selection");
-    assert_eq!(decision.reason, HostFileImportTrustReason::Trusted);
-    assert_eq!(decision.trust, HostFileImportTrust::TrustedMcpHostFile);
+    assert_eq!(
+        import_audit(&db),
+        json!({
+            "reason": "trusted", "trusted": true, "auth_kind": "oauth2",
+            "credential_kind": "oauth2", "received_refs": "malformed"
+        })
+    );
     assert_eq!(status, StatusCode::OK, "body: {body:?}");
     assert_eq!(body["result"]["structuredContent"]["success"], false);
     assert!(body["result"]["structuredContent"]["error"]
@@ -902,7 +991,7 @@ async fn oauth_mcp_file_import_startup_env_stateless_2026_crosses_provenance_gat
 
     let project_tmp = tempfile::tempdir().unwrap();
     let (runtime, registry) = mcp_import_runtime(project_tmp.path(), Some("alice")).await;
-    let service = Service::new(build_test_router(config, db, runtime));
+    let service = Service::new(build_test_router(config, db.clone(), runtime));
     let agent = tokio::spawn(complete_mcp_import_save(registry, pptx.clone()));
     let temporary_url = "https://download.example/temporary-secret-token/stateless-import.pptx";
     let forged_provenance_error = crate::tool_runtime::ToolCall::from_tool_name(
@@ -947,11 +1036,13 @@ async fn oauth_mcp_file_import_startup_env_stateless_2026_crosses_provenance_gat
     )
     .await;
     // Stage C: observe the exact mcp_post trust decision after AuthMiddleware.
-    let mcp_decision = take_last_mcp_host_file_import_trust_decision()
-        .expect("mcp_post must evaluate host-file trust for the import tool");
-    assert_eq!(mcp_decision.reason, HostFileImportTrustReason::Trusted);
-    assert_eq!(mcp_decision.trust, HostFileImportTrust::TrustedMcpHostFile);
-
+    assert_eq!(
+        import_audit(&db),
+        json!({
+            "reason": "trusted", "trusted": true, "auth_kind": "oauth2",
+            "credential_kind": "oauth2", "received_refs": "file_objects"
+        })
+    );
     // Stages D-E: the kernel injects the internal provenance bit after JSON
     // deserialization and dispatch crosses the pre-network provenance gate to
     // SaveProjectArtifact.
@@ -976,13 +1067,13 @@ async fn oauth_mcp_file_import_startup_env_stateless_2026_crosses_provenance_gat
 }
 
 #[test]
-fn loopback_api_token_mcp_file_import_saves_pptx_when_explicitly_enabled() {
+fn managed_loopback_api_token_mcp_file_import_saves_pptx() {
     run_mcp_import_in_large_stack_test_thread(
-        loopback_api_token_mcp_file_import_saves_pptx_when_explicitly_enabled_impl,
+        managed_loopback_api_token_mcp_file_import_saves_pptx_impl,
     );
 }
 
-async fn loopback_api_token_mcp_file_import_saves_pptx_when_explicitly_enabled_impl() {
+async fn managed_loopback_api_token_mcp_file_import_saves_pptx_impl() {
     use sha2::{Digest, Sha256};
 
     let _lock = lock_mcp_import_test().await;
@@ -1004,9 +1095,8 @@ async fn loopback_api_token_mcp_file_import_saves_pptx_when_explicitly_enabled_i
     let token = seed_mcp_import_pat(&db, &user);
     let project_tmp = tempfile::tempdir().unwrap();
     let (runtime, registry) = mcp_import_runtime(project_tmp.path(), Some("alice")).await;
-    let mut config = (*test_config(Some("secret"))).clone();
-    config.oauth2.trust_loopback_api_token_mcp_file_import = true;
-    let service = Service::new(build_test_router(Arc::new(config), db, runtime));
+    let config = generated_loopback_import_config(project_tmp.path(), true).await;
+    let service = Service::new(build_test_router(config, db.clone(), runtime));
     let agent = tokio::spawn(complete_mcp_import_save(registry, pptx.clone()));
     let temporary_url =
         "https://files.oaiusercontent.com/temporary-secret-token/loopback-import.pptx";
@@ -1033,15 +1123,12 @@ async fn loopback_api_token_mcp_file_import_saves_pptx_when_explicitly_enabled_i
     )
     .await;
 
-    let decision = take_last_mcp_host_file_import_trust_decision()
-        .expect("MCP import must evaluate host-file trust");
     assert_eq!(
-        decision.reason,
-        HostFileImportTrustReason::TrustedLoopbackApiToken
-    );
-    assert_eq!(
-        decision.trust,
-        HostFileImportTrust::LoopbackTrustedMcpHostFile
+        import_audit(&db),
+        json!({
+            "reason": "trusted_loopback_api_token", "trusted": true, "auth_kind": "api_token",
+            "credential_kind": "user", "received_refs": "file_objects"
+        })
     );
     tokio::time::timeout(std::time::Duration::from_secs(5), agent)
         .await
@@ -1063,14 +1150,116 @@ async fn loopback_api_token_mcp_file_import_saves_pptx_when_explicitly_enabled_i
     assert!(!serialized.contains("file_loopback_host_rewritten"));
 }
 
+// Generate the private env file using the production Environment setup step,
+// then run the same startup parser and process-over-file precedence as Server.
+async fn generated_loopback_import_config(
+    root: &std::path::Path,
+    upgrade: bool,
+) -> Arc<crate::Config> {
+    use webcodex_environment::{
+        EnvironmentBackend, EnvironmentMode, EnvironmentRecord, EnvironmentStore,
+        NativeEnvironment, RuntimeBinaries, SetupRequest, SetupSecrets, SetupStep,
+    };
+    // macOS may expose the temporary root through a symlink.
+    #[cfg(target_os = "macos")]
+    let root = root.canonicalize().unwrap();
+    let store = EnvironmentStore::open(root.join("environment")).unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let mut record = EnvironmentRecord {
+        schema_version: webcodex_environment::ENVIRONMENT_SCHEMA,
+        environment_id: "fixture".into(),
+        configured: false,
+        username: None,
+        runner_client_id: None,
+        projects: vec![],
+        request: SetupRequest {
+            service_scope: webcodex_environment::service::ServiceScope::User,
+            mode: EnvironmentMode::Create {
+                listen: "127.0.0.1:18880".into(),
+            },
+            server_url: "http://127.0.0.1:18880".into(),
+            project: None,
+            runner: None,
+            runner_display_name: None,
+            account: webcodex_environment::current_account().unwrap(),
+            binaries: RuntimeBinaries {
+                cli: exe.clone(),
+                runner: exe.clone(),
+                server: exe,
+            },
+        },
+    };
+    NativeEnvironment::new()
+        .unwrap()
+        .apply(
+            &store,
+            &mut record,
+            SetupStep::ServerConfiguration,
+            &SetupSecrets::default(),
+        )
+        .await
+        .unwrap();
+    let file = store.root().join("server/webcodex.env");
+    if upgrade {
+        let generated = std::fs::read_to_string(&file).unwrap();
+        let previous: String = generated
+            .lines()
+            .filter(|line| !line.starts_with("WEBCODEX_MCP_TRUST_LOOPBACK_API_TOKEN_FILE_IMPORT="))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        std::fs::write(&file, previous).unwrap();
+        NativeEnvironment::new()
+            .unwrap()
+            .reconcile(&store, &mut record, SetupStep::ServerConfiguration)
+            .await
+            .unwrap();
+    }
+    let mut env = crate::test_support::TestEnvGuard::new();
+    for (key, _) in std::fs::read_to_string(&file)
+        .unwrap()
+        .lines()
+        .filter_map(crate::config::parse_env_file_line)
+        .map(Result::unwrap)
+    {
+        env.remove(&key);
+    }
+    env.remove("WEBCODEX_MCP_TRUST_LOOPBACK_API_TOKEN_FILE_IMPORT");
+    env.remove("WEBCODEX_SERVER_DEFAULTS");
+    env.set("WEBCODEX_ENV_FILE", file);
+    crate::config::load_startup_env_files().unwrap();
+    let config = crate::Config::from_env().unwrap();
+    let info = crate::tool_runtime::RuntimeInfo::from_config_with_quic_config(
+        &config,
+        &Default::default(),
+    );
+    let runtime = ToolRuntime::new(Default::default(), Arc::new(info));
+    assert_eq!(
+        runtime.effective_config_status()["auth"]["loopback_file_import_enabled"],
+        true
+    );
+    for explicit in ["false", "", "invalid"] {
+        env.set(
+            "WEBCODEX_MCP_TRUST_LOOPBACK_API_TOKEN_FILE_IMPORT",
+            explicit,
+        );
+        assert!(
+            !crate::Config::from_env()
+                .unwrap()
+                .oauth2
+                .trust_loopback_api_token_mcp_file_import
+        );
+    }
+    Arc::new(config)
+}
+
 #[test]
-fn loopback_bootstrap_mcp_file_import_saves_pptx_when_explicitly_enabled() {
+fn managed_loopback_bootstrap_mcp_file_import_saves_pptx() {
     run_mcp_import_in_large_stack_test_thread(
-        loopback_bootstrap_mcp_file_import_saves_pptx_when_explicitly_enabled_impl,
+        managed_loopback_bootstrap_mcp_file_import_saves_pptx_impl,
     );
 }
 
-async fn loopback_bootstrap_mcp_file_import_saves_pptx_when_explicitly_enabled_impl() {
+async fn managed_loopback_bootstrap_mcp_file_import_saves_pptx_impl() {
     use sha2::{Digest, Sha256};
 
     let _lock = lock_mcp_import_test().await;
@@ -1087,15 +1276,14 @@ async fn loopback_bootstrap_mcp_file_import_saves_pptx_when_explicitly_enabled_i
     let (_db_tmp, db) = test_db();
     let project_tmp = tempfile::tempdir().unwrap();
     let (runtime, registry) = mcp_import_runtime(project_tmp.path(), None).await;
-    let mut config = (*test_config(Some("secret"))).clone();
-    config.oauth2.trust_loopback_api_token_mcp_file_import = true;
-    let service = Service::new(build_test_router(Arc::new(config), db, runtime));
+    let config = generated_loopback_import_config(project_tmp.path(), false).await;
+    let service = Service::new(build_test_router(config.clone(), db.clone(), runtime));
     let agent = tokio::spawn(complete_mcp_import_save(registry, pptx.clone()));
     let temporary_url = "https://download.example/temporary-secret-token/bootstrap-import.pptx";
 
     let (status, body, _) = oauth_mcp_request(
         &service,
-        "secret",
+        config.token.as_deref().unwrap(),
         "tools/call",
         json!({
             "name": "import_host_files",
@@ -1115,15 +1303,12 @@ async fn loopback_bootstrap_mcp_file_import_saves_pptx_when_explicitly_enabled_i
     )
     .await;
 
-    let decision = take_last_mcp_host_file_import_trust_decision()
-        .expect("MCP import must evaluate bootstrap host-file trust after authentication");
     assert_eq!(
-        decision.reason,
-        HostFileImportTrustReason::TrustedLoopbackBootstrap
-    );
-    assert_eq!(
-        decision.trust,
-        HostFileImportTrust::LoopbackTrustedMcpHostFile
+        import_audit(&db),
+        json!({
+            "reason": "trusted_loopback_bootstrap", "trusted": true, "auth_kind": "bootstrap",
+            "credential_kind": "unknown", "received_refs": "file_objects"
+        })
     );
     tokio::time::timeout(std::time::Duration::from_secs(5), agent)
         .await
@@ -1180,7 +1365,7 @@ async fn oauth_mcp_file_import_unallowlisted_active_client_saves_openai_host_fil
     let unrelated_trusted_id = crate::auth::generate_oauth_client_id();
     let service = Service::new(build_test_router(
         mcp_import_config(&[unrelated_trusted_id.as_str()]),
-        db,
+        db.clone(),
         runtime,
     ));
     let agent = tokio::spawn(complete_mcp_import_save(registry, bytes.clone()));
@@ -1208,15 +1393,12 @@ async fn oauth_mcp_file_import_unallowlisted_active_client_saves_openai_host_fil
     )
     .await;
 
-    let decision = take_last_mcp_host_file_import_trust_decision()
-        .expect("MCP import must evaluate host-file trust");
     assert_eq!(
-        decision.reason,
-        HostFileImportTrustReason::AuthenticatedOAuthOpenAiHostOnly
-    );
-    assert_eq!(
-        decision.trust,
-        HostFileImportTrust::AuthenticatedMcpOpenAiHostFile
+        import_audit(&db),
+        json!({
+            "reason": "authenticated_oauth_openai_host_only", "trusted": true, "auth_kind": "oauth2",
+            "credential_kind": "oauth2", "received_refs": "file_objects"
+        })
     );
     tokio::time::timeout(std::time::Duration::from_secs(5), agent)
         .await

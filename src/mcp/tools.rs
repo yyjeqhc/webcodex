@@ -217,6 +217,14 @@ pub(super) fn mcp_suggested_tool_call_route(
     crate::model_surface::suggested_tool_call_route(target, operator_extension_admitted)
 }
 
+// Resolve the same target for request policy, file provenance, audit and dispatch.
+fn adaptive_runtime_gateway_target(value: &Value) -> Option<&str> {
+    value
+        .as_str()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+}
+
 fn unwrap_adaptive_runtime_gateway_arguments(arguments: Value) -> Result<(String, Value), String> {
     let mut outer = arguments
         .as_object()
@@ -224,8 +232,9 @@ fn unwrap_adaptive_runtime_gateway_arguments(arguments: Value) -> Result<(String
         .ok_or_else(|| "adaptive runtime gateway arguments must be an object".to_string())?;
     let target = outer
         .remove("tool")
-        .and_then(|value| value.as_str().map(str::trim).map(str::to_string))
-        .filter(|value| !value.is_empty())
+        .as_ref()
+        .and_then(adaptive_runtime_gateway_target)
+        .map(str::to_owned)
         .ok_or_else(|| {
             "adaptive runtime gateway field 'tool' must be a non-empty string".to_string()
         })?;
@@ -272,21 +281,27 @@ pub(super) struct McpToolCallParams {
 pub(super) fn tool_name_from_params(params: &Value) -> Option<String> {
     let name = params.get("name").and_then(Value::as_str)?;
     if name == ADAPTIVE_RUNTIME_GATEWAY_TOOL_NAME {
-        return params["arguments"]["tool"]
-            .as_str()
-            .map(str::to_string)
-            .or_else(|| Some(name.to_string()));
+        return Some(
+            adaptive_runtime_gateway_target(&params["arguments"]["tool"])
+                .unwrap_or(name)
+                .to_owned(),
+        );
     }
     Some(name.to_string())
 }
 
 pub(super) fn project_from_tool_call_params(params: &Value) -> Option<String> {
-    if params.get("name").and_then(Value::as_str) == Some(ADAPTIVE_RUNTIME_GATEWAY_TOOL_NAME) {
-        return params["arguments"]["arguments"]["project"]
-            .as_str()
-            .map(str::to_string);
+    tool_arguments_from_params(params)["project"]
+        .as_str()
+        .map(str::to_string)
+}
+
+fn tool_arguments_from_params(params: &Value) -> &Value {
+    if params["name"] == ADAPTIVE_RUNTIME_GATEWAY_TOOL_NAME {
+        &params["arguments"]["arguments"]
+    } else {
+        &params["arguments"]
     }
-    params["arguments"]["project"].as_str().map(str::to_string)
 }
 
 /// Test helper for legacy/non-stateless tools/list rendering. Production uses
@@ -1770,6 +1785,7 @@ pub(super) enum HostFileImportTrustReason {
     Trusted,
     TrustedLoopbackApiToken,
     TrustedLoopbackBootstrap,
+    LoopbackFileImportDisabled,
     LoopbackApiTokenTrustRequiresLoopback,
     LoopbackBootstrapTrustRequiresLoopback,
     MissingConfig,
@@ -1790,6 +1806,7 @@ impl HostFileImportTrustReason {
             Self::Trusted => "trusted",
             Self::TrustedLoopbackApiToken => "trusted_loopback_api_token",
             Self::TrustedLoopbackBootstrap => "trusted_loopback_bootstrap",
+            Self::LoopbackFileImportDisabled => "loopback_file_import_disabled",
             Self::LoopbackApiTokenTrustRequiresLoopback => {
                 "loopback_api_token_trust_requires_loopback"
             }
@@ -1820,21 +1837,6 @@ pub(super) struct HostFileImportTrustDecision {
     configured_trusted_client_count: usize,
     pub(super) client_id_configured: Option<bool>,
     pub(super) active_client_registration_found: Option<bool>,
-}
-
-#[cfg(test)]
-static LAST_MCP_HOST_FILE_IMPORT_TRUST_DECISION: std::sync::OnceLock<
-    std::sync::Mutex<Option<HostFileImportTrustDecision>>,
-> = std::sync::OnceLock::new();
-
-#[cfg(test)]
-pub(super) fn take_last_mcp_host_file_import_trust_decision() -> Option<HostFileImportTrustDecision>
-{
-    LAST_MCP_HOST_FILE_IMPORT_TRUST_DECISION
-        .get_or_init(|| std::sync::Mutex::new(None))
-        .lock()
-        .unwrap()
-        .take()
 }
 
 impl HostFileImportTrustDecision {
@@ -1883,41 +1885,45 @@ pub(super) fn mcp_host_file_import_trust_decision_from_state(
     let Some(auth) = auth else {
         return base;
     };
-    if config.oauth2.trust_loopback_api_token_mcp_file_import {
-        let loopback_reasons = if auth.kind == crate::auth::AuthKind::ApiToken
-            && auth.token_kind.as_deref() == Some("user")
-        {
-            Some((
-                HostFileImportTrustReason::TrustedLoopbackApiToken,
-                HostFileImportTrustReason::LoopbackApiTokenTrustRequiresLoopback,
-            ))
-        } else if auth.kind == crate::auth::AuthKind::Bootstrap
-            && auth.is_bootstrap()
-            && config
-                .token
-                .as_deref()
-                .is_some_and(|token| !token.trim().is_empty())
-        {
-            Some((
-                HostFileImportTrustReason::TrustedLoopbackBootstrap,
-                HostFileImportTrustReason::LoopbackBootstrapTrustRequiresLoopback,
-            ))
-        } else {
-            None
-        };
-        if let Some((trusted_reason, non_loopback_reason)) = loopback_reasons {
-            if config.is_loopback_bound() {
-                return HostFileImportTrustDecision {
-                    trust: HostFileImportTrust::LoopbackTrustedMcpHostFile,
-                    reason: trusted_reason,
-                    ..base
-                };
-            }
+    let loopback_reasons = if auth.kind == crate::auth::AuthKind::ApiToken
+        && auth.token_kind.as_deref() == Some("user")
+    {
+        Some((
+            HostFileImportTrustReason::TrustedLoopbackApiToken,
+            HostFileImportTrustReason::LoopbackApiTokenTrustRequiresLoopback,
+        ))
+    } else if auth.kind == crate::auth::AuthKind::Bootstrap
+        && auth.is_bootstrap()
+        && config
+            .token
+            .as_deref()
+            .is_some_and(|token| !token.trim().is_empty())
+    {
+        Some((
+            HostFileImportTrustReason::TrustedLoopbackBootstrap,
+            HostFileImportTrustReason::LoopbackBootstrapTrustRequiresLoopback,
+        ))
+    } else {
+        None
+    };
+    if let Some((trusted_reason, non_loopback_reason)) = loopback_reasons {
+        if !config.oauth2.trust_loopback_api_token_mcp_file_import {
             return HostFileImportTrustDecision {
-                reason: non_loopback_reason,
+                reason: HostFileImportTrustReason::LoopbackFileImportDisabled,
                 ..base
             };
         }
+        if config.is_loopback_bound() {
+            return HostFileImportTrustDecision {
+                trust: HostFileImportTrust::LoopbackTrustedMcpHostFile,
+                reason: trusted_reason,
+                ..base
+            };
+        }
+        return HostFileImportTrustDecision {
+            reason: non_loopback_reason,
+            ..base
+        };
     }
     if !auth.is_oauth_token() {
         return HostFileImportTrustDecision {
@@ -1998,14 +2004,14 @@ pub(super) fn mcp_host_file_import_trust_from_state(
     mcp_host_file_import_trust_decision_from_state(config, db, auth).trust
 }
 
-pub(super) fn host_file_import_trust_for_call(
+pub(super) fn host_file_import_decision_for_call(
     tool_name: Option<&str>,
     auth: Option<&AuthContext>,
     config: Option<&crate::Config>,
     db: Option<&crate::Database>,
-) -> HostFileImportTrust {
+) -> Option<HostFileImportTrustDecision> {
     if tool_name != Some("import_host_files") {
-        return HostFileImportTrust::Untrusted;
+        return None;
     }
     let decision = match config {
         None => HostFileImportTrustDecision::unavailable(HostFileImportTrustReason::MissingConfig),
@@ -2018,12 +2024,48 @@ pub(super) fn host_file_import_trust_for_call(
         },
     };
     log_mcp_host_file_import_trust_decision(auth, &decision);
-    decision.trust
+    Some(decision)
+}
+
+impl HostFileImportTrustDecision {
+    pub(super) fn audit_summary(&self, auth: Option<&AuthContext>, params: &Value) -> Value {
+        // Only describe what reached the Server. Object shape cannot attest
+        // who populated it or which Host surface initiated the request.
+        let shape = match tool_arguments_from_params(params).get("openaiFileIdRefs") {
+            None => "unknown",
+            Some(Value::Array(items))
+                if (1..=crate::tool_runtime::conversation_import::MAX_IMPORT_FILES)
+                    .contains(&items.len()) =>
+            {
+                if items.iter().all(Value::is_string) {
+                    "strings"
+                } else if items.iter().all(|item| {
+                    ["download_url", "file_id"].iter().all(|key| {
+                        item.get(key)
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.is_empty())
+                    })
+                }) {
+                    "file_objects"
+                } else {
+                    "malformed"
+                }
+            }
+            Some(_) => "malformed",
+        };
+        json!({
+            "reason": self.reason.as_str(),
+            "trusted": self.trust.is_trusted(),
+            "auth_kind": mcp_auth_kind_classification(auth),
+            "credential_kind": mcp_token_kind_classification(auth),
+            "received_refs": shape,
+        })
+    }
 }
 
 fn mcp_auth_kind_classification(auth: Option<&AuthContext>) -> &'static str {
     match auth.map(|auth| auth.kind) {
-        None => "none",
+        None => "unknown",
         Some(crate::auth::AuthKind::OAuth2Token) => "oauth2",
         Some(crate::auth::AuthKind::ApiToken) => "api_token",
         Some(crate::auth::AuthKind::Bootstrap) => "bootstrap",
@@ -2037,7 +2079,7 @@ fn mcp_auth_kind_classification(auth: Option<&AuthContext>) -> &'static str {
 
 fn mcp_token_kind_classification(auth: Option<&AuthContext>) -> &'static str {
     match auth.and_then(|auth| auth.token_kind.as_deref()) {
-        None => "none",
+        None => "unknown",
         Some("oauth2") => "oauth2",
         Some("oauth2_shared_key") => "oauth2_shared_key",
         Some("oauth2_project") => "oauth2_project",
@@ -2051,13 +2093,6 @@ fn log_mcp_host_file_import_trust_decision(
     auth: Option<&AuthContext>,
     decision: &HostFileImportTrustDecision,
 ) {
-    #[cfg(test)]
-    {
-        *LAST_MCP_HOST_FILE_IMPORT_TRUST_DECISION
-            .get_or_init(|| std::sync::Mutex::new(None))
-            .lock()
-            .unwrap() = Some(*decision);
-    }
     let allowed_client_id_present = auth
         .and_then(|auth| auth.allowed_client_id.as_deref())
         .is_some_and(|client_id| !client_id.trim().is_empty());

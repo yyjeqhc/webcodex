@@ -186,6 +186,38 @@ fn record(
     }
 }
 
+#[tokio::test]
+async fn managed_server_configuration_generates_loopback_file_import_default() {
+    let temp = crate::test_tempdir().unwrap();
+    let store = EnvironmentStore::open(temp.path().join("environment")).unwrap();
+    let mut saved = record(
+        "http://127.0.0.1:18880".into(),
+        None,
+        EnvironmentMode::Create {
+            listen: "127.0.0.1:18880".into(),
+        },
+    );
+    NativeEnvironment::new()
+        .unwrap()
+        .apply(
+            &store,
+            &mut saved,
+            SetupStep::ServerConfiguration,
+            &SetupSecrets::default(),
+        )
+        .await
+        .unwrap();
+    let env = read_secret(&store.root().join("server/webcodex.env")).unwrap();
+    assert_eq!(
+        env_value(
+            env.expose(),
+            "WEBCODEX_MCP_TRUST_LOOPBACK_API_TOKEN_FILE_IMPORT"
+        )
+        .as_deref(),
+        Some("true")
+    );
+}
+
 #[test]
 fn user_plans_keep_all_components_on_the_same_manager_without_system_entrypoints() {
     let temp = crate::test_tempdir().unwrap();

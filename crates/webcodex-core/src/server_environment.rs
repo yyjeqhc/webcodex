@@ -1,6 +1,27 @@
 //! Pure parsing shared by Server startup and read-only configuration projections.
 //! This deliberately preserves the established runtime grammar and does not
 //! load files, expand variables, or modify process environment.
+
+pub const LOOPBACK_FILE_IMPORT: &str = "WEBCODEX_MCP_TRUST_LOOPBACK_API_TOKEN_FILE_IMPORT";
+/// Older binaries ignore this fallback during installer rollback. Only the
+/// persisted Environment backfill needs it. Fresh files use the ordinary key.
+pub const SERVER_DEFAULTS: &str = "WEBCODEX_SERVER_DEFAULTS";
+pub const MANAGED_LOOPBACK: &str = "managed_loopback";
+
+/// Preserve explicit values (including empty values) and ambiguous files.
+pub fn needs_managed_loopback_default(content: &str) -> bool {
+    content
+        .lines()
+        .filter_map(parse_env_file_line)
+        .all(|parsed| {
+            parsed.is_ok_and(|(key, _)| key != SERVER_DEFAULTS && key != LOOPBACK_FILE_IMPORT)
+        })
+}
+
+pub fn managed_loopback_file_import_setting() -> String {
+    format!("{LOOPBACK_FILE_IMPORT}=true")
+}
+
 pub fn parse_env_file_line(line: &str) -> Option<Result<(String, String), String>> {
     let line = line.trim();
     if line.is_empty() || line.starts_with('#') {

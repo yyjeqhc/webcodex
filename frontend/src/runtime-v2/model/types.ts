@@ -219,7 +219,7 @@ export type RunnerSummary = {
 export type RuntimeOverview = {
   detail_level?: "primary" | "full";
   effective_config?: {
-    auth: Record<string, boolean>;
+    auth: Record<string, boolean | null>;
     mcp_host: { profile: string; host_budget_secs: number; max_sync_wait_secs: number; continuation_wait_secs: number };
     tool_request_trace_mode: string;
   };

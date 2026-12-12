@@ -169,6 +169,8 @@ pub struct RuntimeInfo {
     /// captured at Runtime construction.
     pub shared_key_remote_enabled: bool,
     pub configured_public_url: Option<String>,
+    /// Effective Server setting, unknown without a startup configuration snapshot.
+    pub loopback_file_import_enabled: Option<bool>,
     pub oauth2_enabled: bool,
     pub oauth2_shared_key_bridge_enabled: bool,
     pub quic: Option<std::sync::Arc<std::sync::Mutex<crate::config::QuicRuntimeStatus>>>,
@@ -211,6 +213,9 @@ impl RuntimeInfo {
             shared_key_enabled: crate::auth::direct_shared_key_enabled_with_quic(config, quic_cfg),
             shared_key_remote_enabled: crate::auth::shared_key_remote_enabled(),
             configured_public_url,
+            loopback_file_import_enabled: Some(
+                config.oauth2.trust_loopback_api_token_mcp_file_import,
+            ),
             oauth2_enabled: config.oauth2.enabled,
             oauth2_shared_key_bridge_enabled: config.oauth2.enabled
                 && config.oauth2.shared_key_bridge_enabled,
@@ -247,6 +252,7 @@ impl ToolRuntime {
                     && self.runtime_info.shared_key_remote_enabled,
                 "anonymous_enabled": self.runtime_info.auth_enabled
                     && crate::auth::allow_anonymous_enabled(),
+                "loopback_file_import_enabled": self.runtime_info.loopback_file_import_enabled,
                 "oauth2_enabled": self.runtime_info.oauth2_enabled,
                 "oauth2_shared_key_bridge_enabled": self.runtime_info.oauth2_shared_key_bridge_enabled,
             },
@@ -1745,6 +1751,7 @@ impl Default for RuntimeInfo {
             shared_key_enabled: false,
             shared_key_remote_enabled: false,
             configured_public_url: None,
+            loopback_file_import_enabled: None,
             oauth2_enabled: false,
             oauth2_shared_key_bridge_enabled: false,
             quic: Some(std::sync::Arc::new(std::sync::Mutex::new(

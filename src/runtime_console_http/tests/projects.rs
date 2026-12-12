@@ -364,6 +364,22 @@ async fn project_read_routes_survive_without_runtime_read_but_runtime_views_fail
         .unwrap()
         .contains("/private/a"));
 
+    let restricted_home = overview_for_auth_detail(&runtime, &runtime_only, false)
+        .await
+        .unwrap();
+    assert!(!restricted_home.projects_available);
+    assert!(
+        restricted_home.workflow_sessions.truncated
+            && restricted_home.recent_sessions.scan_truncated
+    );
+    assert!(restricted_home.runners[0].sessions.sessions_truncated);
+    let restricted = runner_for_auth(&runtime, &runtime_only, "client-a", None, false)
+        .await
+        .unwrap();
+    assert!(!restricted.projects_available);
+    assert!(restricted.projects.is_empty());
+    assert!(restricted.recent_sessions.scan_truncated);
+
     assert_eq!(
         overview_for_auth(&runtime, &auth).await.unwrap_err(),
         RuntimeConsoleError::Request {
@@ -372,7 +388,7 @@ async fn project_read_routes_survive_without_runtime_read_but_runtime_views_fail
         }
     );
     assert_eq!(
-        runner_for_auth(&runtime, &auth, "client-a", Some(20))
+        runner_for_auth(&runtime, &auth, "client-a", Some(20), false)
             .await
             .unwrap_err(),
         RuntimeConsoleError::Request {
@@ -437,7 +453,7 @@ async fn server_and_runner_overviews_stay_within_caller_authorization_and_safe_p
         );
     }
 
-    let runner_view = runner_for_auth(&runtime, &auth_a, "client-a", Some(20))
+    let runner_view = runner_for_auth(&runtime, &auth_a, "client-a", Some(20), true)
         .await
         .unwrap();
     assert_eq!(runner_view.client_id, "client-a");
@@ -446,7 +462,7 @@ async fn server_and_runner_overviews_stay_within_caller_authorization_and_safe_p
     assert_eq!(runner_view.projects[0].id, "agent:client-a:proj-a");
     assert_eq!(runner_view.projects[0].path.as_deref(), Some("/private/a"));
     assert_eq!(
-        runner_for_auth(&runtime, &auth_a, "client-b", Some(20))
+        runner_for_auth(&runtime, &auth_a, "client-b", Some(20), false)
             .await
             .unwrap_err(),
         RuntimeConsoleError::NotFound
@@ -555,7 +571,7 @@ async fn computer_session_availability_reaches_only_authorized_overview_and_runn
             full_row.get("computer_session_availability").is_some(),
             expected.is_some(),
         );
-        let detail = runner_for_auth(&runtime, &auth_a, client, Some(20))
+        let detail = runner_for_auth(&runtime, &auth_a, client, Some(20), true)
             .await
             .unwrap();
         let detail = serde_json::to_value(detail).unwrap();
@@ -571,7 +587,7 @@ async fn computer_session_availability_reaches_only_authorized_overview_and_runn
         );
     }
     assert_eq!(
-        runner_for_auth(&runtime, &auth_a, "private", Some(20))
+        runner_for_auth(&runtime, &auth_a, "private", Some(20), true)
             .await
             .unwrap_err(),
         RuntimeConsoleError::NotFound,

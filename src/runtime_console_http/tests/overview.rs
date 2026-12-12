@@ -1,24 +1,116 @@
 use super::*;
 
-#[test]
-fn overview_session_hint_keeps_default_and_explicit_json_precedence() {
-    let input = |body| serde_json::from_value::<OverviewInput>(body).unwrap();
-    let mut request = Request::new();
-    request.set_uri("/api/runtime-console/overview".parse().unwrap());
-    assert!(input(json!({})).sessions_requested(&request));
-    request.set_uri(
-        "/api/runtime-console/overview?include_sessions=false"
-            .parse()
-            .unwrap(),
-    );
-    assert!(!input(json!({})).sessions_requested(&request));
-    assert!(input(json!({"include_sessions":true})).sessions_requested(&request));
-    request.set_uri(
-        "/api/runtime-console/overview?include_sessions=true"
-            .parse()
-            .unwrap(),
-    );
-    assert!(!input(json!({"include_sessions":false})).sessions_requested(&request));
+#[tokio::test]
+async fn status_routes_return_authorized_projects_while_the_session_store_is_busy() {
+    let runtime = test_runtime();
+    let auth = test_bootstrap_auth();
+    let project = "agent:own:repo";
+    register_project(&runtime, "own", "repo", "/fixture/repo", Some(&auth)).await;
+    let session = start_authorized_session(&runtime, project, &auth).await;
+    let owner = crate::tool_runtime::workflow_session_authority_fingerprint(Some(&auth)).unwrap();
+    let (_tmp, service) = hosted_service_with_shared_key(runtime.clone(), "status-probe");
+
+    let (locked, ready) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let holder = tokio::task::spawn_blocking(move || {
+        runtime
+            .sessions
+            .with_active_session_authority_fence(&session.session_id, project, &owner, || {
+                locked.send(()).unwrap();
+                // Bound the failure path if a route tries to acquire the same lock.
+                wait.recv_timeout(std::time::Duration::from_secs(15))
+            })
+            .expect("fixture Session must be active")
+            .expect("status requests waited for Session history");
+    });
+    ready.await.unwrap();
+    for (route, body) in [
+        ("overview", json!({})),
+        ("runner", json!({"client_id": "own", "project_limit": 1})),
+    ] {
+        let mut response = TestClient::post(format!(
+            "http://localhost/api/runtime-console/{route}?include_sessions=false"
+        ))
+        .bearer_auth("status-probe")
+        .json(&body)
+        .send(&service)
+        .await;
+        assert_eq!(response.status_code, Some(StatusCode::OK), "{route}");
+        let wire: Value = response.take_json().await.unwrap();
+        assert_eq!(wire["projects"][0]["id"], project, "{route}");
+    }
+    let _ = release.send(());
+    holder.await.unwrap();
+}
+
+#[tokio::test]
+async fn overview_and_runner_http_session_selection_preserves_visible_inventory() {
+    let runtime = test_runtime();
+    let auth = test_bootstrap_auth();
+    register_project(&runtime, "own", "repo", "/fixture/repo", Some(&auth)).await;
+    crate::test_support::apply_project_inventory_snapshot(
+        &runtime.runner_registry,
+        "own",
+        "inst-own",
+        vec![
+            project("repo", "/fixture/repo"),
+            project("second", "/fixture/second"),
+        ],
+    )
+    .await;
+    start_authorized_session(&runtime, "agent:own:repo", &auth).await;
+    let limited = runner_for_auth(&runtime, &auth, "own", Some(1), false)
+        .await
+        .unwrap();
+    assert_eq!(limited.visible_project_count, 2);
+    assert_eq!(limited.projects_returned, 1);
+    assert!(limited.projects_truncated && limited.recent_sessions.scan_truncated);
+    let (_tmp, service) = hosted_service_with_shared_key(runtime, "runner-session-selection");
+
+    for (query, explicit, full) in [
+        ("", None, true),
+        ("?include_sessions=false", None, false),
+        ("?include_sessions=false", Some(true), true),
+        ("?include_sessions=true", Some(false), false),
+    ] {
+        for (route, mut body) in [
+            ("overview", json!({})),
+            ("runner", json!({"client_id":"own","project_limit":2})),
+        ] {
+            if let Some(include) = explicit {
+                body["include_sessions"] = json!(include);
+            }
+            let mut response = TestClient::post(format!(
+                "http://localhost/api/runtime-console/{route}{query}"
+            ))
+            .bearer_auth("runner-session-selection")
+            .json(&body)
+            .send(&service)
+            .await;
+            assert_eq!(response.status_code, Some(StatusCode::OK), "{route}{query}");
+            let wire: Value = response.take_json().await.unwrap();
+            assert_eq!(wire["projects_available"], true);
+            assert_eq!(wire["projects_truncated"], false);
+            let rows = wire["projects"].as_array().unwrap();
+            assert_eq!(rows.len(), 2);
+            assert!(rows.iter().any(|p| p["id"] == "agent:own:repo"));
+            if route == "runner" {
+                assert!(rows
+                    .iter()
+                    .all(|p| p["sessions"]["sessions_truncated"] == !full));
+            } else {
+                assert_eq!(wire["runners"][0]["sessions"]["sessions_truncated"], !full);
+            }
+            assert_eq!(wire["recent_sessions"]["scan_truncated"], !full);
+            assert_eq!(
+                wire["recent_sessions"]["sessions"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                usize::from(full)
+            );
+        }
+    }
 }
 
 async fn fleet_test_row(runtime: &ToolRuntime, client_id: &str) -> RunnerInventoryRow {
@@ -450,6 +542,8 @@ async fn runtime_home_primary_skips_session_hydration_but_keeps_visibility_and_p
         .unwrap();
     assert_eq!(primary.detail_level, "primary");
     assert_eq!(primary.projects.len(), 1);
+    assert!(primary.runners[0].sessions.sessions_truncated);
+    assert!(primary.runners[0].projects_scan_partial);
     assert_eq!(primary.workflow_sessions.projects_scanned, 0);
     assert!(primary.workflow_sessions.truncated);
     assert!(primary.recent_sessions.sessions.is_empty());
@@ -501,7 +595,7 @@ async fn runtime_home_projects_and_recent_sessions_span_visible_runners() {
     assert_eq!(home.workflow_sessions.projects_scanned, 2);
     assert!(!home.projects_truncated);
     assert!(!home.recent_sessions.scan_truncated);
-    let runner_view = runner_for_auth(&runtime, &auth, "runner-a", Some(20))
+    let runner_view = runner_for_auth(&runtime, &auth, "runner-a", Some(20), true)
         .await
         .unwrap();
     assert_eq!(runner_view.recent_sessions.sessions.len(), 1);

@@ -51,6 +51,14 @@ operator workflow for exact-path convergence; ordinary project lifecycle uses
 canonical tools. Account, enrollment, token-management and Runner-transport routes
 keep their existing authentication boundaries and are not model tools.
 
+Native Environment probes send `?include_sessions=false` to the Runtime Console
+`overview` and `runner` routes. Both routes default to full Session detail and
+give an explicit JSON `include_sessions` value precedence over the query. The
+Runner response keeps its authorized Project inventory and Job data. Consult
+`projects_available`, each Project's `sessions_truncated` flag and
+`recent_sessions.scan_truncated` before interpreting zero counts. Servers that
+ignore the query accept the existing request bodies and perform their usual work.
+
 The retired `/openapi.json`, `/api/actions/{tool_name}`, and Action-only
 `/api/artifacts/import` routes are not mounted and have no route metadata admission.
 Do not replace them with dummy documents, redirects, or compatibility switches.

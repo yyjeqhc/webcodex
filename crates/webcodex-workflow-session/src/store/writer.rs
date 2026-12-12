@@ -25,6 +25,7 @@ struct LedgerWriterState {
     shutdown: bool,
     write_attempts: u64,
     failed_attempts: u64,
+    acquisition_contention_failures: u64,
     ordinary_notifications: u64,
     durability_barriers: u64,
     last_attempt: Option<WriteAttemptObservation>,
@@ -378,6 +379,10 @@ fn writer_loop(
             }
             Err(error) => {
                 state.failed_attempts = state.failed_attempts.saturating_add(1);
+                if error.retryable_acquisition {
+                    state.acquisition_contention_failures =
+                        state.acquisition_contention_failures.saturating_add(1);
+                }
                 if !state.shutdown && automatic_retries < 2 && error.retryable_acquisition {
                     automatic_retries += 1;
                     retry_delay = Some(retry_backoff * automatic_retries);
@@ -426,6 +431,9 @@ pub struct WriteAttemptObservation {
 pub struct WriterObservation {
     pub write_attempts: u64,
     pub failed_attempts: u64,
+    /// Subset of failed_attempts: BUSY/LOCKED while acquiring the write transaction.
+    /// Counts attempts, including retry exhaustion, not distinct incidents or retries scheduled.
+    pub acquisition_contention_failures: u64,
     pub ordinary_notifications: u64,
     pub durability_barriers: u64,
     pub pending_notifications: u64,
@@ -465,6 +473,7 @@ impl super::SessionStore {
                 .map(|state| WriterObservation {
                     write_attempts: state.write_attempts,
                     failed_attempts: state.failed_attempts,
+                    acquisition_contention_failures: state.acquisition_contention_failures,
                     ordinary_notifications: state.ordinary_notifications,
                     durability_barriers: state.durability_barriers,
                     pending_notifications: state

@@ -12,9 +12,12 @@ use std::mem::size_of;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::os::windows::process::CommandExt;
 use std::process::{Child, Command, ExitStatus};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{
+    HANDLE, INVALID_HANDLE_VALUE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
 };
@@ -26,7 +29,8 @@ use windows_sys::Win32::System::JobObjects::{
     JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
 };
 use windows_sys::Win32::System::Threading::{
-    GetProcessId, OpenThread, ResumeThread, CREATE_SUSPENDED, THREAD_SUSPEND_RESUME,
+    GetProcessId, OpenThread, ResumeThread, WaitForSingleObject, CREATE_SUSPENDED,
+    THREAD_SUSPEND_RESUME,
 };
 
 use crate::{GracefulTermination, SpawnOptions};
@@ -35,6 +39,50 @@ use crate::{GracefulTermination, SpawnOptions};
 const ERROR_NO_MORE_FILES: u32 = 18;
 /// Poll interval used by `wait_tree_exit`.
 const TREE_POLL: Duration = Duration::from_millis(20);
+
+// Cover a full Runner inventory burst (JOB_INVENTORY_MAX_ACTIVE_JOBS)
+// even when CreateProcess is slow. Probes and scripts share this process-wide
+// budget. Excess requests fail before creation, without a second Job queue.
+// Running trees no longer occupy a slot.
+const MAX_SUSPENDED_SPAWNS: usize = 64;
+type SpawnSlot = Mutex<Option<OwnedHandle>>;
+static SPAWN_SLOTS: [SpawnSlot; MAX_SUSPENDED_SPAWNS] =
+    [const { Mutex::new(None) }; MAX_SUSPENDED_SPAWNS];
+
+fn reserve_spawn(slots: &[SpawnSlot]) -> io::Result<MutexGuard<'_, Option<OwnedHandle>>> {
+    for slot in slots {
+        // A panic during startup may have left an untracked child. Keep
+        // poisoned slots unavailable just like busy ones.
+        let Ok(mut pending) = slot.try_lock() else {
+            continue;
+        };
+        if let Some(process) = pending.as_ref() {
+            // An earlier cleanup could not confirm exit. Only the original
+            // process handle can release this slot, never a recycled PID.
+            if !matches!(process_exited(process, 0), Ok(true)) {
+                continue;
+            }
+            *pending = None;
+        }
+        return Ok(pending);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::WouldBlock,
+        "Windows managed process startup capacity exhausted",
+    ))
+}
+
+fn process_exited(process: &OwnedHandle, timeout_ms: u32) -> io::Result<bool> {
+    // SAFETY: the owned process handle remains open throughout this wait.
+    match unsafe { WaitForSingleObject(process.as_raw_handle(), timeout_ms) } {
+        WAIT_OBJECT_0 => Ok(true),
+        WAIT_TIMEOUT => Ok(false),
+        WAIT_FAILED => Err(win_error("WaitForSingleObject")),
+        status => Err(io::Error::other(format!(
+            "unexpected process wait status {status}"
+        ))),
+    }
+}
 
 /// A private Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` set.
 struct JobObject(OwnedHandle);
@@ -160,7 +208,11 @@ impl ManagedChild {
     }
 
     /// Like [`ManagedChild::spawn`], but with extra [`SpawnOptions`].
+    ///
+    /// Returns [`io::ErrorKind::WouldBlock`] before creating a process if all
+    /// startup slots are busy or awaiting confirmation of failed child exit.
     pub fn spawn_with_options(command: &mut Command, options: SpawnOptions) -> io::Result<Self> {
+        let mut slot = reserve_spawn(&SPAWN_SLOTS)?;
         let job = JobObject::create()?;
         job.set_limits(options.windows_silent_child_breakaway)?;
 
@@ -169,24 +221,13 @@ impl ManagedChild {
         // Do not leave CREATE_SUSPENDED on the reusable Command.
         command.creation_flags(options.windows_creation_flags);
 
-        let mut child = match spawn_result {
-            Ok(child) => child,
-            Err(error) => {
-                // `job` drops here, closing the (empty) job handle.
-                return Err(error);
-            }
-        };
-
-        // From here on a (suspended) child exists. Every failure path must
-        // terminate it, reap it, and return an error rather than leak it.
+        let child = spawn_result?;
         let process_handle = child.as_raw_handle() as HANDLE;
-        if let Err(error) = job.assign(process_handle) {
-            cleanup_failed_spawn(&mut child, &job);
-            return Err(error);
-        }
-        if let Err(error) = resume_process_threads(process_handle) {
-            cleanup_failed_spawn(&mut child, &job);
-            return Err(error);
+        if let Err(error) = job
+            .assign(process_handle)
+            .and_then(|()| resume_process_threads(process_handle))
+        {
+            return Err(cleanup_failed_spawn(child, job, error, &mut slot));
         }
 
         Ok(Self {
@@ -306,28 +347,36 @@ impl Drop for ManagedChild {
     }
 }
 
-/// Terminate a suspended child after a failed spawn and make a bounded effort
-/// to observe its exit; closing the job catches anything already assigned.
-fn cleanup_failed_spawn(child: &mut Child, job: &JobObject) {
-    const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
-    let _ = job.terminate(1);
-    let _ = child.kill();
-    let Some(deadline) = Instant::now().checked_add(CLEANUP_TIMEOUT) else {
-        return;
+/// Keep unconfirmed failures charged against startup capacity, without
+/// retaining any pipe ends or leaving a worker polling indefinitely.
+fn cleanup_failed_spawn(
+    mut child: Child,
+    job: JobObject,
+    error: io::Error,
+    slot: &mut Option<OwnedHandle>,
+) -> io::Error {
+    let tree_error = job.terminate(1).err();
+    let kill_error = child.kill().err();
+    drop(job); // Trigger kill-on-close before waiting, even if termination failed.
+    let process = OwnedHandle::from(child);
+    let wait_error = match process_exited(&process, 5_000) {
+        Ok(true) => return error,
+        Ok(false) => io::Error::new(io::ErrorKind::TimedOut, "child exit unconfirmed after 5s"),
+        Err(e) => e,
     };
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) | Err(_) => return,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(TREE_POLL),
-            Ok(None) => return,
-        }
+    *slot = Some(process);
+    let mut message = format!("{error}; failed spawn cleanup: {wait_error}");
+    if let Some(e) = tree_error {
+        message.push_str(&format!("; {e}"));
     }
+    if let Some(e) = kill_error {
+        message.push_str(&format!("; child kill: {e}"));
+    }
+    io::Error::new(error.kind(), message)
 }
 
-/// Resume every thread of a process created with `CREATE_SUSPENDED`.
-///
-/// `std::process::Child` does not expose the primary thread handle, so threads
-/// are located via a Toolhelp snapshot and each matching one is resumed.
+/// Locate the initial thread via Toolhelp because stable Rust does not
+/// expose the primary thread handle on Child.
 fn resume_process_threads(process_handle: HANDLE) -> io::Result<()> {
     // SAFETY: `process_handle` is a valid open process handle owned by the
     // caller's Child, alive for the duration of the call.
@@ -335,6 +384,15 @@ fn resume_process_threads(process_handle: HANDLE) -> io::Result<()> {
     if pid == 0 {
         return Err(win_error("GetProcessId"));
     }
+
+    // Toolhelp walks the entire system thread table. Keep just one snapshot
+    // and enumeration in flight per host process. Waiting callers already
+    // own a bounded startup slot and an assigned kill-on-close Job Object.
+    // Never hold this lock across CreateProcess, cleanup or child execution.
+    static ENUMERATION: Mutex<()> = Mutex::new(());
+    let _enumeration = ENUMERATION
+        .lock()
+        .map_err(|_| io::Error::other("Windows thread enumeration lock poisoned"))?;
 
     // SAFETY: a thread snapshot is a read-only enumeration of the system
     // thread table; TH32CS_SNAPTHREAD with a zero target PID snapshots all
@@ -410,3 +468,6 @@ fn win_error(context: &'static str) -> io::Error {
 fn with_context(context: &'static str, error: io::Error) -> io::Error {
     io::Error::new(error.kind(), format!("{context}: {error}"))
 }
+
+#[cfg(test)]
+mod tests;

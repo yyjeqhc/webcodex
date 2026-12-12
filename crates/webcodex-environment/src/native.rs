@@ -813,12 +813,7 @@ impl NativeEnvironment {
                     }
                     if let Some(client_id) = &record.runner_client_id {
                         match self
-                            .post(
-                                &record.request.server_url,
-                                "/api/runtime-console/runner",
-                                Some(token.expose()),
-                                json!({"client_id": client_id, "project_limit": 200}),
-                            )
+                            .observe_runner(record, token.expose(), client_id, 200)
                             .await
                         {
                             Ok(runner) => {
@@ -986,15 +981,6 @@ impl NativeEnvironment {
         record: &EnvironmentRecord,
         token: &str,
     ) -> SetupResultValue<Value> {
-        self.authenticated_overview(record, token, false).await
-    }
-
-    async fn authenticated_overview(
-        &self,
-        record: &EnvironmentRecord,
-        token: &str,
-        omit_sessions: bool,
-    ) -> SetupResultValue<Value> {
         if token.starts_with("wc_agent_")
             || token.starts_with("wc_boot_")
             || token.starts_with("wc_acct_")
@@ -1006,15 +992,14 @@ impl NativeEnvironment {
             .with_component("auth")
             .with_stage("user_authentication"));
         }
-        // Pre-v0.4.4 Servers require an empty JSON object and ignore the query.
-        // Fleet observation needs the authorized projects, but no Session history.
-        let path = if omit_sessions {
-            "/api/runtime-console/overview?include_sessions=false"
-        } else {
-            "/api/runtime-console/overview"
-        };
+        // Keep the empty body accepted by older Servers that ignore the query.
         let overview = self
-            .post(&record.request.server_url, path, Some(token), json!({}))
+            .post(
+                &record.request.server_url,
+                "/api/runtime-console/overview?include_sessions=false",
+                Some(token),
+                json!({}),
+            )
             .await?;
         if overview.get("service").and_then(Value::as_str) != Some("webcodex") {
             return Err(diagnostic(
@@ -1025,6 +1010,22 @@ impl NativeEnvironment {
             .with_stage("user_authentication"));
         }
         Ok(overview)
+    }
+
+    pub(crate) async fn observe_runner(
+        &self,
+        record: &EnvironmentRecord,
+        token: &str,
+        client_id: &str,
+        project_limit: usize,
+    ) -> SetupResultValue<Value> {
+        self.post(
+            &record.request.server_url,
+            "/api/runtime-console/runner?include_sessions=false",
+            Some(token),
+            json!({"client_id": client_id, "project_limit": project_limit}),
+        )
+        .await
     }
 
     async fn reachable(&self, record: &EnvironmentRecord) -> SetupResultValue<()> {
@@ -1823,10 +1824,7 @@ impl EnvironmentBackend for NativeEnvironment {
                 return Ok(observation);
             }
         };
-        match self
-            .authenticated_overview(record, token.expose(), record.request.local_server())
-            .await
-        {
+        match self.authenticated(record, token.expose()).await {
             Ok(overview) => observation.fleet = fleet_from_overview(&overview),
             Err(error) => {
                 observation.server_reachable = matches!(
@@ -1841,12 +1839,7 @@ impl EnvironmentBackend for NativeEnvironment {
         observation.authenticated = true;
         if let Some(client_id) = &record.runner_client_id {
             match self
-                .post(
-                    &record.request.server_url,
-                    "/api/runtime-console/runner",
-                    Some(token.expose()),
-                    json!({"client_id": client_id, "project_limit": 200}),
-                )
+                .observe_runner(record, token.expose(), client_id, 200)
                 .await
             {
                 Ok(value) => {

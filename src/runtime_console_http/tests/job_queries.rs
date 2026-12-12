@@ -86,7 +86,7 @@ async fn console_job_query_uses_the_same_authorized_inventory_without_model_only
     assert_eq!(projected["project_id"], project);
     assert_eq!(projected["session_id"], session.session_id);
     assert!(!projected.to_string().contains("PRIVATE_COMMAND"));
-    let runner_detail = runner_for_auth(&runtime, &auth, "job-query-own", Some(20))
+    let runner_detail = runner_for_auth(&runtime, &auth, "job-query-own", Some(20), false)
         .await
         .unwrap();
     assert_eq!(runner_detail.jobs.len(), 1);
@@ -117,6 +117,12 @@ async fn console_job_query_uses_the_same_authorized_inventory_without_model_only
         Vec::new(),
     )
     .await;
+    let empty = runner_for_auth(&runtime, &auth, "job-query-own", None, false)
+        .await
+        .unwrap();
+    assert!(empty.projects_available);
+    assert_eq!(empty.visible_project_count, 0);
+    assert!(!empty.recent_sessions.scan_truncated);
     let (retained_job, _) = runner_jobs_for_auth(&runtime, &auth, "job-query-own")
         .await
         .unwrap();

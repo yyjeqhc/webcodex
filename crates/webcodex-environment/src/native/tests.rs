@@ -594,13 +594,20 @@ async fn service_control_rejects_changed_environment_before_native_service_acces
 }
 
 #[tokio::test]
-async fn local_fleet_observation_omits_sessions_without_changing_authentication() {
-    let (url, requests, server) = fixture(4, |request| {
+async fn environment_probes_work_when_session_history_is_unavailable() {
+    let (url, requests, server) = fixture(6, |request| {
         // Historic Servers only matched the URL path and denied unknown JSON fields.
         assert_eq!(request.path, "/api/runtime-console/overview");
         assert_eq!(request.body, json!({}));
         if request.authorization.as_deref() == Some("Bearer fixture-denied") {
             return (403, vec![], json!({}));
+        }
+        if request.authorization.as_deref() == Some("Bearer fixture-expired") {
+            return (401, vec![], json!({}));
+        }
+        // Model an unavailable history path without sleeping through a client timeout.
+        if request.query.as_deref() != Some("include_sessions=false") {
+            return (503, vec![], json!({"error":"Session history unavailable"}));
         }
         (
             200,
@@ -627,6 +634,7 @@ async fn local_fleet_observation_omits_sessions_without_changing_authentication(
     let remote = record(url, None, EnvironmentMode::Join);
     let mut native = NativeEnvironment::new().unwrap();
     native.authenticated(&local, "fixture-user").await.unwrap();
+    native.authenticated(&remote, "fixture-user").await.unwrap();
     let local_fleet = native.observe(&store, &local).await.unwrap().fleet.unwrap();
     let remote_fleet = native
         .observe(&store, &remote)
@@ -648,6 +656,13 @@ async fn local_fleet_observation_omits_sessions_without_changing_authentication(
         denied.diagnostics[0].stage.as_deref(),
         Some("user_authentication")
     );
+    assert!(denied.server_reachable);
+    atomic_private_write(&token, b"fixture-expired").unwrap();
+    let expired = native.observe(&store, &remote).await.unwrap();
+    assert!(expired.server_reachable);
+    assert!(!expired.authenticated);
+    assert!(expired.fleet.is_none());
+    assert_eq!(expired.diagnostics[0].code, "authentication_required");
     server.join().unwrap();
     let captured = requests.lock().unwrap();
     let hint = Some("include_sessions=false");
@@ -656,8 +671,62 @@ async fn local_fleet_observation_omits_sessions_without_changing_authentication(
             .iter()
             .map(|request| request.query.as_deref())
             .collect::<Vec<_>>(),
-        [None, hint, None, hint]
+        [hint; 6]
     );
+}
+
+#[tokio::test]
+async fn runner_observation_does_not_require_session_history() {
+    let (url, _, server) = fixture(3, |request| {
+        assert_eq!(
+            request.authorization.as_deref(),
+            Some("Bearer fixture-user")
+        );
+        match request.path.as_str() {
+            "/api/runtime-console/overview" => {
+                assert_eq!(request.body, json!({}));
+                (200, vec![], json!({"service":"webcodex"}))
+            }
+            "/api/runtime-console/runner" => {
+                if request.query.as_deref() != Some("include_sessions=false") {
+                    return (503, vec![], json!({"error":"Session history unavailable"}));
+                }
+                // Keep the request body accepted by older Servers that ignore the hint.
+                assert_eq!(
+                    request.body,
+                    json!({"client_id":"alice-client","project_limit":200})
+                );
+                (
+                    200,
+                    vec![],
+                    json!({"connected":true,"projects":[{"id":"agent:alice-client:repo"}]}),
+                )
+            }
+            other => panic!("unexpected observation route: {other}"),
+        }
+    });
+    let temp = crate::test_tempdir().unwrap();
+    let store = EnvironmentStore::open(temp.path().join("environment")).unwrap();
+    atomic_private_write(&store.root().join("webcodex-user-token"), b"fixture-user").unwrap();
+    let mut environment = record(url, None, EnvironmentMode::Join);
+    environment.runner_client_id = Some("alice-client".into());
+    let mut native = NativeEnvironment::new().unwrap();
+    let full = native
+        .post(
+            &environment.request.server_url,
+            "/api/runtime-console/runner",
+            Some("fixture-user"),
+            json!({"client_id":"alice-client","project_limit":200}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(full.http_status, Some(503));
+    let observation = native.observe(&store, &environment).await.unwrap();
+    server.join().unwrap();
+    assert!(observation.server_reachable && observation.authenticated);
+    assert_eq!(observation.runner_online, Some(true));
+    assert_eq!(observation.projects_visible, ["repo"]);
+    assert!(observation.diagnostics.is_empty());
 }
 
 #[tokio::test]
@@ -668,14 +737,19 @@ async fn viewer_configure_uses_only_read_only_overview_and_keeps_runner_identity
             vec![("x-webcodex-console-assets", "embedded")],
             json!({}),
         ),
-        "/api/runtime-console/overview" => (
-            200,
-            vec![],
-            json!({"authenticated_user":"alice","service":"webcodex","version":"fixture", "projects_available":true, "projects_truncated":false,
+        "/api/runtime-console/overview" => {
+            if request.query.as_deref() != Some("include_sessions=false") {
+                return (503, vec![], json!({"error":"Session history unavailable"}));
+            }
+            (
+                200,
+                vec![],
+                json!({"authenticated_user":"alice","service":"webcodex","version":"fixture", "projects_available":true, "projects_truncated":false,
                 "runners":[{"client_id":"B","connected":true,"status":"online","computer_session_availability":true}, {"client_id":"C","connected":true,"status":"stale","computer_session_availability":true}],
                 "projects":[{"id":"agent:B:repo","client_id":"B","connected":true,"path":"/remote/only/repository"}, {"id":"agent:C:other","client_id":"C","connected":false,"path":"C:\\projects\\other"}],
                 "unexpected_secret":"must-not-project"}),
-        ),
+            )
+        }
         other => panic!("unexpected viewer route: {other}"),
     });
     let temp = crate::test_tempdir().unwrap();
@@ -744,6 +818,7 @@ async fn older_server_viewer_works_but_runner_transition_requires_user_identity(
             json!({}),
         ),
         "/api/runtime-console/overview" => {
+            assert_eq!(request.body, json!({}));
             (200, vec![], json!({"service":"webcodex","version":"older"}))
         }
         other => panic!("unexpected old-server viewer route: {other}"),
@@ -801,7 +876,10 @@ async fn older_server_viewer_works_but_runner_transition_requires_user_identity(
 
 #[tokio::test]
 async fn doctor_reports_viewer_auth_and_protocol_without_requiring_local_runner() {
-    let (url, requests, server) = fixture(2, |_| {
+    let (url, requests, server) = fixture(2, |request| {
+        if request.query.as_deref() != Some("include_sessions=false") {
+            return (503, vec![], json!({"error":"Session history unavailable"}));
+        }
         (
             200,
             vec![],

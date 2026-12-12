@@ -146,6 +146,10 @@ export function app(filename, { deliverToolMeta = true, deliverToolStructuredCon
       emit("visibilitychange", {});
       await flush();
     },
+    async lifecycle(method, persisted = false) {
+      emit(method, { persisted });
+      await flush();
+    },
     async teardown(method = "ui/resource-teardown") {
       if (method === "ui/resource-teardown") deliver({ method, id: "host-teardown" });
       else emit(method, {});

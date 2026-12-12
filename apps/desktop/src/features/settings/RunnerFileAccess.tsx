@@ -152,7 +152,7 @@ export function RunnerFileAccess({
       <PathList paths={access.effective_roots} />
       {access.using_default_roots && <p>{p("noCustomFolders")}</p>}
     </div>}
-    {settings && access && !access.using_default_roots && <details open className="connection-details">
+    {settings && access && !access.using_default_roots && <details className="connection-details">
       <summary>{p("runnerAllowedFolders")}</summary>
       {retainedDefaultRoots.length > 0 && <div className="field-group"><strong>{p("currentDefaultAccess")}</strong><PathList paths={retainedDefaultRoots} /></div>}
       {additionalRoots.length > 0 && <div className="field-group"><strong>{p("additionalAuthorizedFolders")}</strong>

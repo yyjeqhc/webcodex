@@ -8,6 +8,7 @@ import { activityMessage } from "../../i18n/presentation";
 import { ChatgptObservationText, observationTime } from "../workspace/WorkspaceStatus";
 import type { ChatgptActivityQueryStatus } from "../../lib/desktop-observation";
 import type { ActivityTarget } from "../../models/workspace";
+import { projectRunnerId } from "../projects/project-device";
 import { needsAttention } from "../activity/session-attention";
 import { projectName, useWorkspace } from "../workspace/WorkspaceContext";
 import { useCloudflareControl } from "../connection/useCloudflareControl";
@@ -46,7 +47,17 @@ export function Dashboard({ state, chatgptActivityQueryStatus, activity, refresh
     : openai.some(profile => profile.lifecycle === "error" || profile.health === "degraded") ? "common.error"
     : state.topology?.server.kind === "remote" || !state.connections ? "appLink.check" : "appLink.off";
   const latest = [...activity].reverse().find(entry => entry.level !== "info" || !entry.event_kind.startsWith("process_"));
-  const recent = workspace.fleetStale ? [] : workspace.projects.filter(row => row.id && row.sessions?.latest_updated_at).slice(0, 3);
+  const recent = workspace.fleetStale ? [] : workspace.projects
+    .filter(row => row.id && row.sessions?.latest_updated_at)
+    .slice(0, 3)
+    .map(row => {
+      const runner = projectRunnerId(row);
+      return {
+        id: row.id, name: projectName(row),
+        device: runner && runner === state.workspace_runner?.client_id ? p("thisComputer") : runner,
+        updated: observationTime((row.sessions?.latest_updated_at ?? 0) * 1000, locale),
+      };
+    });
   const attention = !workspace.fleetStale && workspace.sessions.some(needsAttention);
   return <section className="page-section workspace-page dashboard-page" aria-labelledby="home-title" data-webcodex-page="home">
     <header className="page-heading-row">
@@ -70,9 +81,9 @@ export function Dashboard({ state, chatgptActivityQueryStatus, activity, refresh
       {recent.map(row => <button key={row.id} className="home-project" type="button"
         onClick={() => onNavigate("activity", { contextKey: workspace.contextKey, projectId: row.id })}>
         <Folder size={17} aria-hidden="true" />
-        <strong>{projectName(row)}</strong>
-        <span>{row.client_id}</span>
-        <time>{observationTime(row.sessions!.latest_updated_at! * 1000, locale)}</time>
+        <strong title={row.name}>{row.name}</strong>
+        <span title={row.device}>{row.device}</span>
+        <time>{row.updated}</time>
         <ArrowRight size={16} aria-hidden="true" />
       </button>)}
     </section>}

@@ -93,6 +93,8 @@ describe("workspace configuration boundaries", () => {
     fireEvent.click(screen.getByRole("button", { name: "Authorize folder" }));
     await waitFor(() => expect(api.updateRunnerAllowedRoots).toHaveBeenCalledWith(target, [], ["/Users/fixture", "/Volumes/Work"]));
     await waitFor(() => expect(screen.getAllByText("/Volumes/Work").length).toBeGreaterThanOrEqual(1));
+    expect(screen.getByText("Effective access")).toBeVisible();
+    fireEvent.click(screen.getByText("Runner allowed folders"));
     fireEvent.click(screen.getByRole("button", { name: "Remove access: /Volumes/Work" }));
     await waitFor(() => expect(api.updateRunnerAllowedRoots).toHaveBeenLastCalledWith(target, ["/Users/fixture", "/Volumes/Work"], ["/Users/fixture"]));
     expect(screen.queryByRole("button", { name: "Remove access: /Users/fixture" })).not.toBeInTheDocument();
@@ -109,7 +111,8 @@ describe("workspace configuration boundaries", () => {
       allow_cwd_anywhere: false,
     };
     render(wrap(<FileAccessHarness />));
-    expect(screen.getByText("Current default access")).toBeInTheDocument();
+    fireEvent.click(screen.getByText("Runner allowed folders"));
+    expect(screen.getByText("Current default access")).toBeVisible();
     expect(screen.getByText("Additional authorized folders")).toBeInTheDocument();
     expect(screen.getAllByText("E:\\")).toHaveLength(2);
     expect(screen.queryByText("\\\\?\\E:\\")).not.toBeInTheDocument();

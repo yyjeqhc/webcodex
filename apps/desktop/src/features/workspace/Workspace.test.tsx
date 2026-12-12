@@ -319,7 +319,9 @@ describe("product workspace task flows", () => {
     const navigate = vi.fn();
     render(wrap(<Dashboard state={state} refreshing={false} onRefresh={vi.fn()} activity={[]}
       onConnection={vi.fn()} onNavigate={navigate} onStopQuickShare={vi.fn()} />));
-    fireEvent.click(await screen.findByRole("button", { name: /alpha/ }));
+    const recent = await screen.findByRole("button", { name: /alpha/ });
+    expect(recent).toHaveTextContent("This computer");
+    fireEvent.click(recent);
     expect(navigate).toHaveBeenCalledWith("activity", expect.objectContaining({ projectId: alpha.id }));
     fireEvent.click(screen.getByRole("button", { name: "Needs attention" }));
     expect(navigate).toHaveBeenCalledWith("activity", "attention");

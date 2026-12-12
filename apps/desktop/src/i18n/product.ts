@@ -296,7 +296,7 @@ export const PRODUCT_MESSAGES = {
   exposureDegraded: ["Degraded", "部分可用", "Eingeschränkt", "Dégradé", "一部利用可能", "일부 제한됨", "部分可用"],
   statusUnconfirmed: ["Status unconfirmed", "状态未确认", "Status unbestätigt", "État non confirmé", "状態未確認", "상태 미확인", "狀態未確認"],
   projectStatusUnconfirmed: ["Status unconfirmed", "无法获取 Git 状态", "Status unbestätigt", "État non confirmé", "状態未確認", "상태 미확인", "狀態未確認"],
-  noActivity: ["No activity observed yet", "尚未观察到活动", "Noch keine Aktivität beobachtet", "Aucune activité observée", "まだアクティビティはありません", "아직 관찰된 활동 없음", "尚未觀察到活動"],
+  noActivity: ["No activity observed yet", "暂无活动记录", "Noch keine Aktivität beobachtet", "Aucune activité observée", "まだアクティビティはありません", "아직 관찰된 활동 없음", "尚未觀察到活動"],
   noChatgpt: ["No ChatGPT activity observed yet", "尚未观察到 ChatGPT 活动", "Noch keine ChatGPT-Aktivität beobachtet", "Aucune activité ChatGPT observée", "ChatGPT のアクティビティはまだ観測されていません", "아직 관찰된 ChatGPT 활동 없음", "尚未觀察到 ChatGPT 活動"],
   chatgptNotChecked: ["ChatGPT activity has not been checked", "尚未检查 ChatGPT 活动", "ChatGPT-Aktivität wurde noch nicht geprüft", "L’activité ChatGPT n’a pas encore été vérifiée", "ChatGPT のアクティビティはまだ確認していません", "ChatGPT 활동을 아직 확인하지 않았습니다", "尚未檢查 ChatGPT 活動"],
   chatgptChecking: ["Checking ChatGPT activity…", "正在检查 ChatGPT 活动…", "ChatGPT-Aktivität wird geprüft…", "Vérification de l’activité ChatGPT…", "ChatGPT のアクティビティを確認中…", "ChatGPT 활동 확인 중…", "正在檢查 ChatGPT 活動…"],

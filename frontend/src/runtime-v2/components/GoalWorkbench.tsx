@@ -61,6 +61,25 @@ function continuationConditionsLabel(continuity: GoalDetailResponse["goal_plan"]
   return continuity.production_auto_resume_available ? "Ready · not a guarantee" : "Not ready · continue manually";
 }
 
+function executionObservationLabel(state: string | null | undefined): string {
+  switch (state) {
+    case "consumed_attempt_expired": return "Consumed Attempt expired · handoff unconfirmed";
+    case "unconsumed_recovery_exhausted": return "Wake retry limit reached · owner action required";
+    case "consumed_recovery_exhausted": return "Consumed turn retry limit reached · reconcile before resuming";
+    case "project_admission_blocked": return "Project admission blocked";
+    case "attempt_expired": return "Attempt lease expired";
+    case "wake_unconsumed": return "Wake consumption unconfirmed";
+    case "awaiting_host": return "Awaiting Host";
+    case "checkpoint_overdue": return "Checkpoint overdue · execution end unconfirmed";
+    case "no_observed_start": return "No observed execution start";
+    case "no_recent_execution_evidence": return "No recent execution evidence";
+    case "recent_execution_evidence": return "Recent execution evidence";
+    case "active_project_jobs": return "Active project jobs · not Attempt-specific";
+    case "awaiting_evidence": return "Awaiting execution evidence";
+    default: return "Execution evidence unavailable";
+  }
+}
+
 function waitLabel(wait: GoalWait): string {
   return `${wait.mode.toUpperCase()} ${wait.match_count} / ${wait.source_count}`;
 }
@@ -299,6 +318,10 @@ function GoalDetail({
               <strong className="goal-continuity-state">{t(activity.state)}</strong>
               <p>{activity.linked_window_count ?? 0} {t("observed Windows")} · {activity.active_meaningful_request_count ?? 0} {t("active requests")}</p>
               <div className="goal-status-facts"><span>{t("Last meaningful work")}</span><strong>{absoluteTime(activity.last_meaningful_activity_at_ms || undefined)}</strong></div>
+              {plan.lifecycle === "active" && <div className="goal-status-facts" data-testid="goal-execution-observation">
+                <span>{t("Execution observation")}</span><strong>{t(executionObservationLabel(plan.execution_progress))}</strong>
+              </div>}
+              {plan.lifecycle === "active" && <p>{t("Goal lifecycle and Host delivery do not prove current execution. Missing evidence does not authorize recovery.")}</p>}
             </section>
           </div>
 

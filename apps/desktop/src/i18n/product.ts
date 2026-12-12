@@ -349,6 +349,16 @@ export const PRODUCT_MESSAGES = {
   grant: ["Grant permission", "授予权限", "Berechtigung erteilen", "Autoriser", "権限を許可", "권한 허용", "授予權限"],
   branch: ["Git branch", "Git 分支", "Git-Branch", "Branche Git", "Git ブランチ", "Git 브랜치", "Git 分支"],
   notGit: ["No Git repository", "非 Git 项目", "Kein Git-Repository", "Pas de dépôt Git", "Git リポジトリなし", "Git 저장소 없음", "非 Git 專案"],
+  floatingMonitor: ["Floating monitor", "悬浮监控窗", "Schwebender Monitor", "Moniteur flottant", "フローティングモニター", "플로팅 모니터", "懸浮監控視窗"],
+  floatingMonitorTitle: ["Live work monitor", "实时研发监控", "Live-Arbeitsmonitor", "Suivi du travail en direct", "作業状況モニター", "실시간 작업 모니터", "即時研發監控"],
+  floatingMonitorAlwaysOnTop: ["Always on top · stays visible while switching tabs", "系统置顶 · 切换浏览器标签页时仍可见", "Immer im Vordergrund · bleibt beim Tabwechsel sichtbar", "Toujours au premier plan · reste visible entre les onglets", "常に最前面 · タブを切り替えても表示", "항상 위에 표시 · 탭을 전환해도 보임", "系統置頂 · 切換瀏覽器分頁時仍可見"],
+  floatingMonitorOpenApp: ["Open full WebCodex", "打开完整 WebCodex", "WebCodex vollständig öffnen", "Ouvrir WebCodex complet", "WebCodex を全画面で開く", "WebCodex 전체 앱 열기", "開啟完整 WebCodex"],
+  floatingMonitorStatus: ["Runtime status", "运行状态", "Runtime-Status", "État du Runtime", "Runtime の状態", "Runtime 상태", "執行狀態"],
+  floatingMonitorSessions: ["Workflow sessions", "研发会话", "Workflow-Sitzungen", "Sessions de workflow", "ワークフローセッション", "워크플로 세션", "研發工作階段"],
+  floatingMonitorReady: ["All systems ready", "系统运行正常", "Alle Systeme bereit", "Tous les systèmes sont prêts", "すべてのシステムが稼働中", "모든 시스템 준비 완료", "系統運作正常"],
+  floatingMonitorNeedsAttention: ["Needs attention", "需要关注", "Benötigt Aufmerksamkeit", "Nécessite une attention", "要確認", "주의 필요", "需要關注"],
+  floatingMonitorLoading: ["Connecting to WebCodex…", "正在连接 WebCodex…", "Verbindung zu WebCodex…", "Connexion à WebCodex…", "WebCodex に接続中…", "WebCodex 연결 중…", "正在連線 WebCodex…"],
+  floatingMonitorLoadError: ["Status could not be refreshed. Check the connection and retry.", "无法刷新状态，请检查连接后重试。", "Status konnte nicht aktualisiert werden. Verbindung prüfen und erneut versuchen.", "Impossible d’actualiser l’état. Vérifiez la connexion et réessayez.", "状態を更新できません。接続を確認して再試行してください。", "상태를 새로 고칠 수 없습니다. 연결을 확인하고 다시 시도하세요.", "無法重新整理狀態，請檢查連線後重試。"],
 } as const;
 export type ProductKey = keyof typeof PRODUCT_MESSAGES;
 export const PRODUCT_LOCALES = ["en-US", "zh-CN", "de-DE", "fr-FR", "ja-JP", "ko-KR", "zh-TW"] as const;

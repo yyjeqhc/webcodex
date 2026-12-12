@@ -20,11 +20,12 @@ import { ConnectionPanel } from "./features/connection/ConnectionPanel";
 import { ActivityPanel } from "./features/activity/ActivityPanel";
 import { SettingsPanel } from "./features/settings/SettingsPanel";
 import { RuntimeConsolePanel } from "./features/console/RuntimeConsolePanel";
+import { FloatingMonitorApp } from "./features/floating/FloatingMonitor";
 import { useLocale } from "./i18n/locale";
 import { operationLabel } from "./i18n/presentation";
 
-export default function App() {
-  return <DesktopMantineProvider><DesktopApp /></DesktopMantineProvider>;
+export default function App({ floatingWindow = false }: { floatingWindow?: boolean }) {
+  return <DesktopMantineProvider>{floatingWindow ? <FloatingMonitorApp /> : <DesktopApp />}</DesktopMantineProvider>;
 }
 
 function DesktopApp() {

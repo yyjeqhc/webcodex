@@ -779,6 +779,13 @@ fn invocation_envelope_schema(tool_name: &str, full: bool) -> Value {
             "description":"For run_process, run_script, run_shell, project_build, run_skill_resource and observe_jobs only. Opt in to output.execution (or items[].execution) control facts and separate details. Only outcome=passed proves execution success; outer success may mean acceptance. Retains logs and collaboration obligations. Does not wait, retry or authorize dependent work."
         }));
     }
+    if allowed.contains(&"attempt_ref") {
+        properties.insert("attempt_ref".to_string(), json!({
+            "type": "string",
+            "pattern": "^~ta[1-9][0-9]{0,18}$",
+            "description": "Exact Attempt reference for Project tools. Server validates owner, original generation, current lease and exact Project before dispatch. Never retargets an expired Attempt."
+        }));
+    }
     if allowed.contains(&"record") {
         properties.insert(
             "record".to_string(),
@@ -1283,12 +1290,90 @@ fn safe_continuation_dispatch_observation(value: Option<&Value>) -> &'static str
     }
 }
 
+/// Select only a newly recorded unknown dispatch. The adapter must not emit
+/// correlation warnings for polling, replay, denial or successful delivery.
+fn changed_unknown_wake<'a>(tool_name: &str, result: &'a Value) -> Option<&'a str> {
+    if tool_name != "finish_agent_continuation_wake"
+        || result
+            .pointer("/structuredContent/success")
+            .and_then(Value::as_bool)
+            != Some(true)
+        || result
+            .pointer("/structuredContent/output/state_changed")
+            .and_then(Value::as_bool)
+            != Some(true)
+        || result
+            .pointer("/structuredContent/output/dispatch_observation")
+            .and_then(Value::as_str)
+            != Some("dispatch_unknown")
+    {
+        return None;
+    }
+    result
+        .pointer("/structuredContent/output/wake_id")
+        .and_then(Value::as_str)
+}
+
+#[cfg(test)]
+mod wake_adapter_correlation_tests {
+    use super::*;
+
+    #[test]
+    fn correlation_only_selects_new_unknown_finish() {
+        let mut result = json!({"structuredContent":{"success":true,"output":{
+            "state_changed":true,"dispatch_observation":"dispatch_unknown",
+            "wake_id":"wc_wake_1234567890123456"
+        }}});
+        assert_eq!(
+            changed_unknown_wake("finish_agent_continuation_wake", &result),
+            Some("wc_wake_1234567890123456")
+        );
+        assert_eq!(
+            changed_unknown_wake("get_agent_continuation_state", &result),
+            None
+        );
+        for (field, value) in [
+            ("/structuredContent/success", json!(false)),
+            ("/structuredContent/output/state_changed", json!(false)),
+            (
+                "/structuredContent/output/dispatch_observation",
+                json!("dispatch_accepted"),
+            ),
+            (
+                "/structuredContent/output/dispatch_observation",
+                json!("continuation_consumed"),
+            ),
+            ("/structuredContent/output/wake_id", Value::Null),
+        ] {
+            let mut rejected = result.clone();
+            *rejected.pointer_mut(field).unwrap() = value;
+            assert_eq!(
+                changed_unknown_wake("finish_agent_continuation_wake", &rejected),
+                None
+            );
+        }
+        result["structuredContent"]["output"] = Value::Null;
+        assert_eq!(
+            changed_unknown_wake("finish_agent_continuation_wake", &result),
+            None
+        );
+    }
+}
+
 fn log_agent_continuation_app_result(
     lifecycle: Option<&ToolRequestLifecycle>,
     tool_name: &str,
     app_call_id: Option<&str>,
     result: &Value,
 ) {
+    // A changed, authorized finish result is a rare event. Retain the
+    // presence of the validated App correlation even when tracing is off.
+    // This is evidence of what reached the adapter, not of the loaded View
+    // version or Host scheduling. Do not log input, tokens or raw Host errors.
+    if let Some(wake_id) = changed_unknown_wake(tool_name, result) {
+        tracing::warn!(wake_id = %wake_id, app_call_id_present = app_call_id.is_some(),
+            "Host Wake adapter correlation");
+    }
     if !crate::tool_request_trace::tool_request_trace_enabled() {
         return;
     }

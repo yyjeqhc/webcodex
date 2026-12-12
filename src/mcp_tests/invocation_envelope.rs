@@ -334,7 +334,7 @@ fn invocation_envelope_error_precedence_and_control_privacy_stay_stable() {
         "resolve": null, "reply": null, "context": null
     });
     for (field, expected) in [
-        ("unsupported", "unsupported _wc field 'unsupported' for tool 'call_runtime_tool'; supported _wc fields: record, ack, ack_ref, resolve, context, compact_execution, reply, control"),
+        ("unsupported", "unsupported _wc field 'unsupported' for tool 'call_runtime_tool'; supported _wc fields: record, ack, ack_ref, resolve, context, attempt_ref, compact_execution, reply, control"),
         ("control", "_wc.control requires closed before/communication/after_success objects with bounded canonical operations"),
         ("compact_execution", "_wc.compact_execution must be a boolean"),
         ("record", "field '_wc.record' must be a non-empty string"),

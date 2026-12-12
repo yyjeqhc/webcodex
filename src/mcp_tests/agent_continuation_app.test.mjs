@@ -44,6 +44,100 @@ const prepared = (current = wake, automatic_message = "Exact test continuation")
   app_protocol: { automatic_message },
 });
 const hostMessages = view => view.sent.filter(message => message.method === "ui/message");
+const displayRequests = view => view.sent.filter(message => message.method === "ui/request-display-mode");
+const initDisplay = async (view, modes, displayMode = "inline") => {
+  await view.reply(view.sent[0], { protocolVersion: "2026-01-26",
+    hostContext: { availableDisplayModes: modes, displayMode } });
+};
+
+test("fullscreen dedicated view is requested first; returning inline never reopens automatically", async () => {
+  const view = app("mcp_agent_continuation_app.html");
+  assert.equal(JSON.stringify(view.sent[0].params.appCapabilities.availableDisplayModes), '["fullscreen","inline","pip"]');
+  await initDisplay(view, ["inline","fullscreen","pip"]);
+  assert.equal(displayRequests(view).length, 0);
+  assert.equal(view.nodes["display-mode"].textContent, "Open full-screen view");
+  view.toolInput(input);
+  await flush();
+  assert.equal(view.calls("bind_agent_continuation").length, 1, "display mode cannot block binding");
+  view.nodes["display-mode"].onclick();
+  await flush();
+  assert.equal(displayRequests(view).length, 1);
+  assert.equal(displayRequests(view)[0].params.mode, "fullscreen");
+  await view.reply(displayRequests(view)[0], { mode: "fullscreen" });
+  assert.equal(view.nodes["display-mode"].textContent, "Return inline");
+  assert.equal(view.document.body.getAttribute("data-display-mode"), "fullscreen");
+  view.notification("ui/notifications/host-context-changed", { displayMode: "inline" });
+  await flush();
+  assert.equal(displayRequests(view).length, 1);
+  assert.equal(view.nodes["display-mode"].textContent, "Open full-screen view");
+  assert.equal(view.document.body.getAttribute("data-display-mode"), "inline");
+  view.nodes["display-mode"].onclick();
+  await flush();
+  assert.equal(displayRequests(view).length, 2);
+  assert.equal(displayRequests(view)[1].params.mode, "fullscreen");
+  await view.reply(displayRequests(view)[1], { mode: "fullscreen" });
+  view.nodes["display-mode"].onclick();
+  await flush();
+  assert.equal(displayRequests(view)[2].params.mode, "inline");
+  await view.reply(displayRequests(view)[2], { mode: "inline" });
+  assert.equal(view.calls("bind_agent_continuation").length, 1);
+});
+
+test("fullscreen refusal and unavailable modes preserve the inline Wake path", async () => {
+  for (const modes of [undefined, ["inline"], ["inline","pip"]]) {
+    const view = app("mcp_agent_continuation_app.html");
+    await initDisplay(view, modes);
+    if (modes?.includes("pip")) {
+      assert.equal(displayRequests(view).length, 0, "PiP must not be requested without a user gesture");
+      assert.equal(view.nodes["display-mode"].textContent, "Float window");
+      view.nodes["display-mode"].onclick();
+      await flush();
+      assert.equal(displayRequests(view).length, 1);
+      assert.equal(displayRequests(view)[0].params.mode, "pip");
+      await view.reject(displayRequests(view)[0], {code:-32601,message:"unsupported"});
+      assert.match(view.nodes["display-status"].textContent, /connection unchanged/);
+    } else {
+      assert.equal(displayRequests(view).length, 0);
+      assert.equal(view.nodes["display-mode"].hidden, true);
+    }
+    view.toolInput(input);
+    await flush();
+    assert.equal(view.calls("bind_agent_continuation").length, 1);
+    await view.reply(view.calls("bind_agent_continuation")[0], toolResult({agent_continuation: projection}));
+    await view.reply(view.calls("get_agent_continuation_state").at(-1), toolResult({agent_continuation: projection}));
+    assert.ok(view.calls("acquire_agent_continuation_wake").length > 0);
+  }
+});
+
+test("fullscreen is the preferred dedicated view when PiP is unavailable", async () => {
+  const view = app("mcp_agent_continuation_app.html");
+  await initDisplay(view, ["inline","fullscreen"]);
+  assert.equal(displayRequests(view).length, 0);
+  assert.equal(view.nodes["display-mode"].textContent, "Open full-screen view");
+  view.nodes["display-mode"].onclick();
+  await flush();
+  assert.equal(displayRequests(view).length, 1);
+  assert.equal(displayRequests(view)[0].params.mode, "fullscreen");
+  await view.reply(displayRequests(view)[0], {mode:"fullscreen"});
+  assert.equal(view.nodes["display-mode"].textContent, "Return inline");
+  view.nodes["display-mode"].onclick();
+  await flush();
+  assert.equal(displayRequests(view)[1].params.mode, "inline");
+  await view.reply(displayRequests(view)[1], {mode:"inline"});
+  assert.equal(view.nodes["display-mode"].textContent, "Open full-screen view");
+});
+
+test("Host may decline fullscreen and grant PiP instead", async () => {
+  const view = app("mcp_agent_continuation_app.html");
+  await initDisplay(view, ["inline","fullscreen","pip"]);
+  view.nodes["display-mode"].onclick();
+  await flush();
+  assert.equal(displayRequests(view)[0].params.mode, "fullscreen");
+  await view.reply(displayRequests(view)[0], {mode:"pip"});
+  assert.equal(view.nodes["display-mode"].textContent, "Return inline");
+  assert.match(view.nodes["display-status"].textContent, /Fullscreen was not granted.*PiP instead/);
+});
+
 
 // Simulate the strict published Agent continuation projection schema used by a Host:
 // undeclared fields are dropped recursively rather than being forwarded to the View.
@@ -801,6 +895,145 @@ for (const invalid of ["old Endpoint", "old generation", "new generation", "proj
   });
 }
 
+test("out-of-viewport carrier immediately reconciles once on reentry without replacing identity", async () => {
+  const view = await boundView();
+  const initial = view.calls("get_agent_continuation_state")[0];
+  await view.intersection(true);
+  await view.reply(initial, toolResult({ agent_continuation: { ...projection, wake: null } }));
+  await view.intersection(false);
+  assert.equal(view.calls("get_agent_continuation_state").length, 1);
+  view.advanceTime(90000);
+  await view.intersection(true);
+  assert.equal(view.calls("get_agent_continuation_state").length, 2);
+  const recovered = view.calls("get_agent_continuation_state")[1];
+  assert.deepEqual(businessArgs(recovered), businessArgs(initial));
+  await view.reply(recovered, toolResult({ agent_continuation: projection }));
+  assert.equal(view.calls("acquire_agent_continuation_wake").length, 1);
+  await view.intersection(true);
+  assert.equal(view.calls("acquire_agent_continuation_wake").length, 1);
+  await view.teardown();
+  await view.intersection(false);
+  await view.intersection(true);
+  assert.equal(view.calls("get_agent_continuation_state").length, 2);
+  assert.equal(hostMessages(view).length, 0);
+});
+
+test("browser freeze and resume fence dispatch until both suspension reasons clear", async () => {
+  const view = await boundView();
+  const initial = view.calls("get_agent_continuation_state")[0];
+  await view.lifecycle("freeze");
+  await view.lifecycle("pagehide", true);
+  await view.reply(initial, toolResult({ agent_continuation: projection }));
+  await view.lifecycle("resume");
+  assert.equal(view.calls("get_agent_continuation_state").length, 1);
+  assert.equal(view.calls("acquire_agent_continuation_wake").length, 0);
+  await view.lifecycle("pageshow", true);
+  assert.equal(view.calls("get_agent_continuation_state").length, 2);
+  await view.reply(view.calls("get_agent_continuation_state")[1], toolResult({ agent_continuation: projection }));
+  assert.equal(view.calls("acquire_agent_continuation_wake").length, 1);
+  assert.equal(view.calls("unbind_agent_continuation").length, 0);
+  await view.teardown();
+});
+
+test("freeze during prepare never sends the prepared message after suspension", async () => {
+  const view = await boundView();
+  await view.reply(view.calls("get_agent_continuation_state")[0], toolResult({ agent_continuation: projection }));
+  await view.reply(view.calls("acquire_agent_continuation_wake")[0], toolResult({ wake }));
+  const preparation = view.calls("prepare_agent_continuation_wake")[0];
+  await view.lifecycle("freeze");
+  await view.reply(preparation, prepared());
+  assert.equal(hostMessages(view).length, 0);
+  await view.lifecycle("resume");
+  assert.equal(view.calls("get_agent_continuation_state").length, 2);
+  await view.reply(view.calls("get_agent_continuation_state")[1], toolResult({ agent_continuation: { ...projection, dispatch_observation: "dispatch_prepared" } }));
+  await view.reply(view.calls("acquire_agent_continuation_wake").at(-1), toolResult({ wake: { ...wake, dispatch_observation: "dispatch_prepared" } }));
+  assert.equal(hostMessages(view).length, 0);
+  assert.equal(view.calls("finish_agent_continuation_wake").at(-1).params.arguments.outcome, "delivery_unknown");
+  await view.teardown();
+});
+
+test("persisted page suspension preserves exact carrier and resumes polling without duplicate dispatch", async () => {
+  const view = await boundView();
+  const heartbeat = view.calls("get_agent_continuation_state")[0];
+  await view.lifecycle("beforeunload");
+  assert.equal(view.calls("unbind_agent_continuation").length, 0, "cancelled navigation is not teardown");
+  await view.lifecycle("pagehide", true);
+  await view.reply(heartbeat, toolResult({ agent_continuation: projection }));
+  await view.fireTimers(15000);
+  assert.equal(view.calls("unbind_agent_continuation").length, 0);
+  assert.equal(view.calls("acquire_agent_continuation_wake").length, 0);
+  await view.lifecycle("pageshow", true);
+  const resumed = view.calls("get_agent_continuation_state")[1];
+  assert.ok(resumed);
+  assert.deepEqual(businessArgs(resumed), businessArgs(heartbeat));
+  await view.reply(resumed, toolResult({ agent_continuation: { ...projection, wake: null } }));
+  assert.equal(view.nodes.binding.textContent, "Connected");
+  assert.equal(hostMessages(view).length, 0);
+  await view.lifecycle("pagehide");
+  assert.equal(view.calls("unbind_agent_continuation").length, 1);
+});
+
+test("live expiry probe re-arms after cooldown even without an intervening healthy heartbeat", async () => {
+  const view = await boundView();
+  await view.reject(view.calls("get_agent_continuation_state")[0]);
+  await view.reply(view.calls("recover_agent_continuation_endpoint")[0], toolResult({
+    agent_continuation: projection,
+    endpoint_recovery: { kind: "controller_live", replacement: null, successor_needs_recovery: false },
+  }));
+  await view.fireTimers(3000);
+  await view.reject(view.calls("get_agent_continuation_state").at(-1));
+  assert.equal(view.calls("recover_agent_continuation_endpoint").length, 1);
+  view.advanceTime(30000);
+  await view.fireTimers(3000);
+  await view.reject(view.calls("get_agent_continuation_state").at(-1));
+  assert.equal(view.calls("recover_agent_continuation_endpoint").length, 2);
+  await view.reply(view.calls("recover_agent_continuation_endpoint")[1], toolResult(replacementOutput()));
+  assert.equal(view.calls("bind_agent_continuation").length, 2);
+  assert.equal(hostMessages(view).length, 0);
+  await view.teardown();
+});
+
+for (const loss of ["timeout", "cancellation"]) {
+  test(`two recovery failures (${loss}) do not exhaust exact recovery on the same card`, async () => {
+    const view = await boundView();
+    await view.reject(view.calls("get_agent_continuation_state")[0]);
+    for (let round = 0; round < 2; round++) {
+      const recovery = view.calls("recover_agent_continuation_endpoint")[round];
+      assert.ok(recovery);
+      if (loss === "timeout") await view.fireTimers(10000);
+      else await view.reject(recovery, { code: -32800, message: "Request cancelled" });
+    }
+    assert.equal(view.calls("recover_agent_continuation_endpoint").length, 2);
+    await view.fireTimers(3000);
+    await view.reject(view.calls("get_agent_continuation_state").at(-1));
+    assert.equal(view.calls("recover_agent_continuation_endpoint").length, 2);
+    view.advanceTime(30000);
+    await view.fireTimers(3000);
+    await view.reject(view.calls("get_agent_continuation_state").at(-1));
+    const attempts = view.calls("recover_agent_continuation_endpoint");
+    assert.equal(attempts.length, 3);
+    assert.deepEqual(businessArgs(attempts[2]), businessArgs(attempts[0]));
+    await view.reply(attempts[2], toolResult(replacementOutput()));
+    assert.equal(view.calls("bind_agent_continuation").length, 2);
+    assert.equal(hostMessages(view).length, 0);
+    await view.teardown();
+  });
+}
+
+test("definitive Host recovery refusal does not re-arm endpoint recovery", async () => {
+  const view = await boundView();
+  await view.reject(view.calls("get_agent_continuation_state")[0]);
+  const original = view.calls("recover_agent_continuation_endpoint")[0];
+  await view.reject(original, { code: -32601, message: "Method not found" });
+  view.advanceTime(30000);
+  await view.fireTimers(3000);
+  await view.reject(view.calls("get_agent_continuation_state").at(-1));
+  assert.equal(view.calls("recover_agent_continuation_endpoint").length, 1);
+  assert.equal(view.calls("bind_agent_continuation").length, 1);
+  assert.equal(hostMessages(view).length, 0);
+  await view.teardown();
+});
+
 test("healthy heartbeat permits a later expiry probe on the same long-lived card", async () => {
   const view = await boundView();
   await view.reject(view.calls("get_agent_continuation_state")[0]);
@@ -820,7 +1053,7 @@ test("healthy heartbeat permits a later expiry probe on the same long-lived card
   assert.equal(view.calls("bind_agent_continuation").length, 2);
 });
 
-for (const method of ["ui/resource-teardown", "pagehide", "beforeunload"]) {
+for (const method of ["ui/resource-teardown", "pagehide"]) {
   test(`input-only carrier ${method} stops coordination and unbinds only its exact carrier`, async () => {
     const view = await boundView();
     await view.teardown(method);
@@ -951,7 +1184,7 @@ test("teardown before a prepare response never dispatches a Host message", async
 for (const { label, mode, outcome, duration } of [
   { label: "accepted", mode: "accept", outcome: "dispatch_accepted", duration: 37 },
   { label: "rejected", mode: "reject", outcome: "delivery_unknown", duration: 37 },
-  { label: "timed out", mode: "timeout", outcome: "delivery_unknown", duration: 10000 },
+  { label: "timed out", mode: "timeout", outcome: "delivery_unknown", duration: 60000 },
 ]) {
   test(`opt-in Host dispatch timing reports ${label} without disclosing the message or changing delivery`, async () => {
     const view = await boundView();
@@ -969,7 +1202,7 @@ for (const { label, mode, outcome, duration } of [
     assert.equal(starts.length, 1);
     assert.deepEqual(Object.keys(starts[0]).sort(), ["at_ms", "event", "hidden"]);
     if (mode === "timeout") {
-      await view.fireTimers(10000);
+      await view.fireTimers(60000);
     } else {
       view.advanceTime(duration);
       if (mode === "reject") {
@@ -1028,6 +1261,86 @@ for (const hostReply of [
   });
 }
 
+for (const { label, reply, error, expectedIssue } of [
+  { label: "explicit isError rejection", reply: { isError: true }, expectedIssue: "Host reported rejection" },
+  { label: "unsupported ui/message", error: { code: -32601, message: "PRIVATE_HOST_ERROR" }, expectedIssue: "Host does not recognize ui/message" },
+  { label: "unknown RPC transport error", error: { code: -32000, message: "PRIVATE_HOST_ERROR" }, expectedIssue: "Host transport error" },
+]) {
+  test(`unknown dispatch shows only a closed diagnostic for ${label}, never resending`, async () => {
+    const view = await boundView();
+    await view.reply(view.calls("get_agent_continuation_state").at(-1), toolResult({ agent_continuation: projection }));
+    await view.reply(view.calls("acquire_agent_continuation_wake").at(-1), toolResult({ wake }));
+    await view.reply(view.calls("prepare_agent_continuation_wake").at(-1), prepared(wake, "PRIVATE_WAKE_MESSAGE"));
+    const hostCall = hostMessages(view)[0];
+    if (error) await view.reject(hostCall, error);
+    else await view.reply(hostCall, reply);
+    const finish = view.calls("finish_agent_continuation_wake").at(-1);
+    assert.equal(finish.params.arguments.outcome, "delivery_unknown");
+    assert.equal(finish.params.arguments.host_issue,
+      error?.code === -32601 ? "unsupported" : error ? "transport" : "host_rejected");
+    assert.ok(!JSON.stringify(finish.params.arguments).includes("PRIVATE_"));
+    await view.reply(finish, toolResult({}));
+    await view.fireTimers(3000);
+    await view.reply(view.calls("get_agent_continuation_state").at(-1),
+      toolResult({ agent_continuation: { ...projection, dispatch_observation: "dispatch_unknown" } }));
+    assert.ok(view.nodes.status.textContent.includes(expectedIssue));
+    assert.ok(view.nodes.status.textContent.includes("checking recovery · no duplicate send"));
+    assert.ok(!view.nodes.status.textContent.includes("PRIVATE_"));
+    assert.ok(!view.nodes.status.textContent.includes(wake.wake_id));
+    assert.equal(hostMessages(view).length, 1);
+  });
+}
+
+test("declared text-unavailable Host never binds or calls a legacy alias", async () => {
+  let legacyCalls = 0;
+  const view = app("mcp_agent_continuation_app.html", { openai: { sendFollowUpMessage() { legacyCalls++; } } });
+  await view.reply(view.sent[0], { protocolVersion: "2026-01-26", hostCapabilities: { message: { image: {} } } });
+  view.toolInput(input);
+  await flush();
+  assert.equal(view.calls("bind_agent_continuation").length, 0);
+  assert.equal(hostMessages(view).length, 0);
+  assert.equal(legacyCalls, 0);
+  assert.equal(view.nodes["host-route"].textContent, "Text messages unavailable");
+});
+
+test("advertised standard route never falls back to legacy after rejection", async () => {
+  let legacyCalls = 0;
+  const view = app("mcp_agent_continuation_app.html", { openai: { sendFollowUpMessage() { legacyCalls++; } } });
+  await view.reply(view.sent[0], { protocolVersion: "2026-01-26", hostCapabilities: { message: { text: {} } } });
+  view.toolInput(input);
+  await flush();
+  await view.reply(view.calls("bind_agent_continuation").at(-1), toolResult({ agent_continuation: projection }));
+  await view.reply(view.calls("get_agent_continuation_state").at(-1), toolResult({ agent_continuation: projection }));
+  await view.reply(view.calls("acquire_agent_continuation_wake").at(-1), toolResult({ wake }));
+  await view.reply(view.calls("prepare_agent_continuation_wake").at(-1), prepared());
+  assert.equal(hostMessages(view).length, 1);
+  await view.reject(hostMessages(view)[0], { code: -32601, message: "unsupported" });
+  assert.equal(view.calls("finish_agent_continuation_wake").at(-1).params.arguments.outcome, "delivery_unknown");
+  assert.equal(legacyCalls, 0);
+});
+
+test("legacy alias selected before preparation and void reply remains uncertain", async () => {
+  const legacyCalls = [];
+  const view = app("mcp_agent_continuation_app.html", { openai: {
+    sendFollowUpMessage(args) { legacyCalls.push(args.prompt); }
+  } });
+  await view.initialize();
+  view.toolInput(input);
+  await flush();
+  await view.reply(view.calls("bind_agent_continuation").at(-1), toolResult({ agent_continuation: projection }));
+  await view.reply(view.calls("get_agent_continuation_state").at(-1), toolResult({ agent_continuation: projection }));
+  await view.reply(view.calls("acquire_agent_continuation_wake").at(-1), toolResult({ wake }));
+  assert.equal(legacyCalls.length, 0);
+  await view.reply(view.calls("prepare_agent_continuation_wake").at(-1), prepared());
+  assert.deepEqual(legacyCalls, ["Exact test continuation"]);
+  assert.equal(hostMessages(view).length, 0);
+  const finish = view.calls("finish_agent_continuation_wake").at(-1);
+  assert.equal(finish.params.arguments.outcome, "delivery_unknown");
+  await view.reply(finish, toolResult({}));
+  await view.fireTimers(3000);
+  assert.equal(legacyCalls.length, 1);
+});
+
 test("Host acceptance and uncertain delivery are distinct, without duplicate follow-up", async () => {
   const view = await boundView();
   await view.reply(view.calls("get_agent_continuation_state").at(-1), toolResult({ agent_continuation: projection }));
@@ -1044,8 +1357,72 @@ test("Host acceptance and uncertain delivery are distinct, without duplicate fol
   await view.fireTimers(3000);
   await view.reply(view.calls("get_agent_continuation_state").at(-1),
     toolResult({ agent_continuation: { ...projection, dispatch_observation:"dispatch_unknown" } }));
-  assert.equal(view.nodes.status.textContent, "Host delivery unconfirmed · no automatic retry");
+  assert.equal(view.nodes.status.textContent, "Host delivery unconfirmed · checking recovery · no duplicate send");
   assert.equal(hostMessages(view).length, 1);
+});
+
+test("slow Host acknowledgement beyond ordinary tool timeout still settles the original dispatch", async () => {
+  const view = await boundView();
+  await view.reply(view.calls("get_agent_continuation_state").at(-1), toolResult({ agent_continuation: projection }));
+  await view.reply(view.calls("acquire_agent_continuation_wake").at(-1), toolResult({ wake }));
+  await view.reply(view.calls("prepare_agent_continuation_wake").at(-1), prepared());
+  const message = hostMessages(view)[0];
+  await view.fireTimers(10000);
+  assert.equal(view.calls("finish_agent_continuation_wake").length, 0);
+  view.advanceTime(20000);
+  await view.reply(message, {});
+  assert.equal(view.calls("finish_agent_continuation_wake").at(-1).params.arguments.outcome, "dispatch_accepted");
+  assert.equal(hostMessages(view).length, 1);
+});
+
+test("slow Host dispatch renews only the same endpoint without acquiring or dispatching twice", async () => {
+  const view = await boundView();
+  const initial = view.calls("get_agent_continuation_state").at(-1);
+  await view.reply(initial, toolResult({ agent_continuation: projection }));
+  await view.reply(view.calls("acquire_agent_continuation_wake").at(-1), toolResult({ wake }));
+  await view.reply(view.calls("prepare_agent_continuation_wake").at(-1), prepared());
+  const message = hostMessages(view)[0];
+  const count = view.calls("get_agent_continuation_state").length;
+  await view.fireTimers(15000);
+  const renewal = view.calls("get_agent_continuation_state").at(-1);
+  assert.equal(view.calls("get_agent_continuation_state").length, count + 1);
+  assert.deepEqual(businessArgs(renewal), businessArgs(initial));
+  await view.reply(renewal, toolResult({ agent_continuation: projection }));
+  await view.fireTimers(15000);
+  assert.equal(view.calls("get_agent_continuation_state").length, count + 2);
+  await view.reply(view.calls("get_agent_continuation_state").at(-1),
+    toolResult({ agent_continuation: projection }));
+  assert.equal(view.calls("acquire_agent_continuation_wake").length, 1);
+  assert.equal(view.calls("prepare_agent_continuation_wake").length, 1);
+  assert.equal(hostMessages(view).length, 1);
+  await view.reply(message, {});
+  const finish = view.calls("finish_agent_continuation_wake").at(-1);
+  assert.equal(finish.params.arguments.outcome, "dispatch_accepted");
+  await view.fireTimers(15000);
+  assert.equal(view.calls("get_agent_continuation_state").length, count + 2);
+  await view.reply(finish, toolResult({}));
+  assert.equal(hostMessages(view).length, 1);
+  await view.teardown();
+});
+
+test("dispatch renewal bridge failure never repeats the prepared message", async () => {
+  const view = await boundView();
+  const initial = view.calls("get_agent_continuation_state").at(-1);
+  await view.reply(initial, toolResult({ agent_continuation: projection }));
+  await view.reply(view.calls("acquire_agent_continuation_wake").at(-1), toolResult({ wake }));
+  await view.reply(view.calls("prepare_agent_continuation_wake").at(-1), prepared());
+  const message = hostMessages(view)[0];
+  await view.fireTimers(15000);
+  await view.reject(view.calls("get_agent_continuation_state").at(-1));
+  await view.fireTimers(15000);
+  const renewed = view.calls("get_agent_continuation_state").at(-1);
+  assert.deepEqual(businessArgs(renewed), businessArgs(initial));
+  await view.reply(renewed, toolResult({ agent_continuation: projection }));
+  assert.equal(hostMessages(view).length, 1);
+  assert.equal(view.calls("acquire_agent_continuation_wake").length, 1);
+  await view.reply(message, {});
+  await view.reply(view.calls("finish_agent_continuation_wake").at(-1), toolResult({}));
+  await view.teardown();
 });
 
 test("Host dispatch timeout is finished as unknown and the same Attempt is never resent", async () => {
@@ -1054,9 +1431,10 @@ test("Host dispatch timeout is finished as unknown and the same Attempt is never
   await view.reply(view.calls("acquire_agent_continuation_wake").at(-1), toolResult({ wake }));
   await view.reply(view.calls("prepare_agent_continuation_wake").at(-1), prepared());
   assert.equal(hostMessages(view).length, 1);
-  await view.fireTimers(10000);
+  await view.fireTimers(60000);
   const finish = view.calls("finish_agent_continuation_wake").at(-1);
   assert.equal(finish.params.arguments.outcome, "delivery_unknown");
+  assert.equal(finish.params.arguments.host_issue, "timeout");
   await view.reply(finish, toolResult({}));
   await view.fireTimers(3000);
   await view.reply(view.calls("get_agent_continuation_state").at(-1), toolResult({ agent_continuation: {
@@ -1068,7 +1446,25 @@ test("Host dispatch timeout is finished as unknown and the same Attempt is never
   assert.equal(hostMessages(view).length, 1);
 });
 
-test("finish failure keeps the old claim until its ACK is reconciled before acquiring a successor", async () => {
+test("unknown Host issue survives finish retry without another Host message", async () => {
+  const view = await boundView();
+  await view.reply(view.calls("get_agent_continuation_state").at(-1), toolResult({ agent_continuation: projection }));
+  await view.reply(view.calls("acquire_agent_continuation_wake").at(-1), toolResult({ wake }));
+  await view.reply(view.calls("prepare_agent_continuation_wake").at(-1), prepared());
+  await view.reject(hostMessages(view)[0], {code:-32602, message:"PRIVATE_HOST_ERROR"});
+  const first = view.calls("finish_agent_continuation_wake").at(-1);
+  assert.equal(first.params.arguments.host_issue, "invalid_params");
+  await view.reject(first);
+  await view.fireTimers(3000);
+  const retry = view.calls("finish_agent_continuation_wake").at(-1);
+  assert.notEqual(retry, first);
+  assert.deepEqual(businessArgs(retry), businessArgs(first));
+  assert.equal(hostMessages(view).length, 1);
+  assert.ok(!JSON.stringify(retry.params.arguments).includes("PRIVATE_HOST_ERROR"));
+  await view.reply(retry, toolResult({}));
+});
+
+test("finish failure reconciles exact Server claim and resumes watchdog successor without replay", async () => {
   const view = await boundView();
   await view.reply(view.calls("get_agent_continuation_state").at(-1), toolResult({ agent_continuation: projection }));
   await view.reply(view.calls("acquire_agent_continuation_wake").at(-1), toolResult({ wake }));
@@ -1080,15 +1476,26 @@ test("finish failure keeps the old claim until its ACK is reconciled before acqu
   await view.reply(view.calls("finish_agent_continuation_wake").at(-1), rejected);
   const successor = { ...projection, wake: { ...projection.wake, wake_id: `wc_wake_ZmZmZmZmZmZmZmZm` } };
   await view.reply(view.calls("get_agent_continuation_state").at(-1), toolResult({ agent_continuation: successor }));
-  assert.equal(view.calls("acquire_agent_continuation_wake").length, 1);
+  assert.equal(view.calls("acquire_agent_continuation_wake").length, 2);
+  // Projection alone is insufficient: Server still returns the old claim.
+  await view.reply(view.calls("acquire_agent_continuation_wake").at(-1), toolResult({ wake: {
+    ...wake, dispatch_observation: "dispatch_accepted",
+  } }));
   await view.fireTimers(3000);
   const retry = view.calls("finish_agent_continuation_wake").at(-1);
   assert.equal(retry.params.arguments.attempt_id, wake.attempt_id);
   assert.equal(retry.params.arguments.outcome, "dispatch_accepted");
-  await view.reply(retry, toolResult({}));
+  await view.reply(retry, rejected);
   await view.reply(view.calls("get_agent_continuation_state").at(-1), toolResult({ agent_continuation: successor }));
-  assert.equal(view.calls("acquire_agent_continuation_wake").length, 2);
-  assert.equal(hostMessages(view).length, 1);
+  assert.equal(view.calls("acquire_agent_continuation_wake").length, 3);
+  // Watchdog retires the old durable Wake. A distinct acquired successor
+  // proves the old claim no longer owns the single-flight dispatch slot.
+  const next = { ...wake, wake_id: successor.wake.wake_id, attempt_id: "wc_wake_attempt_ZmZmZmZmZmZmZmZm" };
+  await view.reply(view.calls("acquire_agent_continuation_wake").at(-1), toolResult({ wake: next }));
+  await view.reply(view.calls("prepare_agent_continuation_wake").at(-1), prepared(next));
+  assert.equal(hostMessages(view).length, 2);
+  await view.reply(hostMessages(view).at(-1), {});
+  assert.equal(view.calls("finish_agent_continuation_wake").at(-1).params.arguments.attempt_id, next.attempt_id);
 });
 
 test("all App coordination survives stripped ToolResult metadata through successor Wakes", async () => {
@@ -1346,6 +1753,30 @@ test("server-restart success observation performs one exact bounded rebind and r
   assert.ok(view.nodes["timing-log"].textContent.split("\n").map(JSON.parse).some(event => event.event === "poll_actual" && event.timer_gap_ms === 80000));
 });
 
+test("a healthy exact heartbeat rearms one rebind for each independent Server restart", async () => {
+  const view = await boundView();
+  const originalBinding = bindingId(view);
+  const quiet = { ...projection, wake: null, queued_delivery_count: 0 };
+  const missing = toolResult({ agent_continuation: {
+    ...quiet, host_binding: { bound: false },
+    recovery: { kind: "host_binding_missing_in_process" },
+  } });
+  await view.reply(view.calls("get_agent_continuation_state")[0], toolResult({ agent_continuation: quiet }));
+  for (let episode = 0; episode < 3; episode++) {
+    await view.fireTimers(3000);
+    await view.reply(view.calls("get_agent_continuation_state").at(-1), missing);
+    await view.fireTimers(3000);
+    assert.equal(view.calls("bind_agent_continuation").length, episode + 2,
+      "a later independent restart must recover the same View");
+    const rebind = view.calls("bind_agent_continuation").at(-1);
+    assert.deepEqual(businessArgs(rebind), { ...input, binding_id: originalBinding });
+    await view.reply(rebind, toolResult({ agent_continuation: quiet }));
+    await view.reply(view.calls("get_agent_continuation_state").at(-1), toolResult({ agent_continuation: quiet }));
+    assert.equal(view.nodes.binding.textContent, "Connected");
+  }
+  assert.equal(hostMessages(view).length, 0, "binding recovery is not a Wake dispatch");
+});
+
 test("repeated restart success observation is bounded and does not rebind-loop", async () => {
   const view = await boundView();
   const missing = toolResult({ agent_continuation: {
@@ -1476,11 +1907,67 @@ test("bind response-loss retries are bounded even with repeated bootstrap notifi
     replayed: false,
     state_changed: false,
   }));
-  assert.equal(view.nodes.binding.textContent, "Unavailable");
-  assert.equal(view.nodes.status.textContent, "Connection unavailable. Queued work is preserved.");
-  assert.equal(view.timers.size, 0);
+  assert.equal(view.nodes.binding.textContent, "Reconnecting");
+  assert.equal(view.nodes.status.textContent, "Connection interrupted · retrying…");
+  await view.fireTimers(3000);
+  assert.equal(view.calls("bind_agent_continuation").length, 3);
+  await view.fireTimers(30000);
+  const retry = view.calls("bind_agent_continuation")[3];
+  assert.ok(retry, "same live View must not become permanently disconnected");
+  assert.deepEqual(businessArgs(retry), businessArgs(view.calls("bind_agent_continuation")[0]));
+  await view.reply(retry, toolResult({ agent_continuation: { ...projection, wake: null } }));
+  assert.equal(view.nodes.binding.textContent, "Connected");
+  assert.equal(hostMessages(view).length, 0);
   await view.teardown();
   assert.equal(view.calls("unbind_agent_continuation")[0].params.arguments.binding_id, bindingId(view));
+});
+
+test("authoritative expired-bind observation survives Host error projection and recovers the exact Endpoint", async () => {
+  const view = app("mcp_agent_continuation_app.html");
+  await view.initialize();
+  view.toolInput(input);
+  const first = view.calls("bind_agent_continuation")[0];
+  await view.reply(first, toolResult({ endpoint_recovery_required: true, state_changed: false }));
+  const recovery = view.calls("recover_agent_continuation_endpoint")[0];
+  assert.ok(recovery, "an authoritative expiry observation must enter recovery immediately");
+  assert.deepEqual(businessArgs(recovery), businessArgs(first));
+  assert.equal(hostMessages(view).length, 0);
+  await view.reply(recovery, toolResult(replacementOutput()));
+  const rebound = view.calls("bind_agent_continuation")[1];
+  assert.ok(rebound);
+  assert.equal(rebound.params.arguments.expected_controller_generation, 2);
+  await view.reply(rebound, toolResult({ agent_continuation: { ...replacementOutput().agent_continuation, wake: null, host_binding: { bound: true } } }));
+  assert.equal(view.nodes.binding.textContent, "Connected");
+  assert.equal(hostMessages(view).length, 0);
+});
+
+test("exhausted initial bind checks natural expiry after a live lease", async () => {
+  const view = app("mcp_agent_continuation_app.html");
+  await view.initialize();
+  view.toolInput(input);
+  for (let round = 0; round < 3; round++) {
+    await view.fireTimers(10000);
+    await view.fireTimers(3000);
+  }
+  const first = view.calls("recover_agent_continuation_endpoint")[0];
+  assert.ok(first);
+  const live = { ...projection, endpoint_lease_expires_at_unix_ms: Date.now() + 120000 };
+  const noOp = toolResult({ agent_continuation: live,
+    endpoint_recovery: { kind: "controller_live", replacement: null, successor_needs_recovery: false },
+    state_changed: false });
+  await view.reply(first, noOp);
+  await view.fireTimers(30000);
+  const expiredBind = view.calls("bind_agent_continuation")[3];
+  assert.ok(expiredBind);
+  await view.reply(expiredBind, { structuredContent: { success: false, output: { error_kind: "endpoint_expired" } } });
+  const next = view.calls("recover_agent_continuation_endpoint")[1];
+  assert.ok(next, "a live initial-bind failure must not permanently suppress natural expiry recovery");
+  assert.deepEqual(businessArgs(next), businessArgs(first));
+  assert.equal(view.calls("bind_agent_continuation").length, 4);
+  await view.reply(next, toolResult(replacementOutput()));
+  assert.equal(view.calls("bind_agent_continuation").length, 5);
+  assert.equal(view.calls("bind_agent_continuation")[4].params.arguments.expected_controller_generation, 2);
+  assert.equal(hostMessages(view).length, 0);
 });
 
 for (const crypto of [undefined, {}, { getRandomValues() { throw new Error("unavailable"); } }]) {
@@ -1551,6 +2038,38 @@ for (const loss of ["timeout", "missing", "wrong type", "blank", "oversized", "w
     assert.equal(hostMessages(view).length, 0);
   });
 }
+
+test("superseded card remains standby without stealing dispatch and recovers after successor loss", async () => {
+  const first = await boundView();
+  const second = await boundView();
+  const oldState = first.calls("get_agent_continuation_state")[0];
+  await first.reply(oldState, toolResult({ view_superseded: true }));
+  assert.equal(first.nodes.binding.textContent, "Superseded");
+  assert.equal(first.nodes.status.textContent, "Another card is active · standby recovery");
+  await first.intersection(false);
+  await first.intersection(true);
+  await first.visibility(false);
+  await first.fireTimers(30000);
+  const standby = first.calls("bind_agent_continuation").at(-1);
+  assert.equal(standby.params.arguments.standby, true);
+  await first.reply(standby, toolResult({ view_superseded: true, state_changed: false }));
+  assert.equal(first.calls("acquire_agent_continuation_wake").length, 0);
+  assert.equal(hostMessages(first).length, 0);
+  await second.reply(second.calls("get_agent_continuation_state")[0],
+    toolResult({ agent_continuation: projection }));
+  assert.equal(second.nodes.binding.textContent, "Connected");
+  assert.equal(second.calls("acquire_agent_continuation_wake").length, 1);
+  await second.teardown();
+  await first.fireTimers(30000);
+  const recovery = first.calls("bind_agent_continuation").at(-1);
+  assert.notEqual(recovery.id, standby.id);
+  assert.equal(recovery.params.arguments.standby, true);
+  await first.reply(recovery, toolResult({ agent_continuation: projection, state_changed: true }));
+  assert.equal(first.nodes.binding.textContent, "Connected");
+  await first.reply(first.calls("get_agent_continuation_state").at(-1), toolResult({ agent_continuation: projection }));
+  assert.equal(first.calls("acquire_agent_continuation_wake").length, 1);
+  assert.equal(hostMessages(first).length, 0);
+});
 
 for (const stage of ["state", "acquire", "finish"]) {
   test(`duplicate View replacement rejects stale ${stage} and preserves new View on old teardown`, async () => {
@@ -1644,7 +2163,7 @@ for (const result of ["accepted", "error", "cancelled", "timeout", "teardown"]) 
     assert.equal(timingEvents(view).filter(event => event.event === "host_dispatch_start").length, 1);
     await view.visibility(true);
     await view.visibility(false);
-    if (result === "timeout") await view.fireTimers(10_000);
+    if (result === "timeout") await view.fireTimers(60_000);
     else {
       view.advanceTime(2_300);
       if (result === "accepted") await view.reply(hostCall, {});
@@ -1653,7 +2172,7 @@ for (const result of ["accepted", "error", "cancelled", "timeout", "teardown"]) 
     }
     const finished = timingEvents(view).filter(event => ["host_dispatch_complete", "host_dispatch_error"].includes(event.event));
     assert.equal(finished.length, 1);
-    assert.equal(finished[0].duration_ms, result === "timeout" ? 10_000 : 2_300);
+    assert.equal(finished[0].duration_ms, result === "timeout" ? 60_000 : 2_300);
     assert.equal(finished[0].outcome, result === "accepted" ? "dispatch_accepted" : "delivery_unknown");
     assert.equal(finished[0].event, result === "accepted" ? "host_dispatch_complete" : "host_dispatch_error");
     if (result !== "accepted") assert.equal(finished[0].failure_kind,

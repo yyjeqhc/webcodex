@@ -27,6 +27,7 @@ impl ToolRuntime {
                 expected_controller_generation,
             } => self.present_agent_continuation_with_selector(
                 auth,
+                window,
                 agent_continuation_ref,
                 agent_id,
                 endpoint_id,
@@ -38,14 +39,10 @@ impl ToolRuntime {
                 endpoint_id,
                 expected_controller_generation,
                 binding_id,
-            } => self.agent_continuation_bind_for_window(
-                auth,
-                window,
-                agent_id,
-                endpoint_id,
-                expected_controller_generation,
-                binding_id,
-            ),
+                standby,
+            } => self.agent_continuation_bind_and_recover_for_window(
+                auth, window, agent_id, endpoint_id, expected_controller_generation, binding_id, standby,
+            ).await,
 
             ToolCall::AgentContinuationRecoverEndpoint {
                 agent_id,
@@ -115,6 +112,7 @@ impl ToolRuntime {
                 wake_id,
                 attempt_id,
                 outcome,
+                host_issue,
             } => self.agent_continuation_wake_finish_for_window(
                 auth,
                 window,
@@ -125,6 +123,7 @@ impl ToolRuntime {
                 wake_id,
                 attempt_id,
                 outcome,
+                host_issue,
             ),
 
             ToolCall::AgentContinuationUnbind {
@@ -178,13 +177,16 @@ impl ToolRuntime {
                 expected_controller_generation,
                 wake_id,
                 consume_token,
-            } => self.consume_agent_wake(
+                require_project_fence,
+            } => self.consume_agent_wake_mode(
                 auth,
+                window,
                 agent_id,
                 endpoint_id,
                 expected_controller_generation,
                 wake_id,
                 consume_token,
+                require_project_fence,
             ),
             _ => ToolResult::err("tool does not belong to the agents dispatch family"),
         }

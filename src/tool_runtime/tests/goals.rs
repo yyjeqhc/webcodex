@@ -2048,6 +2048,110 @@ async fn workflow_session_link_is_identity_only_and_finish_coding_task_does_not_
 }
 
 #[tokio::test]
+async fn final_goal_checkpoint_dispatch_checks_project_jobs_and_queues_once() {
+    let (temp, db, runtime) = runtime_with_goal_db();
+    let auth = goal_activity_auth("checkpoint-owner");
+    let foreign = goal_activity_auth("checkpoint-foreign");
+    let principal = communication_principal(Some(&auth)).unwrap();
+    let project = register_goal_activity_project(&runtime, "checkpoint-runner", "checkpoint-owner",
+        "checkpoint-project", temp.path()).await;
+    let identity = runtime.create_agent_identity(Some(&auth),
+        webcodex_tool_contracts::CreateAgentIdentityInput {
+            handle: "checkpoint-worker".into(), display_name: "Checkpoint worker".into(),
+            description: None, specialty_labels: vec![], idempotency_key: "checkpoint-worker".into(),
+        });
+    assert!(identity.success, "{:?}", identity.output);
+    let agent = identity.output["agent"]["agent_id"].as_str().unwrap().to_owned();
+    let goal = db.create_goal(&principal, crate::db::NewGoal {
+        title: "Goal closeout".into(), objective: "Continue work".into(), controller_agent_id: Some(agent.clone()),
+        completion_conditions: vec![], steps: vec![], idempotency_key: "checkpoint-goal".into(),
+    }).unwrap().goal.summary.goal_id;
+    let task = runtime.create_agent_task(Some(&auth), "Goal work".into(), "Continue work".into(),
+        Some(agent.clone()), None, None, Some(project.clone()), "checkpoint-task".into());
+    assert!(task.success, "{:?}", task.output);
+    let task_id = task.output["task"]["summary"]["task_id"].as_str().unwrap().to_owned();
+    let revision = db.associate_goal_agent_task(&principal, &goal, &task_id, "checkpoint-link")
+        .unwrap().goal.summary.revision;
+    let attempt = runtime.start_agent_task_attempt(Some(&auth), task_id.clone(), agent.clone(), "checkpoint-attempt".into());
+    assert!(attempt.success, "{:?}", attempt.output);
+    let attempt_ref = attempt.output["attempt_ref"].as_str().unwrap().to_owned();
+    let started = runtime.start_agent_task_endpoint_continuation_with_selector(Some(&auth),
+        Some(attempt_ref.clone()), None, None, None, None, None, false);
+    assert!(started.success, "{:?}", started.output);
+    // Disposable test carrier. Production rotation intentionally starts unbound.
+    let endpoint = db.attach_agent_endpoint(&principal, crate::db::NewAgentEndpoint {
+        agent_id: agent.clone(), host: "ChatGPT".into(),
+        client_attachment_id: Some("checkpoint-view".into()), wake_capable: true,
+        idempotency_key: "checkpoint-endpoint".into(),
+    }).unwrap().endpoint;
+    let endpoint_id = endpoint.endpoint_id.as_str();
+    let generation = endpoint.controller_generation;
+    let claim = db.claim_next_agent_wake(&principal, &agent, endpoint_id, generation, "checkpoint-test")
+        .unwrap().unwrap();
+    let wake = &claim.wake.wake_id;
+    db.prepare_agent_wake_dispatch(&principal, &agent, endpoint_id, generation, wake,
+        &claim.attempt.attempt_id, &claim.claim_fence, &claim.consume_token).unwrap();
+    db.complete_agent_wake_delivery(&principal, &agent, endpoint_id, generation, wake,
+        &claim.attempt.attempt_id, &claim.claim_fence).unwrap();
+    db.consume_agent_wake(&principal, &agent, endpoint_id, generation, wake, &claim.consume_token).unwrap();
+    // Endpoint binding advances the Attempt generation. The initial selector
+    // must fail closed, and the accepted turn must reread its exact authority.
+    let stale_args = json!({"goal_id":goal, "expected_revision":revision, "summary":"Stale recovery point",
+        "idempotency_key":"checkpoint-stale", "handoff_attempt_ref":attempt_ref});
+    let stale = runtime.dispatch_with_auth(ToolCall::from_tool_name("checkpoint_goal", stale_args).unwrap(),
+        Some(&auth)).await;
+    assert!(!stale.success);
+    assert_eq!(stale.output["error_kind"], "agent_task_attempt_stale");
+    let live = runtime.dispatch_with_auth(ToolCall::from_tool_name("read_agent_task",
+        json!({"task_id":task_id})).unwrap(), Some(&auth)).await;
+    assert!(live.success, "{:?}", live);
+    let attempt_ref = live.output["task"]["summary"]["attempt_ref"].as_str().unwrap().to_owned();
+
+
+    let args = json!({"goal_id":goal, "expected_revision":revision, "summary":"Final recovery point",
+        "idempotency_key":"checkpoint-closeout", "handoff_attempt_ref":attempt_ref});
+    let unauthorized = runtime.dispatch_with_auth(ToolCall::from_tool_name("checkpoint_goal", args.clone()).unwrap(),
+        Some(&foreign)).await;
+    assert!(!unauthorized.success);
+    let result = runtime.dispatch_with_auth(ToolCall::from_tool_name("checkpoint_goal", args.clone()).unwrap(),
+        Some(&auth)).await;
+    assert!(result.success, "{:?}", result);
+    assert_eq!(result.output["goal"]["summary"]["revision"], revision + 1);
+    let card_ref = result.output["agent_continuation_ref"].as_str().unwrap();
+    let card = runtime.present_agent_continuation_with_selector(
+        Some(&auth), None, Some(card_ref.to_owned()), None, None, None);
+    assert!(card.success, "{:?}", card.output);
+    assert_eq!(card.output["agent_continuation"]["endpoint_id"], endpoint_id);
+    assert_eq!(card.output["agent_continuation"]["controller_generation"], generation);
+    let next = db.read_agent_task(&principal, &task_id).unwrap().summary.latest_attempt.unwrap();
+    assert_eq!(next.attempt_number, 2);
+
+    // A live Job in the successor cannot prevent exact read-only replay.
+    let access = crate::runner_http::runner_access_from_auth(Some(&auth));
+    runtime.runner_registry.start_job(
+        webcodex_runner_registry::JobStartRequest {
+            timeout_secs: 60,
+            context: webcodex_runner_registry::JobStartContext {
+                project_id: Some(project), ..Default::default()
+            },
+            ..webcodex_runner_registry::JobStartRequest::shell("checkpoint-runner", "echo fixture")
+        }, "checkpoint-owner".into(), access.as_ref(), None).await.unwrap();
+    let replay = runtime.dispatch_with_auth(ToolCall::from_tool_name("checkpoint_goal", args.clone()).unwrap(),
+        Some(&auth)).await;
+    assert!(replay.success && replay.output["replayed"] == true, "{:?}", replay);
+    assert_eq!(replay.output["agent_continuation_ref"], card_ref);
+    let mut fresh = args;
+    fresh["expected_revision"] = json!(revision + 1);
+    fresh["idempotency_key"] = json!("checkpoint-new-key");
+    let rejected = runtime.dispatch_with_auth(ToolCall::from_tool_name("checkpoint_goal", fresh).unwrap(),
+        Some(&auth)).await;
+    assert!(!rejected.success);
+    assert_eq!(rejected.output["error_kind"], "goal_handoff_jobs_active");
+    assert_eq!(db.read_goal(&principal, &goal).unwrap().summary.revision, revision + 1);
+    assert_eq!(db.read_agent_task(&principal, &task_id).unwrap().summary.latest_attempt.unwrap().attempt_id, next.attempt_id);
+}
+
+#[tokio::test]
 async fn update_goal_completion_conditions_dispatch_preserves_owner_and_revision() {
     let (_temp, _db, runtime) = runtime_with_goal_db();
     let owner = goal_activity_auth("conditions-owner");

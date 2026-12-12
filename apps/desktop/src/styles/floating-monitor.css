@@ -1,0 +1,81 @@
+.sidebar-floating-actions { padding: 8px 12px 4px; }
+.sidebar-floating-button {
+  display: flex; align-items: center; gap: 10px; width: 100%; min-height: 38px;
+  padding: 8px 10px; border: 1px solid var(--ui-border-subtle); border-radius: 10px;
+  background: var(--ui-content); color: var(--ui-text); font: inherit; font-size: 13px;
+  text-align: left; cursor: pointer; transition: border-color 140ms ease, background 140ms ease;
+}
+.sidebar-floating-button:hover { border-color: var(--ui-accent); background: var(--ui-surface-hover, var(--ui-content)); }
+.sidebar-floating-button svg { flex: 0 0 auto; color: var(--ui-text-secondary); }
+
+.floating-monitor-shell {
+  box-sizing: border-box; display: flex; flex-direction: column; gap: 14px; width: 100%;
+  min-height: 100vh; padding: 18px; overflow: auto; background: var(--ui-page, var(--ui-content));
+  color: var(--ui-text); font-family: inherit;
+}
+.floating-monitor-startup { justify-content: center; align-items: flex-start; }
+.floating-monitor-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.floating-monitor-brand { display: flex; align-items: center; gap: 10px; min-width: 0; color: var(--ui-accent); }
+.floating-monitor-brand > div { display: flex; flex-direction: column; min-width: 0; gap: 2px; }
+.floating-monitor-brand strong { color: var(--ui-text); font-size: 15px; font-weight: 700; }
+.floating-monitor-brand span { color: var(--ui-text-secondary); font-size: 12px; }
+.floating-monitor-actions { display: flex; align-items: center; gap: 4px; }
+.floating-monitor-actions button {
+  display: grid; place-items: center; width: 32px; height: 32px; border: 0; border-radius: 8px;
+  background: transparent; color: var(--ui-text-secondary); cursor: pointer;
+}
+.floating-monitor-actions button:hover { background: var(--ui-surface-hover, var(--ui-content)); color: var(--ui-text); }
+.floating-monitor-actions button:disabled { opacity: .55; cursor: default; }
+.floating-monitor-spin { animation: floating-monitor-spin 900ms linear infinite; }
+@keyframes floating-monitor-spin { to { transform: rotate(360deg); } }
+.floating-monitor-hint { margin: -6px 0 0; color: var(--ui-text-secondary); font-size: 11px; line-height: 1.45; }
+.floating-monitor-status { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; }
+.floating-monitor-status-card {
+  display: flex; flex-direction: column; gap: 8px; min-width: 0; padding: 12px;
+  border: 1px solid var(--ui-border-subtle); border-radius: 12px; background: var(--ui-content);
+}
+.floating-monitor-status-card > span { color: var(--ui-text-secondary); font-size: 11px; }
+.floating-monitor-status-card strong { display: flex; align-items: center; gap: 7px; min-width: 0; font-size: 13px; }
+.floating-monitor-status-dot { display: inline-block; flex: 0 0 auto; width: 7px; height: 7px; border-radius: 50%; background: var(--ui-text-secondary); }
+.floating-monitor-status-dot.ready { background: #16a34a; }
+.floating-monitor-status-dot.warning { background: #d97706; }
+.floating-monitor-status-dot.unknown { background: #94a3b8; }
+.floating-monitor-readiness {
+  display: flex; align-items: center; gap: 8px; min-width: 0; padding: 11px 12px;
+  border: 1px solid var(--ui-border-subtle); border-radius: 10px; background: var(--ui-content);
+}
+.floating-monitor-readiness.ready .floating-monitor-status-dot { background: #16a34a; }
+.floating-monitor-readiness.warning .floating-monitor-status-dot { background: #d97706; }
+.floating-monitor-readiness strong { font-size: 12px; }
+.floating-monitor-project { margin-left: auto; max-width: 46%; overflow: hidden; color: var(--ui-text-secondary); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
+.floating-monitor-operation {
+  display: flex; flex-direction: column; gap: 4px; padding: 12px;
+  border: 1px solid var(--ui-border-subtle); border-radius: 10px; background: var(--ui-content);
+}
+.floating-monitor-operation span { color: var(--ui-text-secondary); font-size: 11px; text-transform: uppercase; letter-spacing: .04em; }
+.floating-monitor-operation strong { font-size: 13px; }
+.floating-monitor-operation.overdue { border-color: color-mix(in srgb, #d97706 55%, var(--ui-border-subtle)); }
+.floating-monitor-sessions { display: flex; flex-direction: column; gap: 8px; min-height: 0; }
+.floating-monitor-section-heading { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.floating-monitor-section-heading h2 { margin: 0; font-size: 13px; font-weight: 650; }
+.floating-monitor-section-heading > span { min-width: 20px; padding: 2px 6px; border-radius: 999px; background: var(--ui-surface-hover, var(--ui-content)); color: var(--ui-text-secondary); font-size: 11px; text-align: center; }
+.floating-monitor-session {
+  display: flex; flex-direction: column; gap: 5px; min-width: 0; padding: 11px 12px;
+  border: 1px solid var(--ui-border-subtle); border-radius: 10px; background: var(--ui-content);
+}
+.floating-monitor-session.active { border-left: 3px solid var(--ui-accent); padding-left: 10px; }
+.floating-monitor-session-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+.floating-monitor-session-heading strong { min-width: 0; font-size: 12px; line-height: 1.4; overflow-wrap: anywhere; }
+.floating-monitor-session-heading > span { flex: 0 0 auto; color: var(--ui-text-secondary); font-size: 10px; text-align: right; }
+.floating-monitor-session-meta { overflow: hidden; color: var(--ui-text-secondary); font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
+.floating-monitor-session p { margin: 0; color: var(--ui-text-secondary); font-size: 11px; line-height: 1.45; overflow-wrap: anywhere; }
+.floating-monitor-session small { color: var(--ui-text-secondary); font-size: 10px; }
+.floating-monitor-empty, .floating-monitor-error { margin: 0; padding: 12px; color: var(--ui-text-secondary); font-size: 12px; }
+.floating-monitor-error { color: var(--ui-danger, #b45309); }
+.floating-monitor-footer { margin-top: auto; padding-top: 4px; }
+.floating-monitor-primary {
+  display: inline-flex; align-items: center; justify-content: center; gap: 8px; width: 100%; min-height: 40px;
+  padding: 9px 12px; border: 1px solid var(--ui-accent); border-radius: 10px;
+  background: var(--ui-accent); color: white; font: inherit; font-size: 12px; font-weight: 650; cursor: pointer;
+}
+.floating-monitor-primary:hover { filter: brightness(.96); }

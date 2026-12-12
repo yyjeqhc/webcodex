@@ -694,9 +694,11 @@ fn agent_task_attempt_ref_audit_keeps_canonical_ids_and_omits_fence() {
         assignee_agent_id: None,
         attempt_fence: Some(PRIVATE_FENCE.to_string()),
         attempt_controller_generation: None,
+        handoff: Some(true),
     }
     .session_log_arguments();
     assert_eq!(typed["attempt_ref"], "~ta4");
+    assert_eq!(typed["handoff"], true);
     assert_eq!(typed["attempt_fence_present"], true);
     assert!(typed.get("task_id").is_none());
     assert!(!typed.to_string().contains(PRIVATE_FENCE));
@@ -708,6 +710,7 @@ fn agent_task_attempt_ref_audit_keeps_canonical_ids_and_omits_fence() {
         assignee_agent_id: Some("wc_dagent_iavN7wEjRWeJq83v".to_string()),
         attempt_fence: Some(PRIVATE_FENCE.to_string()),
         attempt_controller_generation: Some(2),
+        handoff: None,
     }
     .session_log_arguments();
     assert_eq!(by_tuple["task_id"], "wc_agent_task_iavN7wEjRWeJq83v");
@@ -823,6 +826,7 @@ fn agent_wake_consume_audit_omits_raw_consume_token_and_payload_fields() {
         expected_controller_generation: 7,
         wake_id: "wc_wake_iavN7wEjRWeJq83v".to_string(),
         consume_token: PRIVATE_TOKEN.to_string(),
+        require_project_fence: false,
     }
     .session_log_arguments();
     assert_eq!(typed_request["consume_token_present"], true);

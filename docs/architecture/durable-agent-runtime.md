@@ -153,7 +153,7 @@ A process-local binding, a ready card or Host `ui/message` acceptance does not
 prove that a continuation model turn ran. Only exact `consume_agent_wake` supplies
 that proof; unknown delivery is never a reason to resend an effect. The carrier
 is optional and grants no Goal, Task, Project, Session or Job authority.
-For a new ChatGPT durable-Agent window, the canonical setup sequence is `create_agent_identity -> rotate_agent_continuation_endpoint -> present_agent_continuation -> normal final assistant response`. Let the current turn finalize promptly; the card/tool result alone does not end the assistant turn. Presentation can return before the MCP App has established its process-local Host binding, and the presenting model turn has no authoritative “card fully mounted” signal. Do not present the card and then continue a long coordinator/business turn or wait for wake readiness. On a later turn, `list_agent_identities.production_auto_resume_available` is the bounded readiness observation for the exact current generation; MCP App readiness still requires a separately verified `unattended` Host declaration and exact live authorized binding. ClientWindow continuity remains recovery input, not a correctness or model-liveness signal.
+For a new ChatGPT durable-Agent window, the canonical setup sequence is `create_agent_identity -> rotate_agent_continuation_endpoint -> present_agent_continuation -> normal final assistant response`. Reuse that single mounted card across subsequent Wakes and resumed turns; do not create another MCP App card per Wake or handoff. Re-present only when the current Host Window genuinely has no live View or the authorized Endpoint generation is replaced. Let the initial presenting turn finalize promptly; the card/tool result alone does not end the assistant turn. Presentation can return before the MCP App has established its process-local Host binding, and the presenting model turn has no authoritative “card fully mounted” signal. Do not present the card and then continue a long coordinator/business turn or wait for wake readiness. On a later turn, `list_agent_identities.production_auto_resume_available` is the bounded readiness observation for the exact current generation; MCP App readiness still requires a separately verified `unattended` Host declaration and exact live authorized binding. ClientWindow continuity remains recovery input, not a correctness or model-liveness signal.
 
 Runtime Console, explicit activation, and push `ContinuationAdapter` behavior retain their existing contracts. The MCP App is an optional carrier, not a scheduler or a source of Agent, Task, Goal, Project, Workflow Session, or execution authority. Ordinary WebCodex Jobs are not materialized as MCP Tasks. See [`../agent/mcp-app-continuation-experiments.md`](../agent/mcp-app-continuation-experiments.md) for the Host evidence and production mapping.
 
@@ -329,7 +329,7 @@ coding tools, and no Goal lifecycle is inferred from Session closeout.
 
 The sole current Goal Plan resource is declared by
 [`MCP_GOAL_PLAN_UI_RESOURCE_URI`](../../src/mcp/app_registry/builtin.rs)
-(`ui://webcodex/goal-plan/v11` at this revision); its current wire version is **3**.
+(`ui://webcodex/goal-plan/v13` at this revision); its current wire version is **3**.
 [Registry tests](../../src/mcp/app_registry/tests.rs) reject retired aliases.
 Goal Plan deliberately advances its canonical resource URI whenever its shipped View
 or App-tool wire changes: production Hosts may retain a same-URI View across Server
@@ -850,8 +850,10 @@ A4b intentionally separates a short pre-takeover lease from renewable bounded ac
 ```text
 TaskAttempt start
   -> short 60-second setup/pre-dispatch lease
-Endpoint carrier claim / prepare
-  -> still short pre-dispatch semantics
+Endpoint continuation created while older Wake is still post-dispatch
+  -> one bounded 21-minute queue-only reservation (no Host execution authority)
+older Wake safely retires or is exactly consumed; new Wake claims Host carrier
+  -> long queue lease reduced to at most 5-minute pre-consume dispatch window
 first durable Host dispatch outcome (dispatch_accepted | delivery_unknown)
   -> bounded 5-minute Host scheduling grace
 exact model turn bootstrap + first exact consume during that grace
@@ -868,9 +870,11 @@ abnormal/stalled model turn
   -> a new Attempt requires an explicit authorized start
 ```
 
+The 21-minute queue-only lease is created **once**, during the exact Endpoint-continuation start, only when an older `prepared`, `delivered`, or `delivery_unknown` Wake already owns the Agent's single Host dispatch slot. It covers the 15-minute conservative retirement window, a possible 5-minute predecessor scheduling grace, and 60 seconds for the successor; without a blocker the default 60-second lease is unchanged. Exact start replay cannot slide the reservation. Acquiring the successor Wake in a serializable Store transaction shortens any longer queue lease to at most `now + 5 minutes` before dispatch; this is not an actual model turn, does not extend the older Wake, and cannot promote to the 30-minute active-turn lease. Both Host-accepted and outcome-unknown unconsumed Task Wakes are eligible for retirement only after the canonical five-minute dispatch grace and exact source Attempt expiry or terminalization; old-token revocation remains atomic. A blocked queue with no available Host or a predecessor that has not reached safe retirement is not claimed or redispatched; its bounded reservation eventually expires and requires a fresh authorized Attempt. This bounded mitigation is not a guarantee of real-time Host delivery.
+
 Crossing the durable Host dispatch fence now creates a separate scheduling reservation only for an exact Task-origin Wake. The first `prepared -> dispatch_accepted | delivery_unknown` transition atomically rechecks the owned latest active/unexpired Attempt, exact assignee, exact Wake, and exact bound Endpoint/generation, then uses `max(existing_lease, now + 5 minutes)`. Delivery uncertainty gets the same reservation because the Host may already have accepted the message and exactly-once delivery forbids a blind resend. Same-generation process-local Host-binding loss or Server takeover that conservatively records an already-prepared Wake as `delivery_unknown` establishes that same one-shot grace before carrier capability is cleared; durable Endpoint replacement/expiry/detach fences the old generation instead and grants it no new grace. Dispatch replay, `delivery_unknown -> delivered` reconciliation, stale Endpoint generations, wrong Wakes, non-Task Wakes, polling, Endpoint heartbeat, and ClientWindow activity do not slide this reservation. A dispatch outcome arriving after the Attempt already expired or was superseded is still durable Wake evidence but never revives that Attempt.
 
-The first successful exact consume of an `agent_task_attempt` Wake promotes only the same latest, active, unexpired, exact-assignee Attempt whose durable A4b Endpoint execution still matches that Wake and Endpoint generation. Promotion is atomic with Wake consumption and uses `max(existing_lease, now + 30 minutes)`. Consume replay does not slide the lease. An expired, terminal, superseded, or carrier-mismatched Attempt is never revived; its already-dispatched Wake can still be consumed/ACKed without lease promotion. `inbox_changed`, `attention_event`, and `agent_wait_events` consumption never changes a TaskAttempt lease.
+The first successful exact consume of an `agent_task_attempt` Wake promotes only the same latest, active, unexpired, exact-assignee Attempt whose durable A4b Endpoint execution still matches that Wake and Endpoint generation. Promotion is atomic with Wake consumption and uses `max(existing_lease, now + 30 minutes)`. Consume replay does not slide the lease. An expired, terminal, superseded, or carrier-mismatched Attempt is never revived; its already-dispatched Wake can still be consumed/ACKed without lease promotion until safe retirement revokes the old Wake Attempt. `inbox_changed`, `attention_event`, and `agent_wait_events` consumption never changes a TaskAttempt lease.
 
 `heartbeat_agent_task_attempt` has two intentionally distinct modes. Without active-turn
 proof it preserves the ordinary A3/pre-takeover behavior: exact current Attempt fencing
@@ -890,10 +894,15 @@ renewals before expiry can support a multi-hour online turn through successive b
 Runner, Goal, Session, or Endpoint authority.
 
 This renewal depends only on durable Store truth, so a Server restart does not break an
-otherwise-current proof. Conversely, Endpoint loss/replacement advances the Attempt
-controller generation and clears the old carrier binding, so a stale model turn cannot
-renew even if it still knows the old Wake token. Expired, terminal, or superseded
-Attempts are never revived. Renewal occurs only through this explicit heartbeat
+otherwise-current proof. Natural Endpoint lease expiry and exact same-Window automatic
+carrier recovery do not revoke an already-consumed, unpinned Attempt. Its historical
+carrier binding is retained solely as active-turn lineage evidence; the expired Endpoint
+cannot accept new dispatches, and carrier recovery never extends the Attempt lease or
+creates another Attempt. Unconsumed and pinned executions remain fenced on durable
+Endpoint expiry. Explicit replacement or detach advances the Attempt controller
+generation and clears the carrier binding, including still-active consumed turns whose
+historical carrier already expired, so revoked turns cannot renew or hand off. Expired,
+terminal, or superseded TaskAttempts are never revived. Renewal occurs only through this explicit heartbeat
 mutation: consume replay, MCP App polling, Endpoint heartbeat, ClientWindow activity,
 Goal soft liveness, and ordinary model tool traffic never renew a TaskAttempt. The Goal
 / ClientWindow five-minute liveness signal remains observation evidence; only the separate fenced live-card recheck can create workflow-stall attention
@@ -926,9 +935,105 @@ and later Endpoint registration schedules the Agent again; there is no busy wait
 Message/Delivery, implicit Task failure, or lease extension. If the TaskAttempt expires
 before exact model takeover, claim/other authoritative mutation paths retire the
 pre-fence Task Wake when still possible, the old Attempt remains stale, and the existing
-Task retry/Ready semantics require an explicit new Attempt. A post-fence
+Task retry/Ready semantics permit a new Attempt; the Goal watchdog can requeue
+a narrowly eligible unconsumed Attempt. A post-fence
 `delivery_unknown` observation remains exactly consumable and is never blindly
 re-dispatched.
+
+### Execution progress observation (server watchdog)
+
+The Server independently scans bounded pages of current Task-origin Endpoint
+Wakes every 15 seconds, including unconsumed Wakes and expired leases. It uses the durable Goal/Task/Attempt
+joins and the existing Workflow Session ActionAudit links rather than the
+MCP App heartbeat. The scan is read-only and can reconstruct its observation
+after Server restart. It does not create another lifecycle or a mutable
+progress counter. A consumed Wake alone never proves that engineering started.
+
+An unconsumed Wake is waiting for Host, then overdue after 90 seconds. An
+expired Attempt remains visible until replacement or terminal Task state.
+For a Goal Task with a live carrier, `project_admission_blocked` indicates a
+fresh admission conflict or an existing Task fence that does not match the
+current carrier's canonical Window or Project. The scheduler skips its pending
+Wake and the recovery transaction checks the same durable dependency before
+creating a successor. The state is derived from persisted Goal, Task, Endpoint
+and fence records; it is not a new source of execution authority. The conflict
+must clear before recovery can proceed. An expired Attempt does not release
+its Task's original fence: ordinary reassignment of a protected Task fails
+closed and requires a separately authorized, reconciled migration. An updated
+schema recreates the derived predicate without changing Task or fence history.
+An expired consumed Attempt is reported separately as `consumed_attempt_expired`
+and cannot enter the unconsumed-recovery path. The Goal card explicitly reports
+that safe takeover is blocked. Generic Project mutation calls are not currently
+bound to the consumed Attempt fence; absence of active Jobs is insufficient to
+prove the previous turn cannot admit a later mutation. Automatic recovery of
+consumed turns requires an enforceable mutation-admission fence or authoritative
+termination evidence, not a shorter timeout.
+The execution diagnostic thresholds are 90 seconds without a correlated execution
+call, 180 seconds since the last observed execution call, and 10 minutes without
+a newer Goal checkpoint. Diagnostics, heartbeats, discovery and checkpoints
+do not count as execution calls. A successful shell/build/edit/validation call
+is correlated activity, not proof of a changed file, completed Job or productive
+progress. A bounded incomplete scan reports unknown when evidence is absent.
+Any observed active Project Job suppresses idle warnings; Project correlation
+is not Attempt-specific proof, and missing Jobs cannot establish quiescence.
+Goal Plan v13 presents only the optional diagnostic state after independent
+Goal, Session and Project authorization. No raw attempt identities or proofs
+are exposed to the card.
+
+The Server logs changes of observed diagnostic state with bounded in-memory
+deduplication. For an exact active Goal with an expired unbound Attempt (no Wake or coding
+run), or an expired, never-consumed, unpinned Endpoint Attempt, the watchdog can atomically create one successor
+Attempt and its pending Wake using the existing Task lifecycle. It requires a
+current wake-capable Endpoint, a Project reference, no observed active Project
+Jobs (including hidden Jobs), and no unresolved post-dispatch Wake on the
+Agent. Pending/claimed predecessors can be retired by the existing expiry
+logic; delivered/uncertain predecessors pass the same canonical five-minute
+Host grace and expiry retirement rule inside the watchdog transaction.
+This avoids depending on an App acquire after the read-only projection hides
+the stale Wake. The 21-minute queue reservation remains bounded for other
+notification types with longer retirement windows. The writer transaction rechecks exact latest Attempt,
+generation, Goal ownership and consumption evidence. Repeated scans and manual
+replacement races cannot create duplicate successors. The original Goal and
+Task remain unchanged in identity. This is a durable requeue, not proof of
+Host delivery or productive execution. Consumed model turns and unexpired
+leases remain outside automatic replacement; silence alone is not authority.
+A stalled Goal must resume from actual state, not from a replay of every
+individual operation. Use the existing Runner service supervisor to restart
+a failed process; verify the old execution has stopped, inspect active Jobs,
+reuse the original Goal, Task and Project, recover the existing Session or
+create a replacement only if necessary, then inspect the workspace, Git diff
+and latest checkpoint. Repeat safe validation or other repeatable work when
+results are lost. Never blindly repeat deployment, destructive actions or
+operations with unknown external effects. Existing Attempt expiry and Handoff
+contracts remain the authority boundary. No dedicated Edit receipt, outbox,
+Project enrollment or per-operation pin is required for Goal recovery.
+A suspended ChatGPT View still requires an independently scheduled Host turn;
+the Server has no model or guaranteed Host turn creation API.
+
+An explicit model-turn handoff uses the existing
+`start_agent_task_endpoint_continuation` with `handoff=true` and the exact
+current consumed, unpinned Attempt reference. Only invoke it after all external
+Jobs are terminal and the Goal checkpoint is durable, and only if work remains.
+The transaction revokes the predecessor lease with `voluntary_handoff`, creates
+one successor Attempt and its pending Task-origin Wake, and records replay
+identity using the predecessor Attempt. Exact replay after response loss or
+restart returns that same successor; it cannot slide the reservation or spawn
+another. The successor receives the existing bounded 21-minute queue reservation
+even without a blocking dispatch, not an active-turn lease. The next exact Wake
+claim and consumption use the existing fences and scheduling/takeover rules.
+A successor of a voluntary handoff remains pending during a 30-second dispatch
+grace derived from the durable predecessor termination time; this reduces the
+race with the predecessor's still-finishing Host turn, without claiming the
+Host is idle or allocating a second dispatch timer.
+A queued or unconsumed Attempt, stale fence, terminal Task, pinned carrier or
+CodingAgentRun is not eligible. The old model must stop issuing external work
+after handoff; ordinary Job authorization is separate and this is not a general
+Job cancellation or cross-domain atomic checkpoint. The Task remains active.
+No LLM, automatic model reasoning or guaranteed Host delivery is added. The
+independent scheduled recovery path remains necessary if the ChatGPT View is
+suspended or destroyed. App v26 also permits a previously bound View whose
+recovery probe reports a live Endpoint to retry after a subsequent heartbeat
+failure; a live observation is not a lease renewal.
 
 The same delivery closes repeated Endpoint-successor recovery in App protocol v15.
 Every durable recovery edge remains exactly one generation (`E1 -> E2`, `E2 -> E3`,
@@ -1039,6 +1144,17 @@ existing Wait or rewrite historical matches: the Wait target Agent remains the d
 historical subscription target validated at registration, and Window/Endpoint state is not
 used to choose Goal routing.
 
+For multi-Project Goals, assign each concurrent Task to its own explicit worker
+with an independent canonical Host Window. Fresh MCP App Goal workers enroll
+in the same per-Task Project/Attempt fence as controller Tasks. A Goal's
+correlations alone never confer Project or worker authority. The scheduler and
+watchdog target the actual assignee, not the coordinator. A protected worker
+handoff uses its original Attempt reference and the exact Project quiescence
+boundary; it atomically creates its successor without changing the Goal plan.
+The controller retains the existing atomic Goal checkpoint handoff. Historical
+unprotected turns are not retroactively certified, and a Window never gains
+multiple protected Task identities merely because they share a Goal.
+
 Recommended bounded orchestration order is: make Coordinator/Workers continuation-ready;
 create a Goal with explicit controller; create exact Tasks with explicit workers; explicitly
 associate the selected Tasks to the Goal; register the Goal-scoped `any` or `all` Wait with
@@ -1137,12 +1253,13 @@ Endpoint-backed cases below:
 | different Agent tries after expiry without reassignment | rejected; lease expiry does not transfer assignment |
 | authorized explicit reassignment, then new assignee starts | creates a new Attempt for the new current assignee |
 | Attempt 1 responds after Attempt 2 exists | Attempt 1 remains permanently stale |
-| Endpoint/carrier replacement inside one Attempt | old Attempt controller/binding is fenced |
+| Explicit Endpoint replacement/detach, including an expired historical carrier | old Attempt controller/binding is fenced |
 | CodingAgentRun dispatch response is uncertain | exact durable binding reconciles the authoritative run; no blind second run |
 | CodingAgentRun reaches terminal state | reconciliation terminalizes the exact current TaskAttempt once |
 | A4b TaskAttempt has no wake-capable Endpoint | work remains durable/pending; no Task failure and no fabricated Conversation Message |
 | A4b Wake is consumed | proves one resumed reasoning opportunity only; TaskAttempt remains active until exact completion |
-| A4b Endpoint E1 is replaced by E2 inside one Attempt | same Attempt/fence, incremented Attempt controller generation; old E1 turn is stale |
+| A4b Endpoint naturally expires and is automatically recovered after exact consumption | unpinned active turn retains its original Attempt fence and bounded lease; only that turn may hand off; E2 is a new transport carrier, not a new execution owner |
+| A4b Endpoint is replaced before consumption, or a pinned Endpoint expires | Attempt controller/binding is fenced; old transport may not grant new execution authority |
 | original continuation selector E1 has already advanced to expired E2 | same authorized Window can discover the authoritative chain and advance to E3 without reviving E1 |
 | A4b Host outcome is `delivery_unknown` after dispatch fence | no blind redispatch and no duplicate TaskAttempt |
 | Server restart | Agent Task/TaskAttempt truth and accepted replay identities survive; no second logical work item |

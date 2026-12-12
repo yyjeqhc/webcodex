@@ -579,7 +579,7 @@ fn runner_project_summary_with_shutdown(
         .unwrap_or_else(|| PathBuf::from(&project.path))
         .to_string_lossy()
         .to_string();
-    let (git_branch, git_head, git_dirty) = if probe && include_git {
+    let (git_branch, git_head, git_dirty) = if root_fingerprint.is_some() && include_git {
         let branch = run_git_capture(
             &resolved_path,
             &["rev-parse", "--abbrev-ref", "HEAD"],
@@ -602,7 +602,10 @@ fn runner_project_summary_with_shutdown(
     // temporarily project that sentinel on the wire when there is no genuine
     // project kind. New Servers ignore it in favor of `registration_source`.
     RunnerProjectSummary {
-        deferred_root_path: (!probe).then(|| project.path.clone()),
+        // Unavailable local roots require the same exact, policy-checked
+        // observation as deliberately deferred roots. A registered spelling
+        // alone cannot establish a fresh Workflow Session identity.
+        deferred_root_path: root_fingerprint.is_none().then(|| project.path.clone()),
         id: project.id.clone(),
         name: project.name.clone().or_else(|| Some(project.id.clone())),
         path: resolved_path,

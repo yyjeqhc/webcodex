@@ -7,6 +7,7 @@ mod acceptance_evidence;
 pub mod activity;
 pub(crate) mod admin_dashboard;
 mod agent_task;
+pub(crate) use agent_task::parse_agent_task_attempt_ref;
 mod agent_wait;
 mod artifact_transfer;
 mod browser_tools;

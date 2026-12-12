@@ -48,7 +48,8 @@ set -euo pipefail
 #
 # Everything is temp/isolated: never reads or controls production services, no
 # QUIC certs, no prod domains, no systemd. Environment overrides: E2E_PORT,
-# E2E_TOKEN, E2E_TIMEOUT_SECS, E2E_SKIP_RUN=1 (syntax check only), CARGO_BIN.
+# E2E_TOKEN, E2E_TIMEOUT_SECS, E2E_SKIP_RUN=1 (syntax check only), CARGO_BIN,
+# E2E_CARGO_PROFILE (dogfood by default).
 # Exit codes: 0 pass, 1 failures, 2 environment error.
 # ============================================================================
 
@@ -202,10 +203,13 @@ if [ "${E2E_SKIP_RUN:-0}" = "1" ]; then
     exit 0
 fi
 
-log "building webcodex + webcodex-runner (debug profile)"
-"$CARGO_BIN" build --quiet -p webcodex -p webcodex-runner --bins
-SERVER_BIN="$PROJECT_DIR/target/debug/webcodex-server"
-RUNNER_BIN="$PROJECT_DIR/target/debug/webcodex-runner"
+CARGO_PROFILE="${E2E_CARGO_PROFILE:-dogfood}"
+log "building webcodex + webcodex-runner ($CARGO_PROFILE profile)"
+"$CARGO_BIN" build --locked --quiet --profile "$CARGO_PROFILE" -p webcodex -p webcodex-runner --bins
+PROFILE_DIR="$CARGO_PROFILE"
+if [ "$CARGO_PROFILE" = "dev" ]; then PROFILE_DIR=debug; fi
+SERVER_BIN="$PROJECT_DIR/target/$PROFILE_DIR/webcodex-server"
+RUNNER_BIN="$PROJECT_DIR/target/$PROFILE_DIR/webcodex-runner"
 
 PORT="${E2E_PORT:-$(find_free_port)}"
 TMP_ROOT="$(mktemp -d -t webcodex-jobfail-e2e-XXXXXX)"

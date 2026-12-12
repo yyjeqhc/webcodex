@@ -24,6 +24,21 @@ pub fn desktop_shell_bootstrap_complete(
 }
 
 #[tauri::command]
+pub fn desktop_shell_show_main_window(app: AppHandle) -> DesktopResult<()> {
+    desktop_shell::show_main_window(&app)
+}
+
+#[tauri::command]
+pub async fn desktop_shell_show_floating_monitor(app: AppHandle) -> DesktopResult<()> {
+    desktop_shell::show_floating_monitor(app).await
+}
+
+#[tauri::command]
+pub fn desktop_shell_hide_floating_monitor(app: AppHandle) -> DesktopResult<()> {
+    desktop_shell::hide_floating_monitor(&app)
+}
+
+#[tauri::command]
 pub fn read_desktop_navigation(
     shell: State<'_, desktop_shell::DesktopShellState>,
 ) -> Option<desktop_shell::NavigationIntent> {

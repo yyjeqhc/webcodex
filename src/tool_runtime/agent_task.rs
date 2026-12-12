@@ -18,6 +18,107 @@ use webcodex_core::coding_agent::{
     CodingAgentConfigValue, CodingAgentRunSnapshot, CodingAgentRunState,
 };
 
+impl ToolRuntime {
+    /// Central admission for ordinary project calls and opt-in fenced Goal
+    /// windows. Hold the project permit through dispatch, not just validation.
+    pub(super) async fn admit_goal_project_invocation(
+        &self,
+        auth: Option<&AuthContext>,
+        window: Option<&crate::client_window::ClientWindow>,
+        raw_ref: Option<&str>,
+        request: &super::kernel::ToolCallRequest,
+        independent_control: bool,
+    ) -> Result<Option<webcodex_runner_registry::RuntimeCallPermit>, ToolResult> {
+        let effectful = !webcodex_tool_contracts::tool_metadata(&request.tool_name)
+            .effect.read_only_hint() || independent_control;
+        if !effectful && raw_ref.is_none() { return Ok(None); }
+        let Some(db)=self.communication_db.as_ref() else {
+            return if raw_ref.is_some() {
+                Err(attempt_selector_error("communication_store_unavailable", "Attempt authority is unavailable"))
+            } else { Ok(None) };
+        };
+        let store_error = |error| super::communication::communication_error(error, RecoveryKind::Reconcile);
+        let window_task=match window {
+            Some(w)=>db.protected_goal_window_task(w.key()).map_err(store_error)?,
+            None=>None,
+        };
+        let reference=if let Some(raw_ref)=raw_ref {
+            let index=parse_agent_task_attempt_ref(raw_ref).ok_or_else(||
+                attempt_selector_error("invalid_agent_task_attempt_ref","Expected an exact Attempt reference"))?;
+            let principal=super::communication::communication_principal(auth)?;
+            Some((principal.clone(),db.lookup_agent_task_attempt_reference(&principal,index)
+                .map_err(store_error)?.ok_or_else(||attempt_selector_error(
+                    "agent_task_attempt_ref_not_found","Attempt reference is unavailable"))?))
+        } else {None};
+        let call=super::ToolCall::from_tool_name(&request.tool_name,
+            super::sessions::strip_tool_call_expectation_metadata(request.arguments.clone())).ok();
+        let project=call.as_ref().and_then(|c|c.project())
+            .or_else(||request.arguments.get("project").and_then(Value::as_str));
+        if project.is_none() {
+            if reference.is_some() {
+                return Err(attempt_selector_error("agent_task_project_required","Attempt-bound invocation requires an exact Project tool"));
+            }
+            if window_task.is_some() && effectful {
+                // These coordination calls have their own exact durable proof.
+                let coordinated=matches!(request.tool_name.as_str(),
+                    "bootstrap_agent_conversation"|"consume_agent_wake"|"heartbeat_agent_task_attempt"|
+                    "complete_agent_task_attempt")
+                    || (request.tool_name=="checkpoint_goal"
+                        && request.arguments.get("handoff_attempt_ref").and_then(Value::as_str).is_some());
+                // A protected worker may only yield the exact Task of this
+                // Window through the independently quiescence-fenced handoff.
+                let worker_handoff = if request.tool_name == "start_agent_task_endpoint_continuation"
+                    && request.arguments.get("handoff").and_then(Value::as_bool) == Some(true) {
+                    let (task_id, _) = window_task.as_ref().expect("protected Window");
+                    let index = request.arguments.get("attempt_ref").and_then(Value::as_str)
+                        .and_then(parse_agent_task_attempt_ref);
+                    if let Some(index) = index {
+                        let principal = task_principal(auth)?;
+                        db.lookup_agent_task_attempt_reference(&principal, index).map_err(store_error)?
+                            .is_some_and(|r| r.task_id == *task_id)
+                    } else { false }
+                } else { false };
+                // MCP App coordination is independently endpoint/window fenced.
+                let app=matches!(request.tool_name.as_str(),
+                    "bind_agent_continuation"|"recover_agent_continuation_endpoint"|
+                    "get_agent_continuation_state"|"acquire_agent_continuation_wake"|
+                    "prepare_agent_continuation_wake"|"finish_agent_continuation_wake"|
+                    "unbind_agent_continuation");
+                if independent_control || !(coordinated || app || worker_handoff) {
+                    return Err(attempt_selector_error("goal_project_attempt_required",
+                        "Protected Goal Window requires an exact fenced Project operation or Attempt coordination"));
+                }
+            }
+            return Ok(None);
+        }
+        let project=project.expect("checked project");
+        let resolved=match self.resolve_project_metadata_for_auth(project,auth).await {
+            Ok(resolved)=>resolved,
+            Err(_) if reference.is_none() && window_task.is_none()=>return Ok(None),
+            Err(_)=>return Err(attempt_selector_error("agent_task_project_mismatch","Attempt Project could not be resolved")),
+        };
+        let permit=self.runner_registry.admit_goal_project_call(&resolved.resolved_id,|| {
+            if let Some(w)=window {
+                if let Some((task,protected_project))=db.protected_goal_window_task(w.key()).map_err(store_error)? {
+                    if protected_project!=resolved.resolved_id
+                        || reference.as_ref().is_none_or(|(_,r)|r.task_id!=task) {
+                        return Err(attempt_selector_error("goal_project_attempt_required",
+                            "Protected Goal Window requires the original Task Attempt on its exact Project"));
+                    }
+                }
+            }
+            db.require_goal_project_fence(&resolved.resolved_id,reference.as_ref().map(|(_,r)|r))
+                .map_err(store_error)?;
+            if let Some((principal,reference))=&reference {
+                db.validate_agent_task_project_attempt(principal,reference,&resolved.resolved_id)
+                    .map_err(store_error)?;
+            }
+            Ok(())
+        }).await?;
+        Ok(Some(permit))
+    }
+}
+
 const DEFAULT_AGENT_TASK_LIST_LIMIT: usize = 50;
 const AGENT_TASK_ATTEMPT_REF_PREFIX: &str = "~ta";
 
@@ -25,7 +126,7 @@ fn format_agent_task_attempt_ref(index: u64) -> String {
     format!("{AGENT_TASK_ATTEMPT_REF_PREFIX}{index}")
 }
 
-fn parse_agent_task_attempt_ref(raw: &str) -> Option<u64> {
+pub(crate) fn parse_agent_task_attempt_ref(raw: &str) -> Option<u64> {
     let digits = raw.strip_prefix(AGENT_TASK_ATTEMPT_REF_PREFIX)?;
     if digits.is_empty()
         || digits.len() > 19
@@ -72,7 +173,10 @@ fn agent_task_recovery_kind(
 ) -> RecoveryKind {
     match error_kind {
         "communication_store_unavailable" => store_failure_recovery,
+        "goal_task_reassignment_requires_migration" => RecoveryKind::UserAction,
         "agent_task_attempt_stale"
+        | "goal_worker_handoff_requires_quiescence"
+        | "goal_worker_handoff_fence_changed"
         | "agent_task_execution_active"
         | "agent_task_execution_outcome_unknown"
         | "agent_task_coding_run_identity_mismatch"
@@ -737,6 +841,63 @@ impl ToolRuntime {
         }
     }
 
+    /// Protected worker yields hold the same Project quiescence boundary
+    /// as Goal checkpoint handoffs, but do not mutate the Goal plan.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn start_agent_task_endpoint_continuation_authorized(
+        &self,
+        auth: Option<&AuthContext>,
+        attempt_ref: Option<String>,
+        task_id: Option<String>,
+        attempt_id: Option<String>,
+        assignee_agent_id: Option<String>,
+        attempt_fence: Option<String>,
+        attempt_controller_generation: Option<i64>,
+        handoff: bool,
+    ) -> ToolResult {
+        if handoff && task_id.is_none() && attempt_id.is_none() && assignee_agent_id.is_none()
+            && attempt_fence.is_none() && attempt_controller_generation.is_none() {
+            if let Some(index) = attempt_ref.as_deref().and_then(parse_agent_task_attempt_ref) {
+                let principal = match task_principal(auth) {
+                    Ok(principal) => principal,
+                    Err(error) => return error,
+                };
+                let Some(db) = self.communication_db.as_ref() else { return agent_task_store_unavailable(); };
+                let reference = match db.lookup_agent_task_attempt_reference(&principal, index) {
+                    Ok(Some(reference)) => reference,
+                    Ok(None) => return attempt_selector_error("agent_task_attempt_ref_not_found", "Attempt reference is unavailable"),
+                    Err(error) => return agent_task_error(error, RecoveryKind::Reconcile),
+                };
+                let project = match db.protected_goal_task_project(&principal, &reference.task_id) {
+                    Ok(project) => project,
+                    Err(error) => return agent_task_error(error, RecoveryKind::Reconcile),
+                };
+                if let Some(project) = project {
+                    let Some(auth) = auth else { return ToolResult::err("Protected worker handoff requires Project authorization"); };
+                    if !self.exact_project_visible_to_auth(auth, &project).await {
+                        return ToolResult::err("Protected worker handoff requires Project authorization");
+                    }
+                    let access = crate::runner_http::runner_access_from_auth(Some(auth));
+                    let result = self.runner_registry.with_goal_project_quiescence(
+                        access.as_ref(), &project, |quiescent| {
+                            db.handoff_fenced_goal_worker_attempt(&principal, &reference, &project, quiescent)
+                        }).await;
+                    return match result {
+                        Ok(result) => {
+                            if let Some(controller) = self.agent_continuations.as_ref() {
+                                controller.schedule_agent(&reference.assignee_agent_id);
+                            }
+                            serialized_task_success(result)
+                        }
+                        Err(error) => agent_task_error(error, RecoveryKind::Reconcile),
+                    };
+                }
+            }
+        }
+        self.start_agent_task_endpoint_continuation_with_selector(auth, attempt_ref, task_id, attempt_id,
+            assignee_agent_id, attempt_fence, attempt_controller_generation, handoff)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn start_agent_task_endpoint_continuation_with_selector(
         &self,
@@ -747,6 +908,7 @@ impl ToolRuntime {
         assignee_agent_id: Option<String>,
         attempt_fence: Option<String>,
         attempt_controller_generation: Option<i64>,
+        handoff: bool,
     ) -> ToolResult {
         let (task_id, attempt_id, assignee_agent_id, attempt_fence, attempt_controller_generation) =
             match self.resolve_agent_task_attempt_selector(
@@ -761,6 +923,31 @@ impl ToolRuntime {
                 Ok(selector) => selector,
                 Err(result) => return result,
             };
+        if handoff {
+            let principal = match task_principal(auth) {
+                Ok(principal) => principal,
+                Err(result) => return result,
+            };
+            let Some(db) = self.communication_db.as_ref() else {
+                return agent_task_store_unavailable();
+            };
+            return match db.handoff_agent_task_endpoint_continuation(
+                &principal,
+                &task_id,
+                &attempt_id,
+                &assignee_agent_id,
+                &attempt_fence,
+                attempt_controller_generation,
+            ) {
+                Ok(result) => {
+                    if let Some(controller) = self.agent_continuations.as_ref() {
+                        controller.schedule_agent(&assignee_agent_id);
+                    }
+                    serialized_task_success(result)
+                }
+                Err(error) => agent_task_error(error, RecoveryKind::Reconcile),
+            };
+        }
         self.start_agent_task_endpoint_continuation(
             auth,
             task_id,

@@ -1,24 +1,27 @@
-//! The only accepted legacy difference is omission of the new Runner restart
-//! guard. Do not normalize arbitrary unit text or infer ownership from a marker.
+//! Accept only exact historical Runner restart policies. Never normalize
+//! arbitrary unit text or infer ownership from a marker.
 use super::*;
 
 pub(super) const GUARD: &str = "RestartPreventExitStatus=2\n";
 
 pub(super) fn matches(current: &str, expected: &str) -> bool {
-    current == expected || legacy(expected).is_some_and(|old| current == old)
+    current == expected
+        || legacy(expected)
+            .is_some_and(|old| current == old || current == old.replacen(GUARD, "", 1))
 }
 
 fn legacy(expected: &str) -> Option<String> {
-    (expected.matches(GUARD).count() == 1).then(|| expected.replacen(GUARD, "", 1))
+    (expected.matches(GUARD).count() == 1 && expected.matches("\nRestart=always\n").count() == 1)
+        .then(|| expected.replacen("\nRestart=always\n", "\nRestart=on-failure\n", 1))
 }
 
-/// Explicit installation may upgrade this one historical policy difference.
-/// Existing active processes are not restarted; daemon-reload applies the guard
+/// Explicit installation may upgrade only known historical restart policies.
+/// Existing active processes are not restarted; daemon-reload applies the policy
 /// to future failures. Ownership/ExecStart and every other byte stay unchanged.
 pub(super) fn upgrade(path: &Path, expected: &str, owner: u32) -> Result<bool, ServiceError> {
-    let Some(old) = legacy(expected) else {
+    if legacy(expected).is_none() {
         return Ok(false);
-    };
+    }
     let failed = || {
         ServiceError::new(
             ServiceErrorCode::OwnershipUnknown,
@@ -37,7 +40,7 @@ pub(super) fn upgrade(path: &Path, expected: &str, owner: u32) -> Result<bool, S
     if bytes == expected {
         return Ok(false);
     }
-    if bytes != old {
+    if !matches(&bytes, expected) {
         return Err(failed());
     }
     let parent = path.parent().ok_or_else(failed)?;
@@ -49,7 +52,7 @@ pub(super) fn upgrade(path: &Path, expected: &str, owner: u32) -> Result<bool, S
             || current.ino() != before.ino()
             || current.uid() != owner
             || current.permissions().mode() != before.permissions().mode()
-            || fs::read_to_string(path).map_err(|_| failed())? != old
+            || fs::read_to_string(path).map_err(|_| failed())? != bytes
         {
             return Err(failed());
         }
@@ -78,24 +81,26 @@ mod tests {
     fn exact_old_runner_policy_can_upgrade_without_accepting_foreign_units() {
         let spec = crate::service::tests::sample_spec();
         let expected = render_unit(&spec).unwrap();
-        let old = expected.replace(GUARD, "");
+        let guarded = legacy(&expected).unwrap();
+        let old = guarded.replace(GUARD, "");
         assert_ne!(old, expected);
         assert!(matches(&old, &expected));
+        assert!(matches(&guarded, &expected));
         assert!(matches(&expected, &expected));
-        assert!(!matches(
-            &old.replace("Restart=on-failure", "Restart=always"),
-            &expected
-        ));
+        assert!(!matches(&expected.replace(GUARD, ""), &expected));
         assert!(!matches(
             &(old.clone() + "ExecStart=/tmp/other\n"),
             &expected
         ));
         let temp = crate::test_tempdir().unwrap();
         let path = temp.path().join("runner.service");
-        write_new(&path, &old).unwrap();
-        assert!(upgrade(&path, &expected, unsafe { libc::geteuid() }).unwrap());
-        assert_eq!(fs::read_to_string(&path).unwrap(), expected);
-        assert!(!upgrade(&path, &expected, unsafe { libc::geteuid() }).unwrap());
+        for historical in [&old, &guarded] {
+            fs::write(&path, historical).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(upgrade(&path, &expected, unsafe { libc::geteuid() }).unwrap());
+            assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+            assert!(!upgrade(&path, &expected, unsafe { libc::geteuid() }).unwrap());
+        }
         fs::write(&path, old.replace("Restart=on-failure", "Restart=no")).unwrap();
         assert!(upgrade(&path, &expected, unsafe { libc::geteuid() }).is_err());
     }
@@ -106,7 +111,7 @@ mod tests {
         let temp = crate::test_tempdir().unwrap();
         let path = temp.path().join("runner.service");
         let target = temp.path().join("other");
-        write_new(&target, &expected.replace(GUARD, "")).unwrap();
+        write_new(&target, &legacy(&expected).unwrap()).unwrap();
         std::os::unix::fs::symlink(&target, &path).unwrap();
         assert!(upgrade(&path, &expected, unsafe { libc::geteuid() }).is_err());
         fs::remove_file(&path).unwrap();

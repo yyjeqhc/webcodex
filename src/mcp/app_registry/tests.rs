@@ -9,8 +9,8 @@ fn bundled_app_registry_has_unique_exact_identities_and_stable_discovery() {
         "ui://webcodex/computer/v12",
         "ui://webcodex/workbench/v9",
         "ui://webcodex/work-result/v39",
-        "ui://webcodex/goal-plan/v11",
-        "ui://webcodex/agent-continuation/v25",
+        "ui://webcodex/goal-plan/v13",
+        "ui://webcodex/agent-continuation/v37",
         "ui://webcodex/job-terminal-continuation/v4",
         "ui://webcodex/docx/v2",
     ];
@@ -82,7 +82,19 @@ fn bundled_app_registry_has_unique_exact_identities_and_stable_discovery() {
         "ui://webcodex/agent-continuation/v23",
         "ui://webcodex/work-result/v38",
         "ui://webcodex/goal-plan/v10",
+        "ui://webcodex/goal-plan/v11",
+        "ui://webcodex/goal-plan/v12",
         "ui://webcodex/agent-continuation/v24",
+        "ui://webcodex/agent-continuation/v25",
+        "ui://webcodex/agent-continuation/v26",
+        "ui://webcodex/agent-continuation/v27",
+        "ui://webcodex/agent-continuation/v28",
+        "ui://webcodex/agent-continuation/v29",
+        "ui://webcodex/agent-continuation/v30",
+        "ui://webcodex/agent-continuation/v32",
+        "ui://webcodex/agent-continuation/v33",
+        "ui://webcodex/agent-continuation/v34",
+        "ui://webcodex/agent-continuation/v35",
         "ui://webcodex/job-terminal-continuation/v3",
         "ui://webcodex/job-terminal-continuation/v1",
         "ui://webcodex/job-terminal-continuation/v2",
@@ -193,6 +205,11 @@ fn bundled_app_registry_keeps_resource_csp_display_modes_and_cache_policy_separa
                     json!({
                         "availableDisplayModes": ["inline", "fullscreen"], "preferredDisplayMode": "inline",
                     })
+                );
+            } else if app.uri == MCP_AGENT_CONTINUATION_UI_RESOURCE_URI {
+                assert_eq!(
+                    contents[0]["_meta"]["openai/ui"],
+                    json!({"availableDisplayModes": ["fullscreen", "inline", "pip"], "preferredDisplayMode": "fullscreen"})
                 );
             } else if matches!(
                 app.uri,

@@ -1,3 +1,18 @@
+/// Closed, non-authoritative Host observation; never raw response content.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentHostDispatchIssue {
+    HostRejected,
+    Timeout,
+    Cancelled,
+    InvalidResponse,
+    Unsupported,
+    InvalidParams,
+    Transport,
+    PrepareUnconfirmed,
+    PreparedWithoutView,
+}
+
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(
     tag = "tool",
@@ -2035,6 +2050,10 @@ pub enum ToolCall {
         #[serde(default)]
         #[schemars(regex(pattern = "^[A-Za-z0-9_-]{1,32}$"))]
         current_step_id: Option<String>,
+        /// Exact consumed Attempt selector from read_agent_task. Mandatory on the final checkpoint of every unfinished Goal turn after Jobs finish and effects are reconciled. Omit for intermediate checkpoints. Require success before final reply; stop old work after yield.
+        #[serde(default)]
+        #[schemars(regex(pattern = "^~ta[1-9][0-9]{0,18}$"))]
+        handoff_attempt_ref: Option<String>,
         /// Required bounded recovery point; additionally limited to 2048 UTF-8 bytes.
         #[schemars(length(min = 1, max = 2048))]
         summary: String,
@@ -2350,6 +2369,12 @@ pub enum ToolCall {
         #[schemars(range(min = 1))]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         attempt_controller_generation: Option<i64>,
+        /// Yield a standalone consumed unpinned Endpoint Attempt after external work
+        /// finishes. Active Goal controller Tasks must instead use checkpoint_goal
+        /// with handoff_attempt_ref. Exact replay returns the original successor.
+        /// Omitted/false retains ordinary start/replay behavior.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        handoff: Option<bool>,
     },
 
     /// Explicitly dispatch the exact latest fenced AgentTaskAttempt to one durable CodingAgentRun.
@@ -2553,6 +2578,9 @@ pub enum ToolCall {
         expected_controller_generation: i64,
         #[schemars(regex(pattern = "^wc_host_binding_[A-Za-z0-9_-]{21}[AQgw]$"))]
         binding_id: String,
+        /// Standby View may recover an abandoned same-Window carrier, never replace a live one.
+        #[serde(default)]
+        standby: bool,
     },
 
     /// App-only same-Window recovery for one exact naturally expired Endpoint.
@@ -2627,6 +2655,8 @@ pub enum ToolCall {
         #[schemars(regex(pattern = "^wc_wake_attempt_[A-Za-z0-9_-]{16}$"))]
         attempt_id: String,
         outcome: String,
+        #[serde(default)]
+        host_issue: Option<AgentHostDispatchIssue>,
     },
 
     /// App-only best-effort withdrawal of one exact process-local Host View binding.
@@ -2713,6 +2743,10 @@ pub enum ToolCall {
         /// Agent, Endpoint, and generation; never substitute a new token or retry key.
         #[schemars(regex(pattern = "^wc_wake_consume_[A-Za-z0-9_-]{21}[AQgw]$"))]
         consume_token: String,
+        /// Request strict admission even if automatic enrollment is unavailable. Fresh eligible
+        /// Goal Tasks on canonical MCP App Windows are fenced by the server regardless of this flag.
+        #[serde(default)]
+        require_project_fence: bool,
     },
 
     /// Search/list explicit durable project Memory. Model-hidden globally and

@@ -360,6 +360,22 @@ pub fn output_schema_for_tool(name: &str) -> Option<Value> {
             "agent_continuation",
             agent_continuation_projection_schema(),
         )]),
+        "bind_agent_continuation" => wrapped_output_schema(vec![
+            ("agent_continuation", agent_continuation_projection_schema()),
+            ("endpoint_recovery_required", json!({
+                "const": true,
+                "description": "The exact Endpoint was expired. No binding or state change; invoke the separately authorized Endpoint recovery operation."
+            })),
+            ("view_superseded", json!({"const": true, "description": "Standby View must not replace a live successor."})),
+            ("state_changed", schema_type("boolean", "Whether binding changed durable state.")),
+        ]),
+        "get_agent_continuation_state" => wrapped_output_schema(vec![
+            ("agent_continuation", agent_continuation_projection_schema()),
+            ("view_superseded", json!({
+                "const": true,
+                "description": "Exact old View replaced by another same-Window binding; stop dispatching and use standby-only bind recovery without unbinding the successor."
+            })),
+        ]),
         "recover_agent_continuation_endpoint" => wrapped_output_schema(vec![
             ("agent_continuation", json!({
                 "anyOf": [agent_continuation_projection_schema(), {"type": "null"}],
@@ -647,6 +663,7 @@ pub fn output_schema_for_tool(name: &str) -> Option<Value> {
             ("already_consumed", schema_type("boolean", "True when this exact continuation had already been consumed by the same Endpoint generation.")),
             ("consumed_at_unix_ms", schema_type("integer", "Stable consume time in Unix milliseconds.")),
             ("state_changed", schema_type("boolean", "True only for the first exact consume; Inbox Delivery state is unaffected.")),
+            ("project_fence_required", schema_type("boolean", "Server-managed Goal Project admission is active; use the original exact Attempt reference for every Project effect.")),
         ]),
         _ => return None,
     };

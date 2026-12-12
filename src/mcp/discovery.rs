@@ -28,9 +28,8 @@ pub(super) fn bootstrap_description(context_sidecars: bool) -> String {
 
 pub(super) fn compact_tool(tool: &mut Value) {
     let name = tool["name"].as_str().unwrap_or_default().to_string();
-    let workbench_app_only = tool.pointer("/_meta/ui/visibility")
-        == Some(&serde_json::json!(["app"]))
-        && super::workbench::CANONICAL_TOOLS.contains(&name.as_str());
+    let app_only = tool.pointer("/_meta/ui/visibility") == Some(&serde_json::json!(["app"]));
+    let workbench_app_only = app_only && super::workbench::CANONICAL_TOOLS.contains(&name.as_str());
     if let Some(description) = tool["description"].as_str() {
         let selection = match name.as_str() {
             "list_runners" if workbench_app_only => "List authorized Runner status and capabilities. Inventory is observation, not execution authority.",
@@ -47,25 +46,25 @@ pub(super) fn compact_tool(tool: &mut Value) {
             "present_pdf" => "View one authorized project PDF in a dedicated reader. Use for PDF viewing, present_work_result for coding progress. Supply project and relative path; unchanged/untracked files supported, no Git/Session required. Pins size/SHA (20 MiB max); private App reads fail on version changes. Explicitly reopen to select a new version. Requires MCP Apps Host.",
             "get_work_result_state" => "App-only Work Result read; reauthorizes exact Project/Session; no attention, Session recording or snapshot mutation. files: advertised immutable paths; diff, UTF-8 (32 KiB/page, 256 KiB/file), or PDF (128 KiB/page, 20 MiB/file). PDF bytes use private App metadata.",
             "plugin_tool" => "Use Runner-owned Plugins via opaque bindings. Catalog selects; describe when schema/binding is missing. Reuse retained exact binding for the same Project; reconcile unknown outcomes.",
-            "call_runtime_tool" => "Call one admitted runtime tool with exact arguments; read_tool_manifest supplies its contract and allowed route. Individually reviewed tools cannot use this gateway, even if unloaded or refused by the Host. MCP App presentation needs its direct callable while Apps are enabled. Ordinary fallback retains target validation and authority checks.",
+            "call_runtime_tool" => "Call admitted tools with exact arguments; read_tool_manifest gives contract/route. No gateway for individually reviewed tools, even if unloaded or refused. MCP App presentation uses its direct callable while Apps enabled. Ordinary fallback retains validation and authority checks.",
             "create_agent_identity" => "Store one caller-owned durable Agent metadata record on this Server. Starts no model/process; creates no Endpoint, credential or Host binding. First continuation setup step; then rotate_agent_continuation_endpoint and present_agent_continuation. Same key+input replays the original identity; changed reuse conflicts. Requires its own Host-reviewed callable; no gateway fallback.",
             "rotate_agent_continuation_endpoint" => "Create/replace an owned Agent's server-local Endpoint and advance its controller generation; older generations become stale. Exact keyed replay retains the same Endpoint. Use its pinned ref for present_agent_continuation. No Host binding or readiness is established. Requires its own Host-reviewed callable; no gateway fallback.",
             "list_agent_identities" => "Read owned Agent cards or one exact Agent. production_auto_resume_available reflects the exact live Endpoint/Host binding, not scheduling or execution authority. A pinned continuation ref grants no authority. Requires its own Host-reviewed callable; no gateway fallback.",
             "prepare_goal_workflow" => "Atomically create a durable Goal correlated to one independently authorized exact Workflow Session and optional owned controller Agent. Keyed replay returns the same Goal. Host-neutral: no Endpoint, binding, Wake or readiness is created. Present the Goal separately. Requires its own Host-reviewed callable; no gateway fallback.",
             "get_goal" => "Read one exact caller-owned durable Goal and optional controller identity. Unauthorized and missing ids are existence-hidden. Correlations grant no Project, Session or execution authority. Requires its own Host-reviewed callable; no gateway fallback.",
-            "checkpoint_goal" => "Checkpoint an exact owned active Goal with current revision and idempotency key: complete selected stable steps, select at most one current step, record a bounded summary. Validate atomically; completed progress never regresses. Same keyed input replays; changed reuse conflicts. Requires its own Host-reviewed callable; no gateway fallback.",
+            "checkpoint_goal" => "Checkpoint an exact owned active Goal with current revision and idempotency key: complete selected stable steps, select at most one current step, record a bounded summary. Validate atomically; completed progress never regresses. Unfinished consumed Goal: finish Jobs and reconcile effects, pass handoff_attempt_ref; after success reuse the existing Agent Continuation card—do not present a new card for this Wake. The mounted View handles subsequent Wakes. Present only for initial setup or when no live View exists in the current Host Window. Same keyed input replays; changed reuse conflicts. Requires its own Host-reviewed callable; no gateway fallback.",
             "update_goal" => "Update an owned Goal's bounded metadata/controller or explicitly complete/cancel it using exact revision and idempotency key. Authorize the exact replacement controller independently. Finish all plan steps and verify evidence before completion; terminal state is immutable. Requires its own Host-reviewed callable; no gateway fallback.",
             "bootstrap_agent_conversation" => "Verify exact Agent/Endpoint generation; return bounded turn context without Message bodies. Only an explicit activation_idempotency_key activates an eligible pending Inbox Wake in this turn; omit it for already-dispatched Task/attention/wait Wakes. Never requests a new turn or consumes a Wake. Requires its own Host-reviewed callable; no gateway fallback.",
-            "consume_agent_wake" => "Consume one exact durable Wake after accepting its resumed model turn. Match wake_id, consume_token, endpoint_id and controller generation; stale attachments fail. Exact replay returns already_consumed without another effect. No Inbox deliveries or execution authority are consumed/granted. Requires its own Host-reviewed callable; no gateway fallback.",
-            "edit_project_files" => "Edit Project-relative or in-root absolute paths; one change per file. Default edit/replace_exact. Unique exact replace/delete can omit revision; write/delete/rename and positional/bulk edits need expected_read_revision from read_files. Supplied revisions reject stale content. Batch preflight; Runner rechecks source. Ambiguity fails closed. Stale: read_files recovery. Unknown effects: inspect before writing.",
+            "consume_agent_wake" => "Consume one exact durable Wake after accepting its resumed model turn. Match wake_id, consume_token, endpoint_id and controller generation; stale attachments fail. Exact replay returns already_consumed without another effect. Eligible fresh Goal Tasks on a canonical MCP App Window automatically require exact _wc.attempt_ref for Project effects (project_fence_required=true). Historical unprotected Tasks are not silently enrolled. No Inbox deliveries or additional execution authority are granted. Requires its own Host-reviewed callable; no gateway fallback.",
+            "edit_project_files" => "Edit in-root paths; one change per file. Default edit/replace_exact. Unique exact replace/delete can omit revision; write/delete/rename and positional/bulk need expected_read_revision. Supplied revisions reject stale content. Batch preflight; Runner rechecks source. Ambiguity fails closed. Stale: read_files recovery. Unknown effects: inspect before writing.",
             "project_validate" => "Validate Rust/Go/Python/Node; no installs. Rust scope.exclude_packages needs all_packages=true, 1–8 exact Cargo members and project_workspace_exclusions_v1. Lint requires scripts.lint (no fallback); Vitest/Jest need project_validation_node_json_v1. Structured evidence proves counts. Scripts may write/network. Pending same Job; observe_jobs, never retry. Other scope/filter/policy: read_tool_manifest.",
             "project_build" => "Build Rust/Go/Python/Node; no installs. Rust profile/targets/artifact_policy=observe: no creation/correctness/freshness proof. Rust scope.exclude_packages needs all_packages=true + project_workspace_exclusions_v1. Rust dependency_resolution_policy=offline: Cargo only, not OS sandbox. Other scope/policy: read_tool_manifest. Scripts may write/network. Pending same Job: observe_jobs, never retry/redispatch.",
             "wait_for_job_terminal" => "Optional durable terminal attention for an explicitly selected continuation workflow. Not a blocking wait and does not start a model turn. Ordinary work uses wait_for_job_readiness in the current turn and observe_jobs for results. Reuse exact keyed waits; never redispatch the Job.",
             "present_docx" => "View one authorized project DOCX in a dedicated read-only reader. Supply project and relative path; unchanged/untracked files supported, no Git/Session required. Pins size/SHA (10 MiB max); private App reads fail on version changes. Common styles only; automatic Word pagination/editing unsupported. Rendering requires MCP Apps Host. Reopen to select a new version.",
-            "present_agent_continuation" => "Present one exact Agent/Endpoint MCP App card directly. Setup: create_agent_identity -> rotate_agent_continuation_endpoint -> this tool. Give a normal final assistant response; card/tool result alone does not finalize the turn. Presentation is not wake readiness; later check list_agent_identities.production_auto_resume_available.",
+            "present_agent_continuation" => "Present exact Agent/Endpoint in current Host Window only at setup or without live View; reuse for Wakes. Setup: create_agent_identity -> rotate_agent_continuation_endpoint -> present. Use current ref; never rotate blindly. Give a normal final assistant response; card/tool result alone does not finalize the turn. Presentation is not wake readiness; later check production_auto_resume_available.",
             "present_job_terminal_continuation" => "Present an exact owned waiting wait_id as an MCP App card after independent work. Give a normal final assistant response; card/tool result alone does not finalize the turn. Reauthorizes wait/Job; never starts or retries execution. Triggered waits stay in this turn; auto-resume needs a verified unattended Host and exact binding.",
             "start_agent_task_attempt" => "Create one leased fenced Attempt for the explicit current assignee. Returns attempt_id, attempt_fence, and attempt_ref. Exact keyed retry returns that same Attempt. Does not dispatch CodingAgent, Job, Wake, or Endpoint work.",
-            "start_agent_task_endpoint_continuation" => "Select the Endpoint continuation for one exact live AgentTaskAttempt. Pass attempt_ref or task, attempt, assignee, fence, and controller generation. Does not choose an Endpoint or grant CodingAgent authority. A stale ref fails closed and is not rewritten onto a later attempt or generation.",
+            "start_agent_task_endpoint_continuation" => "Select Endpoint continuation for exact live Attempt (ref or tuple). Standalone/Goal worker handoff=true yields consumed unpinned Attempt; protected worker needs original ref and quiescent Project. Goal controller uses checkpoint_goal(handoff_attempt_ref). Atomic replay returns same successor; stop old work. Pending is not Host success. No new execution authority.",
             _ => description,
         };
         // Bootstrap carries Project/Session authority and uncertain-startup
@@ -100,18 +99,20 @@ pub(super) fn compact_tool(tool: &mut Value) {
                 }
             }
         }
+        compact_discovery_validation_annotations(schema);
+        if app_only {
+            // Private App controllers consume exact schemas, not model selection
+            // prose. Preserve every validation constraint; omit redundant
+            // descriptive annotations only in this compact discovery copy.
+            strip_schema_descriptions(schema);
+        }
+        // Retain the invocation-envelope marker on every advertised wrapper,
+        // including App-only descriptors.
         if let Some(envelope) = schema.pointer_mut("/properties/_wc") {
             strip_wrapper_descriptions(envelope);
             envelope["description"] = Value::String(
-                "Optional invocation sidecars; omit when unused. Never grants authority.".into(),
+                "Optional invocation sidecars; no authority.".into(),
             );
-        }
-        compact_discovery_validation_annotations(schema);
-        if workbench_app_only {
-            // These exact schemas are consumed by the bundled controller, not
-            // model selection. Keep every validation constraint without repeating
-            // canonical field prose in the Host discovery transport.
-            strip_schema_descriptions(schema);
         }
     }
 }

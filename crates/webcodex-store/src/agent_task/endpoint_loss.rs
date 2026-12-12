@@ -6,12 +6,32 @@ use super::{replace_agent_task_attempt_controller_in_transaction, AttemptAuthori
 use crate::store_primitives::{store_error, CommunicationPrincipal, CommunicationStoreError};
 use rusqlite::{params, Transaction};
 
+/// Transport expiry is not a revocation of an already accepted model turn.
+/// Explicit replacement/detach remains an authority transition.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum EndpointLossKind {
+    BindingLost,
+    LeaseExpired,
+    ExplicitRevocation,
+}
+
+impl EndpointLossKind {
+    pub(crate) fn fences_controller(self) -> bool {
+        self != Self::BindingLost
+    }
+
+    fn preserves_consumed_turn(self) -> bool {
+        self == Self::LeaseExpired
+    }
+}
+
 pub(crate) fn fence_agent_task_controllers_for_endpoint_loss(
     transaction: &Transaction<'_>,
     agent_id: &str,
     endpoint_id: &str,
     endpoint_controller_generation: i64,
     now: i64,
+    loss: EndpointLossKind,
 ) -> Result<(), CommunicationStoreError> {
     let controllers = {
         let mut statement = transaction
@@ -28,12 +48,14 @@ pub(crate) fn fence_agent_task_controllers_for_endpoint_loss(
                    AND w.target_agent_id = ?3 AND w.trigger_kind = 'agent_task_attempt'
                    AND t.latest_attempt_id = a.attempt_id AND t.state = 'active'
                    AND a.assignee_agent_id = ?3 AND a.state = 'active'
-                   AND a.lease_expires_at_unix_ms > ?4",
+                   AND a.lease_expires_at_unix_ms > ?4
+                   AND (?5 = 0 OR e.pinned_endpoint_id IS NOT NULL
+                        OR w.state != 'consumed' OR w.consumed_at_unix_ms IS NULL)",
             )
             .map_err(store_error)?;
         let rows = statement
             .query_map(
-                params![endpoint_id, endpoint_controller_generation, agent_id, now],
+                params![endpoint_id, endpoint_controller_generation, agent_id, now, loss.preserves_consumed_turn() as i64],
                 |row| {
                     Ok((
                         row.get::<_, String>(0)?,
@@ -90,7 +112,7 @@ pub(crate) fn clear_endpoint_execution_bindings_for_endpoint_loss_in_transaction
     endpoint_id: &str,
     controller_generation: i64,
     now: i64,
-    fence_task_controller: bool,
+    loss: EndpointLossKind,
 ) -> Result<(), CommunicationStoreError> {
     transaction
         .execute(
@@ -102,13 +124,16 @@ pub(crate) fn clear_endpoint_execution_bindings_for_endpoint_loss_in_transaction
                    SELECT wake_id FROM wc_agent_wakes
                    WHERE target_agent_id = ?3 AND trigger_kind = 'agent_task_attempt'
                      AND (?5 != 0 OR state = 'claimed')
+                     AND (?6 = 0 OR wc_agent_task_endpoint_executions.pinned_endpoint_id IS NOT NULL
+                          OR state != 'consumed' OR consumed_at_unix_ms IS NULL)
                )",
             params![
                 endpoint_id,
                 controller_generation,
                 agent_id,
                 now,
-                fence_task_controller as i64,
+                loss.fences_controller() as i64,
+                loss.preserves_consumed_turn() as i64,
             ],
         )
         .map_err(store_error)?;

@@ -86,6 +86,8 @@ export type GoalPlanProjection = {
   workflow_session_count: number;
   activity: GoalActivityObservation;
   continuity: GoalContinuityObservation;
+  /** Server observation only; absence or inactivity does not prove a turn ended. */
+  execution_progress?: string | null;
 };
 
 export type GoalRaw = {

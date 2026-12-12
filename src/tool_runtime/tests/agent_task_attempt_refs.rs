@@ -86,6 +86,7 @@ fn continue_ref(
         None,
         None,
         None,
+        false,
     )
 }
 
@@ -171,6 +172,7 @@ fn agent_task_attempt_ref_continues_the_pinned_tuple_and_fails_closed() {
         None,
         None,
         None,
+        false,
     );
     assert_eq!(
         partial.output["error_kind"],
@@ -184,6 +186,7 @@ fn agent_task_attempt_ref_continues_the_pinned_tuple_and_fails_closed() {
         None,
         None,
         None,
+        false,
     );
     assert_eq!(
         mixed.output["error_kind"],

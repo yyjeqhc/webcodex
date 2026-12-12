@@ -7,7 +7,7 @@ Gateway tools. This procedure is the dogfood/publication gate for future changes
 to continuation behavior or Host integration. It does not itself establish Host
 readiness or authorize deployment.
 
-The Agent View uses `ui://webcodex/agent-continuation/v25`. A valid ref-only
+The Agent View uses `ui://webcodex/agent-continuation/v37`. A valid ref-only
 presentation input waits for the initial Server result to resolve the exact
 identity; the ref itself never grants identity or authority. This fixes the
 previous initialization teardown when the Host delivered ref-only tool input
@@ -20,6 +20,13 @@ The [MCP Apps input notification](https://apps.extensions.modelcontextprotocol.i
 allows `arguments` to be omitted. Such notifications preserve an already
 selected identity or keep waiting for one, rather than tearing down the card.
 Explicit malformed or conflicting selectors still fail closed.
+After a Host cancellation or timeout, the same View may retry its exact
+server-side endpoint recovery after cooldown. This does not retry Host
+message dispatch, and a definitive refusal never rearms endpoint recovery.
+
+## Dedicated foreground view
+
+The Agent Continuation App declares fullscreen as its preferred display mode and requests fullscreen before PiP when the Host offers both. This is a ChatGPT-hosted full-screen view, not a new top-level browser tab: MCP Apps exposes inline, fullscreen, and pip, but no API for creating a separate browser tab that inherits the active Host bridge. For a dedicated-tab workflow, open the ChatGPT conversation in its own browser tab and keep that tab in the foreground. A background browser tab can still be throttled; returning to the foreground triggers an immediate authoritative reconciliation, but display mode does not guarantee background Host scheduling. Durable Wake/Attempt state remains authoritative and ambiguous dispatches are never blindly resent.
 
 ## Local and Host evidence
 
@@ -61,9 +68,71 @@ its exact durable terminal wait and present that still-waiting wait. Handle a
 Job that already terminated in the current turn instead of presenting it.
 
 After the presentation tool result, output a normal assistant final response
-and ensure the original turn has finished. Do not click, send another user
-message or use a current-turn wait to manufacture the later turn. Leave the
-conversation visible for foreground cases; switch away for background cases.
+and ensure the original turn has finished **before creating the test Wake**.
+Do not create a Task Attempt and call `start_agent_task_endpoint_continuation`
+in the still-streaming setup turn: the App can prepare and issue `ui/message`
+before the Host is ready to accept a new chat turn, producing an inconclusive
+post-fence `delivery_unknown`. This is a suspected Host scheduling race, not
+proof of the particular cause without a redacted Host result. Voluntary Task
+handoff now has a durable 30-second claim grace derived from the predecessor's
+terminal timestamp. It neither proves Host idleness nor resends an ambiguous
+dispatch. Measure it against actual consecutive consumed Wakes before declaring
+live recovery complete. The Agent card waits at most 60 seconds for the single
+`ui/message` response (ordinary tool calls retain their 10-second timeout).
+During that wait, the v29 candidate renews only the exact existing Endpoint
+and binding every 15 seconds, independently of serial dispatch. It cannot
+acquire or prepare another Wake, change the controller, or prove Host
+acceptance. A transient renewal failure remains bounded by the original
+Host request; normal coordination reconciles the result afterward. Local
+regression is not evidence that the production Host keeps the View mounted.
+The c37c6810 production run observed three completed real turns (Attempts
+10–12), then an unconsumed dispatch and automatic successor Endpoint and
+Attempts. Nine uninterrupted rounds and failure-to-consume recovery are
+not established. The v30 candidate also rearms the bounded restart-rebind budget only after a separately verified healthy heartbeat, and resets the per-binding attempt budget when process-local binding is lost. Repeated restart tests are not proof of Host turn creation; treat v30 as a candidate until actual consumption.
+The v31 candidate preserves ordinary Chat and selects one documented message
+interface before claiming a Wake. If the Host declares text message capability,
+use standard `ui/message`. A present declaration without text prevents binding;
+do not route around it. The 2026-01-26 handshake did not require that capability
+field, so absence is unknown. In that compatibility case only, feature-detect
+the official `window.openai.sendFollowUpMessage` alias before dispatch; otherwise
+retain the standard route as unverified. Display a closed route label, not raw
+Host metadata. The alias uses the same Prepared envelope, bounded call and
+finish/consume ledger; a void/malformed return remains delivery_unknown.
+Never try another interface following a rejection or uncertain dispatch.
+Neither advertised capabilities nor an exposed alias prove unattended delivery;
+Host permissions and user confirmation remain authoritative. Validate actual
+ordinary-Chat new turns before declaring the carrier operational.
+Every unfinished Goal turn with an exact consumed controller Attempt MUST end
+with successful final `checkpoint_goal(handoff_attempt_ref=...)`, after all Jobs
+finish and uncertain effects are reconciled. Obtain the exact current Attempt
+selector from `read_agent_task` and revision from `get_goal`; never substitute an
+ordinary checkpoint, report, Git commit, or test result for this mandatory yield.
+If it fails, reconcile the exact result or report the blocker, not successful
+handoff. A manual turn without a consumed Attempt must establish authorized
+continuation or report that authority gap.
+The store rejects standalone new handoff for a Task correlated to an active Goal
+controlled by its assignee (`goal_handoff_checkpoint_required`); non-Goal Task
+handoff and inert exact replay remain supported.
+The Server reauthorizes the Task Project and Goal controller correlation, then
+commits the checkpoint, predecessor fence revocation, sole successor Attempt,
+and pending Wake in the same SQLite transaction. Ordinary checkpoints omit
+the selector and never yield. Exact replay remains inert even if the successor
+has active Jobs. Failed validation or transaction rollback changes neither
+Goal nor Task. The existing handoff grace and native Watchdog are retained;
+this is an explicit final-checkpoint signal, not an inference of Host turn
+completion from idle telemetry. The current MCP Host has no authoritative
+turn-end callback; a vanished consumed turn without final-checkpoint intent
+remains diagnostic until its recovery authority is established. A queued
+successor is not proof of a new Host turn. Test recovery across reopens and
+independent production Wakes separately.
+
+If an old finish acknowledgement keeps failing, only acquisition of an exact
+distinct successor releases the local pending finish; a read projection or
+empty acquisition is insufficient. An optional closed `host_issue` observation accompanies `delivery_unknown` finish requests (not accepted dispatches); it survives finish retries and is available to the existing typed audit projection and authorized Server warning logs. No raw Host error, message, or token is sent for diagnosis. It does not authorize redispatch or prove new-turn creation; legacy carriers may omit the field. Trigger test
+work from a genuinely delayed, independent event, never a self-sent in-turn
+message. Do not click or send another user message to manufacture the next
+turn. Leave the conversation visible for foreground cases; switch away for
+background cases.
 
 | Card | Delay | Visibility | Required observation |
 | --- | --- | --- | --- |

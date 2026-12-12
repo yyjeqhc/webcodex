@@ -174,7 +174,7 @@ pub use job_updates::{
 };
 pub use jobs::{command_preview, process_preview, script_preview, COMMAND_PREVIEW_MAX_CHARS};
 pub use maintenance::{
-    MaintenanceGrant, MaintenanceScope, MaintenanceStore, SavedMaintenanceLease,
+    MaintenanceGrant, MaintenanceScope, MaintenanceStore, RuntimeCallPermit, SavedMaintenanceLease,
 };
 pub(crate) use protocol::AcceptedRunnerProtocol;
 pub use reconciliation::recovery_timeout_sweep;

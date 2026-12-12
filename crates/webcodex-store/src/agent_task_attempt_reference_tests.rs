@@ -62,6 +62,42 @@ fn assigned_task(
 }
 
 #[test]
+fn project_attempt_admission_rejects_expiry_and_never_retargets_successor() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Database::open(&tmp.path().join("project-fence.db")).unwrap();
+    let owner = principal('a');
+    let foreign = principal('b');
+    let assignee = agent(&db, &owner, "project-fence-agent");
+    let project = "agent:runner:project";
+    let task = db.create_agent_task_at(&owner, NewAgentTask {
+        title: "Fenced project".into(), instruction: "Recover exact Attempt".into(),
+        assignee_agent_id: Some(assignee.clone()), source_conversation_id: None,
+        source_message_id: None, referenced_project_id: Some(project.into()),
+        idempotency_key: "project-fence-task".into(),
+    }, T0).unwrap().task.summary.task_id;
+    let first = db.start_agent_task_attempt_at(&owner, &task, &assignee, "first", T0).unwrap();
+    let reference = db.get_or_create_agent_task_attempt_reference(
+        &owner, &task, &first.attempt.attempt_id, &assignee, &first.attempt_fence,
+        first.attempt.attempt_controller_generation, T0,
+    ).unwrap();
+    assert!(db.validate_agent_task_project_attempt_at(&owner, &reference, project, T0+1).is_ok());
+    assert_eq!(db.validate_agent_task_project_attempt_at(&owner, &reference,
+        "agent:runner:other", T0+1).unwrap_err().code(), "agent_task_project_mismatch");
+    assert!(db.validate_agent_task_project_attempt_at(&foreign, &reference, project, T0+1).is_err());
+    let expiry = first.attempt.lease_expires_at_unix_ms;
+    assert_eq!(db.validate_agent_task_project_attempt_at(&owner, &reference, project,
+        expiry).unwrap_err().code(), "agent_task_attempt_stale");
+    let second = db.start_agent_task_attempt_at(&owner, &task, &assignee, "second", expiry+1).unwrap();
+    let successor = db.get_or_create_agent_task_attempt_reference(
+        &owner, &task, &second.attempt.attempt_id, &assignee, &second.attempt_fence,
+        second.attempt.attempt_controller_generation, expiry+1,
+    ).unwrap();
+    assert!(db.validate_agent_task_project_attempt_at(&owner, &successor, project, expiry+2).is_ok());
+    assert_eq!(db.validate_agent_task_project_attempt_at(&owner, &reference, project,
+        expiry+2).unwrap_err().code(), "agent_task_attempt_stale");
+}
+
+#[test]
 fn agent_task_attempt_references_pin_generation_and_do_not_retarget() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("attempt-refs.db");

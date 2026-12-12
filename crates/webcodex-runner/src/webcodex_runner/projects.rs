@@ -318,6 +318,25 @@ mod durability_tests {
             serde_json::json!(summary.root_fingerprint)
         );
         assert_eq!(std::fs::read_to_string(&file).unwrap(), content);
+
+        // A deleted local root is not a valid path-only Session identity.
+        // Preserve the registration so explicit access can re-probe it.
+        std::fs::remove_dir(&root).unwrap();
+        let missing = runner_project_summary(&project, 2, true);
+        assert_eq!(missing.root_fingerprint, None);
+        assert_eq!(missing.deferred_root_path.as_deref(), Some(project.path.as_str()));
+        assert_eq!(missing.revision, summary.revision);
+        assert_ne!(probe(&policy, &payload).exit_code, Some(0));
+        std::fs::create_dir(&root).unwrap();
+        let restored = probe(&policy, &payload);
+        assert_eq!(restored.exit_code, Some(0), "{restored:?}");
+        let observed: serde_json::Value = serde_json::from_str(&restored.stdout.unwrap()).unwrap();
+        assert_eq!(observed["root_fingerprint"], output["root_fingerprint"]);
+        assert_eq!(observed["revision"], output["revision"]);
+        let restored_summary = runner_project_summary(&project, 3, false);
+        assert_eq!(restored_summary.root_fingerprint, summary.root_fingerprint);
+        assert_eq!(restored_summary.deferred_root_path, None);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), content);
         #[cfg(unix)]
         {
             let other = tmp.path().join("other");

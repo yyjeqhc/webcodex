@@ -2879,6 +2879,46 @@ async fn job_inventory_recovers_python_script_without_changing_semantic_identity
     }
 }
 
+#[tokio::test]
+async fn job_inventory_registration_accepts_canonical_execution_purposes() {
+    for purpose in webcodex_core::workflow_session_contract::EXECUTION_PURPOSE_VALUES {
+        let registry = RunnerRegistry::default();
+        let mut snapshot = standalone_snapshot("purpose-running", "running");
+        snapshot.context.purpose = Some((*purpose).to_string());
+        register(
+            &registry,
+            INSTANCE_A,
+            ShellJobInventory {
+                active_complete: true,
+                jobs: vec![snapshot.clone()],
+            },
+        )
+        .await;
+
+        let restored = registry.get_job(&snapshot.job_id).await.unwrap();
+        assert_eq!(restored.status, "running");
+        assert_eq!(restored.purpose.as_deref(), Some(*purpose));
+    }
+
+    for purpose in ["unknown", "Service", "service "] {
+        let registry = RunnerRegistry::default();
+        let mut snapshot = standalone_snapshot("purpose-invalid", "running");
+        snapshot.context.purpose = Some(purpose.to_string());
+        let error = registry
+            .register(register_request(
+                INSTANCE_A,
+                ShellJobInventory {
+                    active_complete: true,
+                    jobs: vec![snapshot],
+                },
+            ))
+            .await
+            .unwrap_err();
+        assert!(error.contains("job inventory purpose is invalid"), "{error}");
+        assert!(registry.list_jobs(Some(10)).await.is_empty());
+    }
+}
+
 #[test]
 fn job_inventory_accepts_javascript_structured_script_context() {
     let mut javascript = standalone_snapshot("javascript-running", "running");

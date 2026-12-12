@@ -58,6 +58,8 @@ pub(crate) struct ToolCallRequest {
 pub(crate) struct ToolInvocationMetadata {
     /// Explicit presentation request; never dispatch or continuation authority.
     pub(crate) compact_execution: bool,
+    /// Exact Attempt reference, validated independently of recorder provenance.
+    pub(crate) attempt_ref: Option<String>,
     /// Adapter-selected discovery subset, bounded by the static registry. This
     /// only narrows catalog visibility; dispatch never consults it for authority.
     pub(crate) discovery_tools: Option<std::collections::BTreeSet<String>>,
@@ -403,6 +405,21 @@ impl ToolRuntime {
         let context = ToolCallContext {
             session_id: canonical_recording_session_id.as_deref(),
             ..context
+        };
+        // An explicitly pinned Attempt must be validated before any business
+        // dispatch, including specialized gateways or control sidecar effects.
+        let independent_control=control.is_some() || recorder_metadata.session_message_resolution.is_some();
+        if invocation_metadata.attempt_ref.is_some() && independent_control {
+            return ToolCallOutcome::rejected(ToolCallErrorStatus::InvalidArguments {
+                message: "Attempt-bound invocation cannot combine independent control mutations".into(),
+            });
+        }
+        let _attempt_project_permit=match self.admit_goal_project_invocation(
+            context.auth, context.window, invocation_metadata.attempt_ref.as_deref(),
+            &request, independent_control,
+        ).await {
+            Ok(permit)=>permit,
+            Err(result)=>return ToolCallOutcome::rejected_result(result),
         };
         // Action-dependent gateways resolve exact policy before the generic
         // static Session/permission lifecycle and own one specialized ledger.

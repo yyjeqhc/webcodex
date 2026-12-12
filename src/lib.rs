@@ -17,6 +17,7 @@ mod admin_project_lifecycle;
 #[cfg(test)]
 mod agent_continuation_tests;
 mod agent_wake;
+mod goal_wake_recovery;
 mod audit_http;
 mod auth;
 mod client_window;
@@ -821,6 +822,83 @@ explicitly allow remote shared-key auth."
         loop {
             interval.tick().await;
             runner_http::recovery_timeout_sweep(&sweep_registry).await;
+        }
+    });
+    // Observe durable Goal execution independently of any MCP App View.
+    // Only expired unbound Attempts or never-consumed Wakes with no uncertain dispatch can be
+    // requeued automatically. Consumed-turn silence remains diagnostic.
+    let progress_db = db.clone();
+    let progress_registry = runner_registry.clone();
+    let progress_continuations = tool_runtime.agent_continuations.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(
+            webcodex_store::EXECUTION_PROGRESS_SWEEP_INTERVAL_SECS,
+        ));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut cursor: Option<(String, String)> = None;
+        let mut seen = std::collections::HashMap::new();
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            let scan_db = progress_db.clone();
+            let scan_cursor = cursor.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                scan_db.execution_progress_page(
+                    chrono::Utc::now().timestamp_millis(),
+                    scan_cursor.as_ref().map(|(g, t)| (g.as_str(), t.as_str())),
+                )
+            }).await;
+            match result {
+                Ok(Ok(page)) => {
+                    cursor = page.next_cursor;
+                    let projects: Vec<&str> = page.observations.iter()
+                        .filter_map(|row| row.project_id.as_deref()).collect();
+                    let active_jobs = progress_registry.count_watchdog_active_project_jobs(&projects).await;
+                    for row in page.observations {
+                        let state = row.state_with_active_project_jobs(row.project_id.as_ref()
+                            .and_then(|project| active_jobs.get(project)).copied().unwrap_or(0));
+                        if matches!(state,webcodex_store::ExecutionProgressState::AttemptExpired |
+                            webcodex_store::ExecutionProgressState::UnconsumedRecoveryExhausted |
+                            webcodex_store::ExecutionProgressState::ConsumedAttemptExpired)
+                            && goal_wake_recovery::recover_expired_attempt(
+                                &progress_db, &progress_registry, progress_continuations.as_ref(), &row,
+                            ).await
+                        {
+                            continue;
+                        }
+                        if seen.len() >= 1024 { seen.clear(); }
+                        let key = (row.goal_id.clone(), row.attempt_id.clone(), row.attempt_controller_generation);
+                        if seen.insert(key, state) == Some(state) { continue; }
+                        use webcodex_store::ExecutionProgressState::*;
+                        match state {
+                            ProjectAdmissionBlocked => {
+                                tracing::warn!(goal_id = %row.goal_id, task_id = %row.task_id,
+                                    attempt_id = %row.attempt_id,
+                                    "Project admission blocked by durable Fence conflict; no automatic replacement until the dependency changes");
+                            }
+                            UnconsumedRecoveryExhausted | ConsumedRecoveryExhausted => {
+                                tracing::warn!(goal_id = %row.goal_id, task_id = %row.task_id,
+                                    attempt_id = %row.attempt_id,
+                                    "Automatic Wake recovery budget exhausted; explicit owner recovery required");
+                            }
+                            ConsumedAttemptExpired => {
+                                tracing::warn!(goal_id = %row.goal_id, task_id = %row.task_id,
+                                    attempt_id = %row.attempt_id,
+                                    "Consumed Attempt expired without terminal handoff; replacement blocked until prior execution is fenced");
+                            }
+                            WakeUnconsumed | AttemptExpired | NoObservedStart | NoRecentExecutionEvidence | CheckpointOverdue => {
+                                tracing::warn!(goal_id = %row.goal_id, task_id = %row.task_id,
+                                    attempt_id = %row.attempt_id, state = ?state,
+                                    "Execution progress watchdog: correlated evidence overdue; recovery authority not established");
+                            }
+                            _ => tracing::debug!(goal_id = %row.goal_id, attempt_id = %row.attempt_id,
+                                state = ?state, "Execution progress watchdog observation"),
+                        }
+                    }
+                }
+                Ok(Err(error)) => tracing::warn!("execution progress scan failed: {error}"),
+                Err(error) => tracing::warn!("execution progress scan worker failed: {error}"),
+            }
         }
     });
     // Low-frequency bounded cleanup of expired/revoked/used authentication

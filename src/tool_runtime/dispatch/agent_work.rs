@@ -82,7 +82,8 @@ impl ToolRuntime {
                 assignee_agent_id,
                 attempt_fence,
                 attempt_controller_generation,
-            } => self.start_agent_task_endpoint_continuation_with_selector(
+                handoff,
+            } => self.start_agent_task_endpoint_continuation_authorized(
                 auth,
                 attempt_ref,
                 task_id,
@@ -90,7 +91,8 @@ impl ToolRuntime {
                 assignee_agent_id,
                 attempt_fence,
                 attempt_controller_generation,
-            ),
+                handoff.unwrap_or(false),
+            ).await,
 
             ToolCall::StartAgentTaskCodingRun {
                 project,

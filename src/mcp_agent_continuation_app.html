@@ -8,7 +8,9 @@
 :root { color-scheme: light dark; font: 13px/1.45 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
 * { box-sizing: border-box; }
 body { margin: 0; padding: 12px; color: CanvasText; background: Canvas; }
-.card { display: grid; gap: 9px; }
+body[data-display-mode="fullscreen"] { min-height: 100vh; padding: clamp(20px, 4vh, 48px); }
+.card { display: grid; gap: 9px; width: min(100%, 960px); margin-inline: auto; }
+body[data-display-mode="fullscreen"] .card { align-content: start; gap: 16px; }
 .header { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
 h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
 .badge { padding: 2px 7px; border: 1px solid color-mix(in srgb, CanvasText 22%, transparent); border-radius: 999px; font-size: 11px; white-space: nowrap; }
@@ -16,20 +18,24 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
 .summary b { color: CanvasText; font-weight: 600; }
 .meta { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 6px 14px; font-size: 12px; color: color-mix(in srgb, CanvasText 72%, transparent); }
 .meta b { color: CanvasText; font-weight: 600; overflow-wrap: anywhere; }
-#diagnostics[hidden] { display: none; }
+#diagnostics[hidden], #display-mode[hidden] { display: none; }
+.display-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.display-controls button { font: inherit; min-height: 32px; padding: 4px 10px; border: 1px solid color-mix(in srgb, CanvasText 22%, transparent); border-radius: 7px; color: CanvasText; background: Canvas; cursor: pointer; }
 .status { min-height: 1.4em; font-size: 11px; color: color-mix(in srgb, CanvasText 60%, transparent); }
 </style>
 </head>
 <body>
 <main class="card" aria-live="polite">
   <div class="header"><h1 id="agent">Agent</h1><span id="binding" class="badge">Connecting</span></div>
-  <div class="summary">Queued work <b id="queued">0</b></div>
+  <div class="summary">Queued inbox <b id="queued">0</b> · Wake <b id="wake">None</b></div>
+  <div class="summary">Host route <b id="host-route">Detecting…</b></div>
+  <div class="summary">Dedicated view · Keep this ChatGPT tab in the foreground for live Host updates</div>
   <div id="waitSummary" class="summary" hidden>Wait <b id="waitState">Waiting</b> · matched <b id="waitMatches">0</b></div>
   <div id="status" class="status">Connecting…</div>
+  <div class="display-controls"><button id="display-mode" type="button" hidden>Float window</button><span id="display-status" class="status" role="status"></span></div>
   <div id="diagnostics" class="meta" hidden>
     <span>Endpoint generation <b id="generation">—</b></span>
     <span>Controller <b id="visibility">Foreground</b></span>
-    <span>Wake <b id="wake">None</b></span>
     <span>Wake revision <b id="revision">—</b></span>
     <span>Dispatch <b id="dispatch">Idle</b></span>
   </div>
@@ -62,8 +68,23 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
     "projection-wake-state-invalid", "projection-recovery-invalid", "host-binding-missing", "host-binding-invalid",
     "host-bound-not-true", "unexpected",
   ]);
-  const SAFE_HOST_FAILURE_KINDS = new Set(["bridge-error", "bridge-timeout", "bridge-cancelled", "malformed-result"]);
+  const SAFE_HOST_FAILURE_KINDS = new Set(["bridge-error", "bridge-timeout", "bridge-cancelled", "malformed-result", "host-rejected"]);
+  // Closed diagnostic labels only: never retain Host response bodies or a Wake payload.
+  const HOST_DISPATCH_ISSUES = Object.freeze({
+    host_rejected: "Host reported rejection",
+    timeout: "Host reply timed out",
+    cancelled: "Host cancelled the request",
+    invalid_response: "Host reply had an invalid shape",
+    unsupported: "Host does not recognize ui/message",
+    invalid_params: "Host rejected message parameters",
+    transport: "Host transport error",
+    prepare_unconfirmed: "Prepare reply unconfirmed",
+    prepared_without_view: "Prepared dispatch lacks original View",
+  });
   const CALL_TIMEOUT_MS = 10000;
+  // Host message admission may outlast ordinary tools/call. Keep the single
+  // request alive within the Endpoint and dispatch grace; never resend it.
+  const HOST_MESSAGE_TIMEOUT_MS = 60000;
   const MAX_BIND_ATTEMPTS = 3;
   const MAX_RECOVERY_REBINDS = 1;
   const MAX_ENDPOINT_RECOVERY_ATTEMPTS = 2;
@@ -72,6 +93,7 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
   const MAX_AUTOMATIC_MESSAGE_CHARS = 1536;
   const VISIBLE_POLL_MS = 3000;
   const HIDDEN_HEARTBEAT_MS = 15000;
+  const LIVE_ENDPOINT_RETRY_MS = 30000;
   const DISPATCH_STATES = new Set(["dispatch_prepared", "dispatch_accepted", "dispatch_unknown", "continuation_consumed"]);
   const WAIT_STATES = new Set(["waiting", "triggered", "resumed", "cancelled"]);
   let nextAppCallSequence = 1;
@@ -82,10 +104,53 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
   let initialResultUnavailable = false;
   let identityEpoch = 0;
   let endpointRecoveryProbeEpoch = -1;
+  let endpointRecoveryRetryAt = 0;
+  let bindRetryNotBefore = 0;
+  let pageSuspended = false;
+  const suspensionReasons = new Set();
+  let viewportIntersection = null;
+  let viewportObserver = null;
   let bindingId = null;
+  let standbyView = false;
   let timer = null;
   let coordinationInFlight = false;
   let hostInitialized = false;
+  let hostMessageRoute = "standard-unverified";
+  let legacyFollowUp = null;
+
+  // 2026-01-26 did not require message capability advertisement. Missing
+  // fields are unknown, not a denial. A present modality declaration is
+  // authoritative; do not route around an explicitly unavailable text mode.
+  // Select one public interface before any Wake is claimed/prepared.
+  function selectHostMessageRoute(result) {
+    const capabilities = result?.hostCapabilities;
+    const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
+    if (object(capabilities) && Object.prototype.hasOwnProperty.call(capabilities, "message")) {
+      return object(capabilities.message) && object(capabilities.message.text)
+        ? "standard-advertised" : "text-unavailable";
+    }
+    const host = typeof window !== "undefined" ? window.openai : null;
+    if (typeof host?.sendFollowUpMessage === "function") {
+      legacyFollowUp = host.sendFollowUpMessage.bind(host);
+      return "legacy-available";
+    }
+    return "standard-unverified";
+  }
+
+  function hostMessageRequest(prompt) {
+    if (hostMessageRoute !== "legacy-available") {
+      return request("ui/message", { role: "user", content: [{ type: "text", text: prompt }] },
+        HOST_MESSAGE_TIMEOUT_MS);
+    }
+    // Official compatibility alias, selected before preparation. Never try
+    // it as a retry after a standard Host request has been attempted.
+    let timeout;
+    return Promise.race([
+      Promise.resolve().then(() => legacyFollowUp({ prompt, scrollToBottom: false })),
+      new Promise((_, reject) => { timeout = setTimeout(() => reject(hostFailure("bridge-timeout")), HOST_MESSAGE_TIMEOUT_MS); }),
+    ]).finally(() => clearTimeout(timeout));
+  }
+
   let bindingStarted = false;
   let bindAttempts = 0;
   let recoveryRebinds = 0;
@@ -95,6 +160,7 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
   let dispatchStarted = null;
   let prepareUncertain = null;
   let pendingFinish = null;
+  let lastHostDispatchIssue = null;
   let waitId = null;
   let waitLifecycle = null;
   let waitRevision = 0;
@@ -149,6 +215,82 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
     },
   });
   const { request, notify } = bridge;
+
+  // Presentation is advisory and must never gate the durable Wake carrier.
+  let displayMode = "inline";
+  let availableDisplayModes = [];
+  let displayRequestPending = false;
+  let displayContextRevision = 0;
+  let displayCapabilitiesKnown = false;
+  function nextDisplayMode() {
+    if (displayMode !== "inline") return "inline";
+    if (availableDisplayModes.includes("fullscreen")) return "fullscreen";
+    if (availableDisplayModes.includes("pip")) return "pip";
+    return null;
+  }
+  function renderDisplayControls() {
+    const button = el("display-mode");
+    const target = nextDisplayMode();
+    button.hidden = !target || !availableDisplayModes.includes(target);
+    button.disabled = displayRequestPending;
+    button.textContent = target === "fullscreen" ? "Open full-screen view"
+      : target === "pip" ? "Float window" : "Return inline";
+  }
+  function applyDisplayContext(context) {
+    if (!context || typeof context !== "object") return;
+    if (Array.isArray(context.availableDisplayModes)) {
+      availableDisplayModes = context.availableDisplayModes.filter(mode =>
+        mode === "inline" || mode === "fullscreen" || mode === "pip");
+      displayCapabilitiesKnown = true;
+      if (!availableDisplayModes.includes("pip") && availableDisplayModes.includes("fullscreen")
+        && displayMode === "inline" && !displayRequestPending) {
+        el("display-status").textContent = "This Host does not offer floating PiP · fullscreen fallback available";
+      } else if (availableDisplayModes.includes("pip")) {
+        el("display-status").textContent = "";
+      }
+    }
+    if (context.displayMode === "inline" || context.displayMode === "pip" || context.displayMode === "fullscreen") {
+      displayMode = context.displayMode;
+      document.body.setAttribute("data-display-mode", displayMode);
+      displayContextRevision++;
+    }
+    renderDisplayControls();
+  }
+  async function requestDisplayMode(mode) {
+    if (tornDown || displayRequestPending || mode === displayMode || !availableDisplayModes.includes(mode)) return;
+    displayRequestPending = true;
+    const revision = displayContextRevision;
+    renderDisplayControls();
+    try {
+      const result = await request("ui/request-display-mode", { mode });
+      if (tornDown) return;
+      // A newer Host context notification takes precedence over a late reply.
+      if (revision === displayContextRevision) {
+        applyDisplayContext({ displayMode: result?.mode });
+        if (displayMode === mode) {
+          el("display-status").textContent = "";
+        } else if (mode === "pip" && displayMode === "fullscreen") {
+          el("display-status").textContent = "PiP was not granted · opened fullscreen instead";
+        } else if (mode === "pip") {
+          el("display-status").textContent = "PiP is unavailable in this Host · staying inline";
+        } else if (mode === "fullscreen" && displayMode === "pip") {
+          el("display-status").textContent = "Fullscreen was not granted · opened PiP instead";
+        } else {
+          el("display-status").textContent = "Fullscreen was not granted · staying inline";
+        }
+      }
+    } catch (_) {
+      if (!tornDown) el("display-status").textContent = "Display mode unavailable · connection unchanged";
+    } finally {
+      displayRequestPending = false;
+      if (!tornDown) renderDisplayControls();
+    }
+  }
+  el("display-mode").onclick = () => {
+    const target = nextDisplayMode();
+    if (target) void requestDisplayMode(target);
+  };
+  renderDisplayControls();
 
   function nextAppCallId() {
     if (!appCallPrefix || nextAppCallSequence > 999999) return null;
@@ -330,6 +472,8 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
     // exact bind/heartbeat proves this generation healthy again, a later lease
     // expiry must be allowed to probe replacement on the same long-lived card.
     endpointRecoveryProbeEpoch = -1;
+    endpointRecoveryRetryAt = 0;
+    bindRetryNotBefore = 0;
   }
 
   function acceptIdentity(candidate) {
@@ -401,6 +545,8 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
     };
     identityEpoch++;
     endpointRecoveryProbeEpoch = -1;
+    endpointRecoveryRetryAt = 0;
+    bindRetryNotBefore = 0;
     bindingId = null;
     bindingStarted = false;
     bindAttempts = 0;
@@ -588,7 +734,10 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
     if (projection.dispatch_observation === "continuation_consumed") {
       el("status").textContent = "Work resumed successfully";
     } else if (projection.dispatch_observation === "dispatch_unknown") {
-      el("status").textContent = "Host delivery unconfirmed · no automatic retry";
+      const issue = HOST_DISPATCH_ISSUES[lastHostDispatchIssue];
+      el("status").textContent = issue
+        ? `Host delivery unconfirmed · ${issue} · checking recovery · no duplicate send`
+        : "Host delivery unconfirmed · checking recovery · no duplicate send";
     } else if (projection.dispatch_observation === "dispatch_accepted") {
       el("status").textContent = "Host accepted follow-up · awaiting a fresh turn";
     } else if (document.hidden) {
@@ -606,11 +755,12 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
   }
 
   function scheduleNext() {
-    if (tornDown) return;
+    if (tornDown || pageSuspended) return;
     if (timer !== null) clearTimeout(timer);
     const scheduledEpoch = identityEpoch;
     const scheduledAt = performance.now();
-    const delayMs = document.hidden ? HIDDEN_HEARTBEAT_MS : VISIBLE_POLL_MS;
+    const delayMs = Math.max(document.hidden ? HIDDEN_HEARTBEAT_MS : VISIBLE_POLL_MS,
+      bindingId ? 0 : bindRetryNotBefore - performance.now());
     timing("poll_scheduled", { delay_ms: delayMs });
     timer = setTimeout(() => {
       timer = null;
@@ -625,10 +775,23 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
     const selector = identitySnapshot();
     if (!selector) throw definitiveFailure();
     bindAttempts++;
-    const response = await callTool("bind_agent_continuation", exactArgsFor(selector, { binding_id: viewBindingId }));
+    const response = await callTool("bind_agent_continuation", exactArgsFor(selector, {
+      binding_id: viewBindingId, ...(standbyView ? { standby: true } : {}),
+    }));
     if (tornDown || !snapshotIsCurrent(selector)) return false;
     const callResult = callToolResultOf(response);
     const structured = structuredOf(callResult);
+    if (standbyView && toolCallSucceeded(callResult) && structured.output?.view_superseded === true
+      && structured.output.state_changed === false) {
+      enterStandby();
+      return false;
+    }
+    // Hosts may erase failed ToolResult payloads. A successful, non-mutating
+    // expiry observation still requires the separately authorized recovery call.
+    if (toolCallSucceeded(callResult) && structured.output?.endpoint_recovery_required === true
+      && structured.output.state_changed === false && structured.output.agent_continuation == null) {
+      throw Object.assign(definitiveFailure(), { endpointExpired: true });
+    }
     if (callResult && (callResult.isError === true || (structured && structured.success === false))) {
       // Expiry forbids rebinding this generation, but the dedicated recovery
       // operation may authorize its successor. Other business failures stay final.
@@ -648,11 +811,26 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
     return true;
   }
 
+  function enterStandby() {
+    // A replacement View owns dispatch. Do not renew, acquire, or unbind it.
+    // A bounded standby-only bind can recover once that carrier is gone.
+    standbyView = true;
+    resetLostProcessBindingForRebind();
+    bindRetryNotBefore = performance.now() + LIVE_ENDPOINT_RETRY_MS;
+    el("binding").textContent = "Superseded";
+    el("status").textContent = "Another card is active · standby recovery";
+    scheduleNext();
+  }
+
   async function heartbeat() {
     const selector = identitySnapshot();
     if (!selector) return null;
     const response = await callTool("get_agent_continuation_state", exactArgsFor(selector, { binding_id: bindingId }));
     if (tornDown || !snapshotIsCurrent(selector)) return null;
+    if (toolCallSucceeded(response) && outputOf(response)?.view_superseded === true) {
+      enterStandby();
+      return null;
+    }
     const projection = projectionOf(response);
     if (!toolCallSucceeded(response) || !projection || !acceptIdentity(projection)) {
       const structured = structuredOf(response);
@@ -662,17 +840,24 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
     if (restartRecoveryOf(projection)) {
       throw Object.assign(new Error("Process-local Host binding was lost"), { recoverableBindingLoss: true });
     }
+    // Rearm only on an independently verified healthy heartbeat, not the
+    // bind acknowledgement itself. A bind followed immediately by another
+    // missing-binding observation remains one bounded recovery episode.
+    if (projection.host_binding?.bound === true && projection.recovery == null) {
+      recoveryRebinds = 0;
+    }
     markCurrentEndpointHealthy();
     renderWithWait(projection);
     return projection;
   }
 
-  async function finishAttempt(wake, outcome) {
+  async function finishAttempt(wake, outcome, issue = null) {
     const args = exactArgs({
       binding_id: bindingId,
       wake_id: wake.wake_id,
       attempt_id: wake.attempt_id,
       outcome,
+      ...(outcome === "delivery_unknown" && issue && Object.hasOwn(HOST_DISPATCH_ISSUES, issue) ? { host_issue: issue } : {}),
     });
     try {
       const response = await callTool("finish_agent_continuation_wake", args);
@@ -680,7 +865,7 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
       pendingFinish = null;
       return true;
     } catch (_) {
-      if (!tornDown) pendingFinish = { wake, outcome };
+      if (!tornDown) pendingFinish = { wake, outcome, issue };
       return false;
     }
   }
@@ -688,7 +873,7 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
   async function retryPendingFinish() {
     const entry = pendingFinish;
     if (!entry) return;
-    await finishAttempt(entry.wake, entry.outcome);
+    await finishAttempt(entry.wake, entry.outcome, entry.issue);
   }
 
   function validAcquiredWake(value) {
@@ -725,6 +910,45 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
     return message;
   }
 
+  // A slow Host ACK must not starve the exact Endpoint lease. This lane
+  // renews only that lease; all acquire/prepare/dispatch/recovery stays serial.
+  function beginDispatchHeartbeat() {
+    const selector = identitySnapshot();
+    const dispatchBinding = bindingId;
+    let stopped = false;
+    let pulseTimer = null;
+    const current = () => !stopped && !tornDown && snapshotIsCurrent(selector)
+      && dispatchBinding && bindingId === dispatchBinding;
+    function schedule() {
+      if (current()) pulseTimer = setTimeout(pulse, HIDDEN_HEARTBEAT_MS);
+    }
+    async function pulse() {
+      pulseTimer = null;
+      if (!current()) return;
+      if (!pageSuspended) {
+        try {
+          const response = await callTool("get_agent_continuation_state",
+            exactArgsFor(selector, { binding_id: dispatchBinding }));
+          if (!current()) return;
+          const projection = projectionOf(response);
+          if (!toolCallSucceeded(response) || !projection
+            || !sameIdentity(projection, selector) || restartRecoveryOf(projection)) return;
+          // The exact Server renewal is sufficient. Do not mutate the main
+          // coordination state or interpret a new Wake from this projection.
+        } catch (_) {
+          // Transient bridge failure does not authorize a second dispatch.
+          // Retry only this exact renewal while the original Host call lives.
+        }
+      }
+      schedule();
+    }
+    schedule();
+    return () => {
+      stopped = true;
+      if (pulseTimer !== null) clearTimeout(pulseTimer);
+    };
+  }
+
   async function dispatchWake(wake) {
     if (dispatchStarted === wake.attempt_id || prepareUncertain === wake.attempt_id) return;
     let automaticMessage;
@@ -736,27 +960,28 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
       prepareUncertain = wake.attempt_id;
       try {
         const projection = await heartbeat();
-        if (projection.dispatch_observation === "dispatch_prepared") {
-          await finishAttempt(wake, "delivery_unknown");
+        if (projection && projection.dispatch_observation === "dispatch_prepared") {
+          await finishAttempt(wake, "delivery_unknown", "prepare_unconfirmed");
         }
       } catch (_) {}
       return;
     }
 
-    if (tornDown) return;
+    if (tornDown || pageSuspended) return;
     // This process-local marker is set before the Host call. Reload/loss cannot
     // cause a blind resend: replacement binding reconciles prepared -> unknown.
     dispatchStarted = wake.attempt_id;
     const hostDispatchStartedAt = performance.now();
     let outcome = "delivery_unknown";
+    lastHostDispatchIssue = null;
     timing("host_dispatch_start");
+    const stopDispatchHeartbeat = beginDispatchHeartbeat();
     try {
-      const hostMessageResult = await request("ui/message", {
-        role: "user",
-        content: [{ type: "text", text: automaticMessage }],
-      });
+      const hostMessageResult = await hostMessageRequest(automaticMessage);
       // A Host can resolve ui/message with isError:true instead of rejecting.
       // Acceptance is not a new model turn and never licenses a blind retry.
+      if (hostMessageResult && typeof hostMessageResult === "object" && !Array.isArray(hostMessageResult)
+        && hostMessageResult.isError === true) throw hostFailure("host-rejected");
       if (!hostMessageResult || typeof hostMessageResult !== "object" || Array.isArray(hostMessageResult)
         || ![undefined, false].includes(hostMessageResult.isError)) {
         throw hostFailure("malformed-result");
@@ -764,21 +989,31 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
       outcome = "dispatch_accepted";
       timing("host_dispatch_complete", { outcome, duration_ms: performance.now() - hostDispatchStartedAt });
     } catch (error) {
-      // Closed labels only: never retain the automatic message, tokens or raw error.
+      // Preserve only a closed cause category in this live View; never capture
+      // raw Host errors, message bodies, Wake tokens or principal identifiers.
       const failureKind = tornDown ? "bridge-cancelled"
         : SAFE_HOST_FAILURE_KINDS.has(error && error.hostFailureKind) ? error.hostFailureKind : "bridge-error";
+      lastHostDispatchIssue = failureKind === "host-rejected" ? "host_rejected"
+        : failureKind === "bridge-timeout" ? "timeout"
+        : failureKind === "bridge-cancelled" ? "cancelled"
+        : failureKind === "malformed-result" ? "invalid_response"
+        : error && error.rpcCode === -32601 ? "unsupported"
+        : error && error.rpcCode === -32602 ? "invalid_params" : "transport";
       timing("host_dispatch_error", { outcome, failure_kind: failureKind, duration_ms: performance.now() - hostDispatchStartedAt });
-      // After prepare, Host rejection/timeout/response loss is conservatively unknown.
+      // Post-fence failure is always delivery_unknown: no automatic resend.
+    } finally {
+      stopDispatchHeartbeat();
     }
     // Observation only: acceptance is not proof of a new turn or Wake consumption.
     // Do not log the prepared message, private Attempt ids, or Host errors.
     timing("host_dispatch_result", { outcome, duration_ms: performance.now() - hostDispatchStartedAt });
-    await finishAttempt(wake, outcome);
+    await finishAttempt(wake, outcome, lastHostDispatchIssue);
   }
 
   function resetLostProcessBindingForRebind() {
     bindingId = null;
     bindingStarted = false;
+    bindAttempts = 0;
     pendingFinish = null;
     dispatchStarted = null;
     prepareUncertain = null;
@@ -786,8 +1021,11 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
 
   async function recoverExpiredEndpoint() {
     let stale = identitySnapshot();
-    if (!stale || !viewBindingId || endpointRecoveryProbeEpoch === stale.epoch) return false;
+    if (!stale || !viewBindingId || pageSuspended) return false;
+    if (endpointRecoveryProbeEpoch === stale.epoch &&
+      (!endpointRecoveryRetryAt || performance.now() < endpointRecoveryRetryAt)) return false;
     endpointRecoveryProbeEpoch = stale.epoch;
+    endpointRecoveryRetryAt = 0;
     el("binding").textContent = "Reconnecting";
     el("status").textContent = "Reconnecting…";
     let lastError = null;
@@ -806,8 +1044,11 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
             && recovery.successor_needs_recovery === false) {
             const projection = projectionOf(response);
             if (!projection || !sameIdentity(projection, stale)) throw malformedResult(response);
-            el("binding").textContent = "Unavailable";
-            el("status").textContent = "Connection unavailable. Queued work is preserved.";
+            // A live lease is a point-in-time observation, not a terminal
+            // recovery decision. Re-probe after a quiet interval; never rotate a live lease.
+            endpointRecoveryRetryAt = performance.now() + LIVE_ENDPOINT_RETRY_MS;
+            el("binding").textContent = "Reconnecting";
+            el("status").textContent = "Connection interrupted · retrying…";
             return false;
           }
           accepted = acceptReplacementIdentity(response, stale);
@@ -818,7 +1059,20 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
           if (tornDown || !snapshotIsCurrent(stale) || (error && error.definitive)) break;
         }
       }
-      if (!accepted) break;
+      if (!accepted) {
+        // A timeout or Host cancellation may lose the response to a committed
+        // replacement. Re-arm only the same exact, replay-safe recovery after
+        // cooldown, never Host message dispatch or a rejected identity.
+        const recoveryInterrupted = lastError?.hostFailureKind === "bridge-timeout"
+          || lastError?.hostFailureKind === "bridge-cancelled";
+        if (!tornDown && snapshotIsCurrent(stale) && recoveryInterrupted) {
+          endpointRecoveryRetryAt = performance.now() + LIVE_ENDPOINT_RETRY_MS;
+          el("binding").textContent = "Reconnecting";
+          el("status").textContent = "Connection interrupted · retrying…";
+          return false;
+        }
+        break;
+      }
       if (!accepted.successorNeedsRecovery) return true;
       stale = identitySnapshot();
       if (!stale) return false;
@@ -835,27 +1089,33 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
   }
 
   async function reconcile() {
-    if (tornDown || !identity || !bindingId || coordinationInFlight) return scheduleNext();
+    if (tornDown || pageSuspended || !identity || !bindingId || coordinationInFlight) return scheduleNext();
     coordinationInFlight = true;
     try {
       await retryPendingFinish();
       const projection = await heartbeat();
-      if (!projection) return;
+      if (!projection || pageSuspended) return;
       if (waitId) {
         try { await refreshWaitState(); } catch (_) {}
         renderWaitStatus(projection);
       }
-      // Acquiring a successor retires the old Server-side claim. Reconcile its
-      // pending ACK first while still renewing the Endpoint on every poll.
-      if (pendingFinish) return;
+      // Retry the old ACK first. Only a distinct authoritative acquired Wake
+      // may retire a pending ACK. Suspension never dispatches new work.
+      if (pageSuspended || (pendingFinish && (!projection.wake
+          || projection.wake.wake_id === pendingFinish.wake.wake_id))) return;
       if (!projection.wake || projection.dispatch_observation === "continuation_consumed") return;
       const wake = await acquire();
-      if (!wake || tornDown) return;
+      if (!wake || tornDown || pageSuspended) return;
+      if (pendingFinish) {
+        if (wake.wake_id === pendingFinish.wake.wake_id
+            || wake.attempt_id === pendingFinish.wake.attempt_id) return;
+        pendingFinish = null;
+      }
       if (wake.dispatch_observation === "dispatch_accepted" || wake.dispatch_observation === "dispatch_unknown") return;
       if (wake.dispatch_observation === "dispatch_prepared") {
         // A prepared Attempt without this View's pre-call marker is never resent.
         if (dispatchStarted !== wake.attempt_id) {
-          await finishAttempt(wake, "delivery_unknown");
+          await finishAttempt(wake, "delivery_unknown", "prepared_without_view");
         }
         return;
       }
@@ -940,7 +1200,13 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
   }
 
   async function maybeStartBinding() {
-    if (!hostInitialized || !identity || bindingStarted || timer !== null || tornDown) return;
+    if (!hostInitialized || !identity || bindingStarted || timer !== null || tornDown || pageSuspended) return;
+    if (hostMessageRoute === "text-unavailable") {
+      el("binding").textContent = "Unavailable";
+      el("status").textContent = "Host does not advertise text messages. Queued work is preserved.";
+      return;
+    }
+    if (performance.now() < bindRetryNotBefore) return scheduleNext();
     bindingStarted = true;
     el("binding").textContent = "Connecting";
     el("status").textContent = "Connecting…";
@@ -960,6 +1226,14 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
             && await recoverExpiredEndpoint();
           if (recovered) {
             void maybeStartBinding();
+          } else if (!tornDown && (!error.definitive || error.endpointExpired === true)
+            && endpointRecoveryRetryAt > performance.now()) {
+            // Preserve the same View fence across bounded retry batches.
+            // A live probe may precede eventual expiry or a recovered bridge.
+            bindingStarted = false;
+            bindAttempts = 0;
+            bindRetryNotBefore = endpointRecoveryRetryAt;
+            scheduleNext();
           } else if (!tornDown) {
             el("binding").textContent = "Unavailable";
             el("status").textContent = diagnostic
@@ -973,7 +1247,8 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
 
   function bestEffortUnbind() {
     // Also withdraw a bind whose successful response may have been lost.
-    if (!identity || !viewBindingId || bindAttempts === 0 || tornDown) return;
+    if (!identity || !viewBindingId || bindAttempts === 0 || tornDown
+      || (standbyView && !bindingId)) return;
     const diagnostic = appCallArguments(exactArgs({ binding_id: viewBindingId }));
     bridge.sendUntracked("tools/call", {
       name: "unbind_agent_continuation",
@@ -981,13 +1256,16 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
     });
   }
 
-  function teardown() {
+  function teardown(unbind = true) {
     timing("teardown");
     if (tornDown) return;
-    bestEffortUnbind();
+    if (unbind) bestEffortUnbind();
     tornDown = true;
     if (timer !== null) clearTimeout(timer);
     timer = null;
+
+    viewportObserver?.disconnect();
+    viewportObserver = null;
     bridge.close();
   }
 
@@ -1002,6 +1280,10 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
       acceptToolResult(msg.params);
       return;
     }
+    if (msg.method === "ui/notifications/host-context-changed") {
+      if (!tornDown) applyDisplayContext(msg.params);
+      return;
+    }
     if (msg.method === "ui/resource-teardown") {
       teardown();
       if (Object.prototype.hasOwnProperty.call(msg, "id")) {
@@ -1010,26 +1292,99 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
     }
   });
 
+  function reconcileAfterLifecycleChange() {
+    if (tornDown || pageSuspended || coordinationInFlight) return;
+    if (timer !== null) clearTimeout(timer);
+    timer = null;
+    if (bindingId) void reconcile();
+    else void maybeStartBinding();
+  }
+
+  function setSuspension(reason, suspended) {
+    if (tornDown) return;
+    const wasSuspended = pageSuspended;
+    if (suspended) suspensionReasons.add(reason);
+    else suspensionReasons.delete(reason);
+    pageSuspended = suspensionReasons.size > 0;
+    if (pageSuspended) {
+      if (timer !== null) clearTimeout(timer);
+      timer = null;
+    } else if (wasSuspended) {
+      reconcileAfterLifecycleChange();
+    }
+  }
+
   addEventListener("visibilitychange", () => {
     timing("visibility");
     el("visibility").textContent = document.hidden ? "Background" : "Foreground";
-    if (timer !== null) clearTimeout(timer);
-    timer = null;
-    void reconcile();
+    reconcileAfterLifecycleChange();
   });
-  addEventListener("pagehide", teardown, { once: true });
-  addEventListener("beforeunload", teardown, { once: true });
+  // Offscreen is not equivalent to document.hidden or teardown. Continue
+  // polling while runnable, but re-read authoritative state immediately on
+  // reentry instead of depending on a throttled timer or stale lease.
+  if (typeof IntersectionObserver === "function") {
+    try {
+      viewportObserver = new IntersectionObserver(entries => {
+        if (tornDown) return;
+        for (const entry of entries) {
+          if (entry.target !== document.documentElement) continue;
+          const wasVisible = viewportIntersection;
+          viewportIntersection = entry.isIntersecting === true;
+          if (wasVisible === viewportIntersection) continue;
+          timing("viewport_intersection", { intersecting: viewportIntersection });
+          if (wasVisible === false && viewportIntersection) reconcileAfterLifecycleChange();
+        }
+      });
+      viewportObserver.observe(document.documentElement);
+    } catch (_) {
+      viewportObserver?.disconnect();
+      viewportObserver = null;
+    }
+  }
+  // Freeze and BFCache are independently reversible. Never resume dispatch
+  // while either reason remains active. A destroyed View cannot recover itself.
+  // beforeunload is not a reliable teardown signal: navigation may be cancelled.
+  document.addEventListener("freeze", () => {
+    timing("freeze");
+    setSuspension("freeze", true);
+  });
+  document.addEventListener("resume", () => {
+    timing("resume");
+    setSuspension("freeze", false);
+  });
+  addEventListener("pagehide", event => {
+    if (!event.persisted) return teardown();
+    setSuspension("bfcache", true);
+  });
+  addEventListener("pageshow", event => {
+    if (event.persisted) setSuspension("bfcache", false);
+  });
 
   request("ui/initialize", {
     protocolVersion: APP_PROTOCOL,
-    appInfo: { name: "webcodex-agent-continuation-app", title: "WebCodex Agent Continuation", version: "25.0.0" },
-    appCapabilities: {},
-  }).then(() => {
+    appInfo: { name: "webcodex-agent-continuation-app", title: "WebCodex Agent Continuation", version: "37.0.0" },
+    appCapabilities: { availableDisplayModes: ["fullscreen", "inline", "pip"] },
+  }).then(result => {
     if (tornDown) return;
+    hostMessageRoute = selectHostMessageRoute(result);
+    el("host-route").textContent = ({
+      "standard-advertised": "MCP Apps · text advertised",
+      "standard-unverified": "MCP Apps · capability unknown",
+      "legacy-available": "ChatGPT compatibility · available",
+      "text-unavailable": "Text messages unavailable",
+    })[hostMessageRoute];
     hostInitialized = true;
     el("status").textContent = "Waiting for Agent connection…";
     notify("ui/notifications/initialized", {});
     void maybeStartBinding();
+    applyDisplayContext(result?.hostContext);
+    // Display-mode requests require an explicit user action. The Host is
+    // authoritative: ChatGPT supports PiP; on mobile it may be presented as
+    // fullscreen. Always reflect the actual mode returned by the Host.
+    if (displayCapabilitiesKnown && !availableDisplayModes.includes("fullscreen")
+      && availableDisplayModes.includes("pip") && displayMode === "inline") {
+      el("display-status").textContent = "This Host does not offer a full-screen view · floating PiP is the fallback";
+    }
   })
     .catch(() => { if (!tornDown) el("status").textContent = "Connection unavailable"; });
 })();

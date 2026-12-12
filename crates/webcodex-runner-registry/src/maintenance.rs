@@ -199,6 +199,22 @@ impl RunnerRegistry {
         Ok(RuntimeCallPermit(inner.runtime_calls.clone()))
     }
 
+    /// Validate an Attempt under the same registry fence as Goal handoff/recovery.
+    /// Retain its permit through the entire invocation, including the gap before
+    /// Runner enqueue and any local effect. The validator must not await the registry.
+    pub async fn admit_goal_project_call<E>(
+        &self,
+        project: &str,
+        validate: impl FnOnce() -> Result<(), E>,
+    ) -> Result<RuntimeCallPermit, E> {
+        let mut inner = self.inner.lock().await;
+        validate()?;
+        inner.goal_project_calls.retain(|_, count| count.load(Ordering::SeqCst) != 0);
+        let count = inner.goal_project_calls.entry(project.to_owned()).or_default().clone();
+        count.fetch_add(1, Ordering::SeqCst);
+        Ok(RuntimeCallPermit(count))
+    }
+
     /// Begin is atomic with Runner enqueue and local runtime-tool admission.
     /// A stale lease keeps admission closed; it cannot be stolen by a second upgrader.
     pub async fn begin_maintenance(

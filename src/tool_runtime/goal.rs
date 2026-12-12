@@ -217,12 +217,15 @@ pub(crate) struct GoalPlanProjection {
     pub workflow_session_count: i64,
     pub activity: GoalActivityObservation,
     pub continuity: GoalContinuityObservation,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution_progress: Option<webcodex_store::ExecutionProgressState>,
 }
 
 fn goal_plan_projection(
     goal: GoalDetail,
     activity: GoalActivityObservation,
     continuity: GoalContinuityObservation,
+    execution_progress: Option<webcodex_store::ExecutionProgressState>,
 ) -> GoalPlanProjection {
     GoalPlanProjection {
         version: 3,
@@ -243,6 +246,7 @@ fn goal_plan_projection(
         workflow_session_count: goal.summary.workflow_session_count,
         activity,
         continuity,
+        execution_progress,
     }
 }
 
@@ -733,6 +737,74 @@ impl ToolRuntime {
         ) {
             Ok(result) => serialized_goal_success(result),
             Err(error) => goal_error(error, RecoveryKind::RetrySame),
+        }
+    }
+
+    /// Final checkpoint is an explicit yield, not a guess from idle telemetry.
+    pub(crate) async fn checkpoint_goal_with_handoff(
+        &self,
+        auth: Option<&AuthContext>,
+        goal_id: String,
+        expected_revision: i64,
+        checkpoint: GoalCheckpoint,
+        idempotency_key: String,
+        attempt_ref: String,
+    ) -> ToolResult {
+        let principal = match goal_principal(auth) {
+            Ok(principal) => principal,
+            Err(result) => return result,
+        };
+        let Some(db) = self.communication_db.as_ref() else {
+            return goal_store_unavailable();
+        };
+        let Some(index) = super::agent_task::parse_agent_task_attempt_ref(&attempt_ref) else {
+            return ToolResult::err("Invalid final checkpoint Attempt selector");
+        };
+        let reference = match db.lookup_agent_task_attempt_reference(&principal, index) {
+            Ok(Some(reference)) => reference,
+            _ => return ToolResult::err("Final checkpoint requires an owned Attempt selector"),
+        };
+        let task = match db.read_agent_task(&principal, &reference.task_id) {
+            Ok(task) => task,
+            Err(_) => return ToolResult::err("Final checkpoint Task unavailable"),
+        };
+        let Some(project) = task.summary.referenced_project_id.as_deref() else {
+            return ToolResult::err("Final checkpoint requires an exact Task Project");
+        };
+        let Some(auth) = auth else {
+            return ToolResult::err("Final checkpoint requires Project authorization");
+        };
+        if !self.exact_project_visible_to_auth(auth, project).await {
+            return ToolResult::err("Final checkpoint requires Project authorization");
+        }
+        let access = crate::runner_http::runner_access_from_auth(Some(auth));
+        let mutation = self.runner_registry.with_goal_project_quiescence(
+            access.as_ref(), project, |quiescent| {
+                db.checkpoint_goal_and_handoff(&principal, &goal_id, expected_revision,
+                    checkpoint, &idempotency_key, &reference, quiescent)
+            }).await;
+        match mutation {
+            Ok(result) => {
+                if let Some(controller) = self.agent_continuations.as_ref() {
+                    controller.schedule_agent(&reference.assignee_agent_id);
+                }
+                // Presentation is intentionally outside the committed handoff:
+                // an unavailable carrier must not undo or retry that transition.
+                let presentation_ref = if auth.has_scope(SCOPE_COMMUNICATION_READ)
+                    && result.goal.summary.lifecycle == GoalLifecycle::Active
+                    && result.goal.controller_agent_id.as_deref() == Some(reference.assignee_agent_id.as_str())
+                {
+                    self.current_agent_continuation_ref(&principal, &reference.assignee_agent_id, None)
+                } else {
+                    None
+                };
+                let mut output = serialized_goal_success(result);
+                if output.success {
+                    output.output["agent_continuation_ref"] = json!(presentation_ref);
+                }
+                output
+            }
+            Err(error) => goal_error(error, RecoveryKind::Reconcile),
         }
     }
 
@@ -1304,8 +1376,30 @@ impl ToolRuntime {
             Ok(goal) => {
                 let activity = self.goal_activity_observation_at(auth, &goal, now_ms).await;
                 let continuity = goal_continuity_observation(self, &principal, &goal, &activity);
+                let mut execution_progress = None;
+                // Goal correlation alone is not Project or Workflow Session authority.
+                if activity.available && !activity.coverage_partial && goal.summary.workflow_session_count == 1 {
+                    if let (Some(auth), Ok(Some(row))) =
+                        (auth, db.goal_execution_progress(&principal, &goal_id, now_ms))
+                    {
+                        if let (Some(project), Some(session)) = (
+                            row.project_id.as_deref(),
+                            goal.correlations.iter().find(|c| c.kind == GoalCorrelationKind::WorkflowSession),
+                        ) {
+                            if let Ok(Some(resolved)) = self.authorize_session_target(
+                                &session.reference_id, "goal_activity_observation", Some(project), Some(auth),
+                            ).await {
+                                if resolved.resolved_id == project && self.exact_project_visible_to_auth(auth, project).await {
+                                    let access = crate::runner_http::runner_access_from_auth(Some(auth));
+                                    let jobs = self.runner_registry.count_active_jobs_for_project(access.as_ref(), project).await;
+                                    execution_progress = Some(row.state_with_active_project_jobs(jobs));
+                                }
+                            }
+                        }
+                    }
+                }
                 serialized_goal_success(json!({
-                    "goal_plan": goal_plan_projection(goal, activity, continuity),
+                    "goal_plan": goal_plan_projection(goal, activity, continuity, execution_progress),
                 }))
             }
             Err(error) => goal_error(error, RecoveryKind::Reobserve),

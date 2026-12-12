@@ -45,6 +45,7 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
     <span>Wake <b id="wake-state">—</b></span>
     <span>Host delivery <b id="host-delivery">—</b></span>
     <span>Fresh turn <b id="fresh-turn">—</b></span>
+    <span>Execution evidence <b id="execution-progress">Not observed</b></span>
     <span>Last resume <b id="last-resume">—</b></span>
     <span>The chat application may require confirmation or delay continuation. Only a confirmed fresh turn proves this continuation ran.</span>
   </div>
@@ -268,6 +269,7 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
     }
     if (!validActivity(value.activity)) return null;
     if (!validContinuity(value.continuity)) return null;
+    if (value.execution_progress !== undefined && !["awaiting_host", "wake_unconsumed", "unconsumed_recovery_exhausted", "consumed_recovery_exhausted", "project_admission_blocked", "attempt_expired", "consumed_attempt_expired", "awaiting_evidence", "no_observed_start", "recent_execution_evidence", "no_recent_execution_evidence", "checkpoint_overdue", "evidence_coverage_unknown", "active_project_jobs"].includes(value.execution_progress)) return null;
     if (value.lifecycle === "active" && value.activity.state === "not_applicable") return null;
     if (value.lifecycle !== "active" && value.activity.state !== "not_applicable") return null;
     if (value.lifecycle === "active" && value.continuity.state === "not_applicable") return null;
@@ -402,6 +404,22 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
     el("meta").hidden = false;
     renderActivity(plan.activity);
     renderContinuity(plan.continuity);
+    el("execution-progress").textContent = ({
+      awaiting_host: "Waiting for Host",
+      wake_unconsumed: "Wake not consumed · recover Host",
+      unconsumed_recovery_exhausted: "Wake recovery paused · inspect Host and resume explicitly",
+      consumed_recovery_exhausted: "Consumed turn recovery paused · reconcile execution before resuming",
+      project_admission_blocked: "Project admission blocked · waiting for fence conflict to clear",
+      attempt_expired: "Attempt expired · inspect and resume",
+      consumed_attempt_expired: "Consumed turn expired · safe takeover blocked",
+      awaiting_evidence: "Awaiting execution evidence",
+      no_observed_start: "No observed execution start",
+      recent_execution_evidence: "Recent correlated execution",
+      no_recent_execution_evidence: "No recent execution evidence",
+      checkpoint_overdue: "Checkpoint overdue",
+      evidence_coverage_unknown: "Evidence coverage unknown",
+      active_project_jobs: "Project Jobs active · no takeover"
+    })[plan.execution_progress] || "Not observed";
     if (hostInitialized) showTrackingStatus();
   }
 
@@ -558,7 +576,7 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
   addEventListener("pagehide", teardown, { once: true });
   addEventListener("beforeunload", teardown, { once: true });
 
-  send("ui/initialize", { protocolVersion: APP_PROTOCOL, appInfo: { name: "webcodex-goal-plan-app", title: "WebCodex Goal Plan", version: "11.0.0" }, appCapabilities: {} })
+  send("ui/initialize", { protocolVersion: APP_PROTOCOL, appInfo: { name: "webcodex-goal-plan-app", title: "WebCodex Goal Plan", version: "13.0.0" }, appCapabilities: {} })
     .then(() => {
       if (tornDown) return;
       hostInitialized = true;

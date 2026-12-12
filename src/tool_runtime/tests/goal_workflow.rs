@@ -1406,6 +1406,51 @@ async fn goal_workflow_revalidates_durable_revision_and_work_snapshot_and_rolls_
 }
 
 #[tokio::test]
+async fn goal_workflow_bound_controller_task_suppresses_taskless_stall_wake() {
+    let fixture = Workflow::new(true).await;
+    let owner = fixture.principal();
+    let task = fixture.db.create_agent_task(
+        &owner,
+        crate::db::NewAgentTask {
+            title: "Controller lifecycle".into(),
+            instruction: "Observe the existing Task lifecycle".into(),
+            assignee_agent_id: Some(fixture.agent_id.clone()),
+            source_conversation_id: None,
+            source_message_id: None,
+            referenced_project_id: Some(fixture.project.clone()),
+            idempotency_key: "stall-controller-task".into(),
+        },
+    ).unwrap().task.summary.task_id;
+    fixture.db.associate_goal_agent_task(
+        &owner, &fixture.goal_id, &task, "stall-controller-link",
+    ).unwrap();
+    let attempt = fixture.db.start_agent_task_attempt(
+        &owner, &task, &fixture.agent_id, "stall-controller-attempt",
+    ).unwrap();
+    let execution = fixture.runtime.start_agent_task_endpoint_continuation(
+        Some(&fixture.auth), task.clone(), attempt.attempt.attempt_id.clone(),
+        fixture.agent_id.clone(), attempt.attempt_fence.clone(),
+        attempt.attempt.attempt_controller_generation,
+    );
+    assert!(execution.success, "{:?}", execution.output);
+
+    let now = T0 + THRESHOLD;
+    fixture.poll(now);
+    assert_no_attention(&fixture.recheck(now).await);
+    assert_eq!(
+        fixture.db.conn_for_tests().query_row(
+            "SELECT COUNT(*) FROM wc_agent_attention_events WHERE goal_id=?1",
+            [&fixture.goal_id], |row| row.get::<_, i64>(0),
+        ).unwrap(),
+        0,
+    );
+    assert_eq!(
+        fixture.db.read_agent_task(&owner, &task).unwrap().summary.latest_attempt.unwrap().attempt_id,
+        attempt.attempt.attempt_id,
+    );
+}
+
+#[tokio::test]
 async fn goal_workflow_same_durable_agent_is_worker_and_controller_and_stall_uses_existing_host_fences(
 ) {
     for delivery_unknown in [false, true] {
@@ -2581,4 +2626,576 @@ async fn revise_goal_plan_dispatch_updates_card_handoff_and_closeout_without_exe
     let mut injected_status = arguments;
     injected_status["steps"][1]["status"] = "completed".into();
     assert!(ToolCall::from_tool_name("revise_goal_plan", injected_status).is_err());
+}
+
+#[tokio::test]
+async fn expired_project_attempt_is_rejected_before_generic_mutation_dispatch() {
+    use crate::tool_runtime::kernel::{ToolCallRequest, ToolCallContext, ToolInvocationMetadata,
+        ToolProtocolCapabilities, ToolTransport, HostFileImportTrust};
+    let fixture = Workflow::new(true).await;
+    let owner = fixture.principal();
+    let task = fixture.db.create_agent_task(&owner, crate::db::NewAgentTask {
+        title: "Fenced mutation".into(), instruction: "Recover without replay".into(),
+        assignee_agent_id: Some(fixture.agent_id.clone()), source_conversation_id: None,
+        source_message_id: None, referenced_project_id: Some(fixture.project.clone()),
+        idempotency_key: "fenced-mutation-task".into(),
+    }).unwrap().task.summary.task_id;
+    let started = fixture.runtime.start_agent_task_attempt(
+        Some(&fixture.auth), task.clone(), fixture.agent_id.clone(), "fenced-start".into(),
+    );
+    assert!(started.success, "{:?}", started.output);
+    let reference = started.output["attempt_ref"].as_str().expect("Attempt reference").to_owned();
+    fixture.db.conn_for_tests().execute(
+        "UPDATE wc_agent_task_attempts SET lease_expires_at_unix_ms=?1 WHERE task_id=?2",
+        rusqlite::params![chrono::Utc::now().timestamp_millis()-1, task],
+    ).unwrap();
+    let outcome = fixture.runtime.call_tool_with_invocation_metadata(
+        ToolCallRequest { tool_name: "edit_project_files".into(), arguments: serde_json::json!({
+            "project": fixture.project,
+            "changes": [{"path":"stale-attempt-must-not-write.txt","kind":"create","content":"forbidden"}],
+        }) },
+        ToolCallContext { transport: ToolTransport::Mcp, session_id: None, auth: Some(&fixture.auth),
+            window: None, record_oauth_scope_denials: false,
+            host_file_import_trust: HostFileImportTrust::Untrusted },
+        ToolInvocationMetadata { attempt_ref: Some(reference), ..Default::default() },
+        ToolProtocolCapabilities::default(),
+    ).await;
+    assert!(!outcome.success);
+    assert_eq!(outcome.result.unwrap().output["error_kind"], "agent_task_attempt_stale");
+    assert!(!fixture.temp.path().join("stale-attempt-must-not-write.txt").exists());
+}
+
+#[tokio::test]
+async fn protected_consumed_goal_attempt_recovers_once_under_mandatory_admission() {
+    assert_protected_missed_handoff_recovery(false, false).await;
+}
+
+#[tokio::test]
+async fn legacy_goal_migrates_only_at_atomic_handoff_and_recovers_short_lease() {
+    assert_protected_missed_handoff_recovery(true, false).await;
+}
+
+#[tokio::test]
+async fn legacy_goal_with_unresolved_project_scope_handoffs_without_migration() {
+    assert_protected_missed_handoff_recovery(true, true).await;
+}
+
+async fn assert_protected_missed_handoff_recovery(migrate_legacy: bool, unresolved_scope: bool) {
+    use crate::tool_runtime::kernel::{ToolCallRequest, ToolCallContext, ToolInvocationMetadata,
+        ToolProtocolCapabilities, ToolTransport, HostFileImportTrust};
+    use crate::db::AgentWakeState;
+    let fixture=Workflow::new(true).await;
+    let owner=fixture.principal();
+    let window=crate::client_window::ClientWindow::for_test(WINDOW);
+    let foreign=crate::client_window::ClientWindow::for_test("foreign-goal-window");
+    let task=fixture.db.create_agent_task(&owner,crate::db::NewAgentTask{
+        title:"Protected recovery".into(),instruction:"Resume without replay".into(),
+        assignee_agent_id:Some(fixture.agent_id.clone()),source_conversation_id:None,
+        source_message_id:None,referenced_project_id:Some(fixture.project.clone()),
+        idempotency_key:"protected-task".into(),
+    }).unwrap().task.summary.task_id;
+    fixture.db.associate_goal_agent_task(&owner,&fixture.goal_id,&task,"protected-link").unwrap();
+    let original=fixture.db.start_agent_task_attempt(&owner,&task,&fixture.agent_id,"protected-start").unwrap();
+    let execution=fixture.runtime.start_agent_task_endpoint_continuation(
+        Some(&fixture.auth),task.clone(),original.attempt.attempt_id.clone(),fixture.agent_id.clone(),
+        original.attempt_fence.clone(),original.attempt.attempt_controller_generation);
+    assert!(execution.success,"{:?}",execution.output);
+    let mut wake_id=execution.output["execution"]["wake_id"].as_str().unwrap().to_owned();
+    let endpoint=fixture.runtime.attach_agent_endpoint(Some(&fixture.auth),
+        webcodex_tool_contracts::RotateAgentContinuationEndpointInput{
+            agent_id:fixture.agent_id.clone(),host:"ChatGPT".into(),
+            client_attachment_id:Some("protected-view".into()),idempotency_key:"protected-endpoint".into()});
+    assert!(endpoint.success,"{:?}",endpoint.output);
+    let eid=endpoint.output["endpoint"]["endpoint_id"].as_str().unwrap().to_owned();
+    let generation=endpoint.output["endpoint"]["controller_generation"].as_i64().unwrap();
+    let binding=format!("wc_host_binding_{}",webcodex_core::compact::encode([0x61;16]));
+    let bound=fixture.runtime.agent_continuation_bind_for_window(Some(&fixture.auth),Some(&window),
+        fixture.agent_id.clone(),eid.clone(),generation,binding);
+    assert!(bound.success,"{:?}",bound.output);
+    let mut claim=fixture.db.claim_next_agent_wake(&owner,&fixture.agent_id,&eid,generation,"mcp_app")
+        .unwrap().unwrap();
+    fixture.db.prepare_agent_wake_dispatch(&owner,&fixture.agent_id,&eid,generation,
+        &wake_id,&claim.attempt.attempt_id,&claim.claim_fence,&claim.consume_token).unwrap();
+    if migrate_legacy {
+        let legacy=fixture.db.consume_agent_wake(&owner,&fixture.agent_id,&eid,generation,&wake_id,&claim.consume_token).unwrap();
+        assert!(!legacy.project_fence_required);
+        let replay=fixture.runtime.consume_agent_wake_mode(Some(&fixture.auth),Some(&window),
+            fixture.agent_id.clone(),eid.clone(),generation,wake_id.clone(),claim.consume_token.clone(),false);
+        assert!(replay.success && replay.output["project_fence_required"]==false,"legacy replay cannot enroll");
+        let pin=fixture.db.live_agent_task_attempt_pin(&owner,&task).unwrap().unwrap();
+        let reference=fixture.db.get_or_create_agent_task_attempt_reference(&owner,&task,&pin.attempt_id,
+            &pin.assignee_agent_id,&pin.attempt_fence,pin.attempt_controller_generation,
+            chrono::Utc::now().timestamp_millis()).unwrap();
+        if unresolved_scope {
+            fixture.db.associate_goal_workflow_session(&owner,&fixture.goal_id,
+                "wc_sess_fedcba0987654321","unresolved-legacy-session").unwrap();
+        }
+        let revision=fixture.db.read_goal(&owner,&fixture.goal_id).unwrap().summary.revision;
+        let yielded=fixture.runtime.checkpoint_goal_with_handoff(Some(&fixture.auth),fixture.goal_id.clone(),revision,
+            GoalCheckpoint{completed_step_ids:vec![],current_step_id:None,summary:"Legacy effects reconciled".into()},
+            "legacy-safe-yield".into(),format!("~ta{}",reference.ref_index)).await;
+        assert!(yielded.success,"{:?}",yielded.output);
+        if unresolved_scope {
+            let count: i64=fixture.db.conn_for_tests().query_row(
+                "SELECT count(*) FROM wc_goal_task_project_fences WHERE task_id=?1",[&task],|r|r.get(0)).unwrap();
+            assert_eq!(count,0,"unknown legacy scope must not become a single-project fence");
+            assert_eq!(fixture.db.read_agent_task(&owner,&task).unwrap().summary.latest_attempt.unwrap().attempt_number,2,
+                "deferred migration must not stop an ordinary handoff");
+            return;
+        }
+        let migrated=fixture.db.conn_for_tests().query_row(
+            "SELECT first_attempt_id FROM wc_goal_task_project_fences WHERE task_id=?1",[&task],|r|r.get::<_,String>(0)).unwrap();
+        assert_ne!(migrated,pin.attempt_id,"historical turn is never certified");
+        assert!(fixture.db.claim_next_agent_wake(&owner,&fixture.agent_id,&eid,generation,"mcp_app").unwrap().is_none(),"voluntary handoff grace remains intact");
+        // Advance only the disposable test predecessor clock, as in Store handoff tests.
+        fixture.db.conn_for_tests().execute(
+            "UPDATE wc_agent_task_attempts SET terminal_at_unix_ms=?2 WHERE attempt_id=?1",
+            rusqlite::params![pin.attempt_id,chrono::Utc::now().timestamp_millis()-30_001],
+        ).unwrap();
+        claim=fixture.db.claim_next_agent_wake(&owner,&fixture.agent_id,&eid,generation,"mcp_app").unwrap().unwrap();
+        wake_id=claim.wake.wake_id.clone();
+        fixture.db.prepare_agent_wake_dispatch(&owner,&fixture.agent_id,&eid,generation,
+            &wake_id,&claim.attempt.attempt_id,&claim.claim_fence,&claim.consume_token).unwrap();
+    }
+    let wrong=fixture.runtime.consume_agent_wake_mode(Some(&fixture.auth),Some(&foreign),
+        fixture.agent_id.clone(),eid.clone(),generation,wake_id.clone(),claim.consume_token.clone(),false);
+    assert!(!wrong.success,"foreign Window cannot enroll or silently consume without a fence");
+    let consumed=fixture.runtime.consume_agent_wake_mode(Some(&fixture.auth),Some(&window),
+        fixture.agent_id.clone(),eid.clone(),generation,wake_id.clone(),claim.consume_token.clone(),false);
+    assert!(consumed.success,"{:?}",consumed.output);
+    assert_eq!(consumed.output["project_fence_required"], true, "server, not model, enables the fence");
+    let consumed_at=consumed.output["consumed_at_unix_ms"].as_i64().unwrap();
+    let lease=fixture.db.read_agent_task(&owner,&task).unwrap().summary.latest_attempt.unwrap().lease_expires_at_unix_ms;
+    assert_eq!(lease,consumed_at+300_000,"protected consume replaces even a long queue lease with five minutes");
+    let replay=fixture.runtime.consume_agent_wake_mode(Some(&fixture.auth),Some(&window),
+        fixture.agent_id.clone(),eid.clone(),generation,wake_id.clone(),claim.consume_token,false);
+    assert!(replay.success,"{:?}",replay.output);
+    assert_eq!(replay.output["already_consumed"],true);
+    assert_eq!(replay.output["project_fence_required"],true);
+    assert_eq!(fixture.db.read_agent_task(&owner,&task).unwrap().summary.latest_attempt.unwrap().lease_expires_at_unix_ms,lease,"replay does not renew");
+    // Host dispatch may rotate the Attempt controller fence. Use the pin issued
+    // after consumption, as a real resumed turn must do.
+    let initial_pin=fixture.db.live_agent_task_attempt_pin(&owner,&task).unwrap().unwrap();
+    let ref_row=fixture.db.get_or_create_agent_task_attempt_reference(
+        &owner,&task,&initial_pin.attempt_id,&initial_pin.assignee_agent_id,&initial_pin.attempt_fence,
+        initial_pin.attempt_controller_generation,chrono::Utc::now().timestamp_millis()).unwrap();
+    let old_ref=format!("~ta{}",ref_row.ref_index);
+    let request=||ToolCallRequest{tool_name:"edit_project_files".into(),arguments:serde_json::json!({
+        "project":fixture.project,"changes":[{"path":"stale-attempt-must-not-write.txt","kind":"create","content":"forbidden"}]})};
+    let context=||ToolCallContext{transport:ToolTransport::Mcp,session_id:None,auth:Some(&fixture.auth),
+        window:Some(&window),record_oauth_scope_denials:false,host_file_import_trust:HostFileImportTrust::Untrusted};
+    let denied=fixture.runtime.call_tool_with_invocation_metadata(request(),context(),
+        ToolInvocationMetadata::default(),ToolProtocolCapabilities::default()).await;
+    assert_eq!(denied.result.unwrap().output["error_kind"],"goal_project_attempt_required");
+    let bare=fixture.runtime.call_tool_with_invocation_metadata(
+        ToolCallRequest{tool_name:"checkpoint_goal".into(),arguments:serde_json::json!({
+            "goal_id":fixture.goal_id,"expected_revision":1,"summary":"unfenced","idempotency_key":"unfenced"})},
+        context(),ToolInvocationMetadata::default(),ToolProtocolCapabilities::default()).await;
+    assert_eq!(bare.result.unwrap().output["error_kind"],"goal_project_attempt_required");
+    let permit=fixture.runtime.admit_goal_project_invocation(Some(&fixture.auth),Some(&window),
+        Some(&old_ref),&request(),false).await.unwrap().unwrap();
+    fixture.db.conn_for_tests().execute(
+        "UPDATE wc_agent_task_attempts SET lease_expires_at_unix_ms=?1 WHERE attempt_id=?2",
+        rusqlite::params![chrono::Utc::now().timestamp_millis()-1000,initial_pin.attempt_id]).unwrap();
+    let expired=fixture.db.reconnect_goal_recovery_candidates(&owner,&fixture.agent_id,
+        chrono::Utc::now().timestamp_millis()).unwrap().observations.pop().unwrap();
+    assert_eq!(expired.state,webcodex_store::ExecutionProgressState::ConsumedAttemptExpired);
+    let controller=fixture.runtime.agent_continuations.as_ref().unwrap();
+    let recover=||crate::goal_wake_recovery::recover_expired_attempt(&fixture.db,
+        &fixture.runtime.runner_registry,Some(controller),&expired);
+    assert!(!recover().await,"in-flight project admission blocks takeover");
+    drop(permit);
+    let kernel_permit=fixture.runtime.runner_registry.admit_runtime_call().await.unwrap();
+    assert!(!recover().await,"in-flight unattributed kernel request blocks takeover");
+    drop(kernel_permit);
+    let (a,b)=tokio::join!(recover(),recover());
+    assert_ne!(a,b,"concurrent watchdogs create exactly one successor");
+    assert_eq!(fixture.db.agent_wake(&wake_id).unwrap().unwrap().state,AgentWakeState::Consumed);
+    assert!(!recover().await,"old observation cannot create another successor");
+    let current=fixture.db.read_agent_task(&owner,&task).unwrap().summary.latest_attempt.unwrap();
+    assert_eq!(current.attempt_number,if migrate_legacy {3} else {2});
+    let stale=fixture.runtime.call_tool_with_invocation_metadata(request(),context(),
+        ToolInvocationMetadata{attempt_ref:Some(old_ref),..Default::default()},
+        ToolProtocolCapabilities::default()).await;
+    assert_eq!(stale.result.unwrap().output["error_kind"],"agent_task_attempt_stale");
+    assert!(!fixture.temp.path().join("stale-attempt-must-not-write.txt").exists());
+    let pin=fixture.db.live_agent_task_attempt_pin(&owner,&task).unwrap().unwrap();
+    let next_ref=fixture.db.get_or_create_agent_task_attempt_reference(
+        &owner,&task,&pin.attempt_id,&pin.assignee_agent_id,&pin.attempt_fence,
+        pin.attempt_controller_generation,chrono::Utc::now().timestamp_millis()).unwrap();
+    let new_ref=format!("~ta{}",next_ref.ref_index);
+    let before=fixture.runtime.admit_goal_project_invocation(Some(&fixture.auth),Some(&window),
+        Some(&new_ref),&request(),false).await;
+    assert_eq!(before.err().expect("unconsumed successor must be denied").output["error_kind"],
+        "goal_project_attempt_not_consumed");
+    let next=fixture.db.claim_next_agent_wake(&owner,&fixture.agent_id,&eid,generation,"mcp_app").unwrap().unwrap();
+    assert_ne!(next.wake.wake_id,wake_id);
+    fixture.db.prepare_agent_wake_dispatch(&owner,&fixture.agent_id,&eid,generation,
+        &next.wake.wake_id,&next.attempt.attempt_id,&next.claim_fence,&next.consume_token).unwrap();
+    let fresh=fixture.runtime.consume_agent_wake_mode(Some(&fixture.auth),Some(&window),
+        fixture.agent_id.clone(),eid,generation,next.wake.wake_id,next.consume_token,false);
+    assert!(fresh.success,"{:?}",fresh.output);
+    assert_eq!(fresh.output["project_fence_required"],true);
+    let fresh_pin=fixture.db.live_agent_task_attempt_pin(&owner,&task).unwrap().unwrap();
+    let fresh_ref=fixture.db.get_or_create_agent_task_attempt_reference(
+        &owner,&task,&fresh_pin.attempt_id,&fresh_pin.assignee_agent_id,&fresh_pin.attempt_fence,
+        fresh_pin.attempt_controller_generation,chrono::Utc::now().timestamp_millis()).unwrap();
+    let fresh_ref=format!("~ta{}",fresh_ref.ref_index);
+    assert!(fixture.runtime.admit_goal_project_invocation(Some(&fixture.auth),Some(&window),
+        Some(&fresh_ref),&request(),false).await.is_ok());
+    let count:i64=fixture.db.conn_for_tests().query_row(
+        "SELECT count(*) FROM wc_agent_task_attempts WHERE task_id=?1",[&task],|r|r.get(0)).unwrap();
+    assert_eq!(count,if migrate_legacy {3} else {2});
+}
+
+#[tokio::test]
+async fn reconnect_immediately_recovers_expired_unconsumed_goal_attempt_once() {
+    let fixture = Workflow::new(true).await;
+    let owner = fixture.principal();
+    let task = fixture.db.create_agent_task(&owner, crate::db::NewAgentTask {
+        title: "Reconnect recovery".into(), instruction: "Resume exact Goal".into(),
+        assignee_agent_id: Some(fixture.agent_id.clone()), source_conversation_id: None,
+        source_message_id: None, referenced_project_id: Some(fixture.project.clone()),
+        idempotency_key: "reconnect-task".into(),
+    }).unwrap().task.summary.task_id;
+    fixture.db.associate_goal_agent_task(&owner, &fixture.goal_id, &task, "reconnect-link").unwrap();
+    let original = fixture.db.start_agent_task_attempt(&owner, &task, &fixture.agent_id, "reconnect-attempt").unwrap();
+    let execution = fixture.runtime.start_agent_task_endpoint_continuation(
+        Some(&fixture.auth), task.clone(), original.attempt.attempt_id.clone(), fixture.agent_id.clone(),
+        original.attempt_fence.clone(), original.attempt.attempt_controller_generation,
+    );
+    assert!(execution.success, "{:?}", execution.output);
+    let wake = execution.output["execution"]["wake_id"].as_str().unwrap();
+    fixture.db.conn_for_tests().execute(
+        "UPDATE wc_agent_task_attempts SET lease_expires_at_unix_ms=?1 WHERE attempt_id=?2",
+        rusqlite::params![chrono::Utc::now().timestamp_millis()-1000, original.attempt.attempt_id],
+    ).unwrap();
+    let endpoint = fixture.runtime.attach_agent_endpoint(Some(&fixture.auth),
+        webcodex_tool_contracts::RotateAgentContinuationEndpointInput {
+            agent_id: fixture.agent_id.clone(), host: "ChatGPT".into(),
+            client_attachment_id: Some("reconnect-view".into()), idempotency_key: "reconnect-endpoint".into(),
+        });
+    assert!(endpoint.success, "{:?}", endpoint.output);
+    let endpoint_id = endpoint.output["endpoint"]["endpoint_id"].as_str().unwrap().to_owned();
+    let generation = endpoint.output["endpoint"]["controller_generation"].as_i64().unwrap();
+    // Model a Server restart or lost View: durable capability remains true,
+    // but this process has no registered continuation carrier.
+    fixture.db.set_agent_endpoint_wake_capability(
+        &owner, &fixture.agent_id, &endpoint_id, generation, true,
+    ).unwrap();
+    let expired = fixture.db.reconnect_goal_recovery_candidates(
+        &owner, &fixture.agent_id, chrono::Utc::now().timestamp_millis(),
+    ).unwrap().observations.pop().unwrap();
+    let controller = fixture.runtime.agent_continuations.as_ref().unwrap();
+    assert!(!crate::goal_wake_recovery::recover_expired_attempt(
+        &fixture.db, &fixture.runtime.runner_registry, Some(controller), &expired,
+    ).await, "stale durable capability must not admit a new Attempt");
+    assert_eq!(fixture.db.read_agent_task(&owner, &task).unwrap().summary.latest_attempt.unwrap().attempt_number, 1);
+    let binding = format!("wc_host_binding_{}", webcodex_core::compact::encode([0x61;16]));
+    let window = crate::client_window::ClientWindow::for_test(WINDOW);
+    for _ in 0..2 {
+        let bound = fixture.runtime.agent_continuation_bind_and_recover_for_window(
+            Some(&fixture.auth), Some(&window), fixture.agent_id.clone(), endpoint_id.clone(), generation, binding.clone(), false,
+        ).await;
+        assert!(bound.success, "{:?}", bound.output);
+        assert_eq!(bound.output["state_changed"], true);
+    }
+    assert_eq!(fixture.db.agent_wake(wake).unwrap().unwrap().state, crate::db::AgentWakeState::Retired);
+    let conn = fixture.db.conn_for_tests();
+    let count: i64 = conn.query_row("SELECT COUNT(*) FROM wc_agent_task_attempts WHERE task_id=?1", [&task], |row| row.get(0)).unwrap();
+    assert_eq!(count, 2, "Reconnect must create exactly one safe successor, not duplicate dispatch");
+}
+
+#[tokio::test]
+async fn fresh_goal_task_recovery_waits_for_durable_window_fence_conflict_to_clear() {
+    let fixture = Workflow::new(true).await;
+    let owner = fixture.principal();
+    let first = fixture.db.create_agent_task(&owner, crate::db::NewAgentTask {
+        title: "First project".into(), instruction: "Retain its fence".into(),
+        assignee_agent_id: Some(fixture.agent_id.clone()), source_conversation_id: None,
+        source_message_id: None, referenced_project_id: Some(fixture.project.clone()),
+        idempotency_key: "conflict-first-task".into(),
+    }).unwrap().task.summary.task_id;
+    fixture.db.associate_goal_agent_task(&owner, &fixture.goal_id, &first, "conflict-first-link").unwrap();
+    let original = fixture.db.start_agent_task_attempt(&owner, &first, &fixture.agent_id, "conflict-first-start").unwrap();
+    let execution = fixture.runtime.start_agent_task_endpoint_continuation(
+        Some(&fixture.auth), first.clone(), original.attempt.attempt_id.clone(), fixture.agent_id.clone(),
+        original.attempt_fence.clone(), original.attempt.attempt_controller_generation,
+    );
+    assert!(execution.success, "{:?}", execution.output);
+    let endpoint = fixture.runtime.attach_agent_endpoint(Some(&fixture.auth),
+        webcodex_tool_contracts::RotateAgentContinuationEndpointInput {
+            agent_id: fixture.agent_id.clone(), host: "ChatGPT".into(),
+            client_attachment_id: Some("conflict-view".into()), idempotency_key: "conflict-endpoint".into(),
+        });
+    assert!(endpoint.success, "{:?}", endpoint.output);
+    let eid = endpoint.output["endpoint"]["endpoint_id"].as_str().unwrap().to_owned();
+    let generation = endpoint.output["endpoint"]["controller_generation"].as_i64().unwrap();
+    let binding = format!("wc_host_binding_{}", webcodex_core::compact::encode([0x61;16]));
+    let window = crate::client_window::ClientWindow::for_test(WINDOW);
+    assert!(fixture.runtime.agent_continuation_bind_for_window(Some(&fixture.auth), Some(&window),
+        fixture.agent_id.clone(), eid.clone(), generation, binding).success);
+    let claim = fixture.db.claim_next_agent_wake(&owner, &fixture.agent_id, &eid, generation, "mcp_app").unwrap().unwrap();
+    fixture.db.prepare_agent_wake_dispatch(&owner, &fixture.agent_id, &eid, generation,
+        &claim.wake.wake_id, &claim.attempt.attempt_id, &claim.claim_fence, &claim.consume_token).unwrap();
+    let consumed = fixture.runtime.consume_agent_wake_mode(Some(&fixture.auth), Some(&window),
+        fixture.agent_id.clone(), eid.clone(), generation, claim.wake.wake_id, claim.consume_token, false);
+    assert!(consumed.success && consumed.output["project_fence_required"] == true, "{:?}", consumed.output);
+    let second_root = tempfile::tempdir().unwrap();
+    let second_project = register_goal_activity_project(&fixture.runtime, "goal-conflict-runner",
+        "goal-workflow-owner", "second", second_root.path()).await;
+    assert_ne!(fixture.project, second_project);
+    let second = fixture.db.create_agent_task(&owner, crate::db::NewAgentTask {
+        title: "Second project".into(), instruction: "Wait until safe".into(),
+        assignee_agent_id: Some(fixture.agent_id.clone()), source_conversation_id: None,
+        source_message_id: None, referenced_project_id: Some(second_project),
+        idempotency_key: "conflict-second-task".into(),
+    }).unwrap().task.summary.task_id;
+    fixture.db.associate_goal_agent_task(&owner, &fixture.goal_id, &second, "conflict-second-link").unwrap();
+    let pending = fixture.db.start_agent_task_attempt(&owner, &second, &fixture.agent_id, "conflict-second-start").unwrap();
+    let execution = fixture.runtime.start_agent_task_endpoint_continuation(
+        Some(&fixture.auth), second.clone(), pending.attempt.attempt_id.clone(), fixture.agent_id.clone(),
+        pending.attempt_fence.clone(), pending.attempt.attempt_controller_generation,
+    );
+    assert!(execution.success, "{:?}", execution.output);
+    for _ in 0..3 {
+        assert!(fixture.db.claim_next_agent_wake(&owner, &fixture.agent_id, &eid, generation, "mcp_app").unwrap().is_none(),
+            "Do not spend a Wake claim on a known admission conflict");
+    }
+    let now = chrono::Utc::now().timestamp_millis();
+    let state = fixture.db.execution_progress_page(now, None).unwrap().observations
+        .into_iter().find(|row| row.task_id == second).unwrap().state;
+    assert_eq!(state, webcodex_store::ExecutionProgressState::ProjectAdmissionBlocked);
+    fixture.db.conn_for_tests().execute(
+        "UPDATE wc_agent_task_attempts SET lease_expires_at_unix_ms=?1 WHERE attempt_id=?2",
+        rusqlite::params![now-1, pending.attempt.attempt_id],
+    ).unwrap();
+    let observed = fixture.db.reconnect_goal_recovery_candidates(&owner, &fixture.agent_id, now).unwrap()
+        .observations.into_iter().find(|r| r.task_id == second).unwrap();
+    assert_eq!(observed.state, webcodex_store::ExecutionProgressState::ProjectAdmissionBlocked);
+    for _ in 0..3 {
+        assert!(fixture.db.recover_unconsumed_goal_attempt(&observed, now).unwrap().is_none(),
+            "Unchanged durable conflict must not create more Attempts");
+    }
+    assert_eq!(fixture.db.read_agent_task(&owner, &second).unwrap().summary.latest_attempt.unwrap().attempt_number, 1);
+    let pin = fixture.db.live_agent_task_attempt_pin(&owner, &first).unwrap().unwrap();
+    let done = fixture.runtime.complete_agent_task_attempt(Some(&fixture.auth), first, pin.attempt_id,
+        pin.assignee_agent_id, pin.attempt_fence, pin.attempt_controller_generation,
+        "succeeded".into(), Some("First project finished".into()), None, "conflict-first-complete".into());
+    assert!(done.success, "{:?}", done.output);
+    let now = chrono::Utc::now().timestamp_millis();
+    assert!(fixture.db.recover_unconsumed_goal_attempt(&observed, now).unwrap().is_some(),
+        "A real durable change permits one safe successor");
+    assert!(fixture.db.recover_unconsumed_goal_attempt(&observed, now).unwrap().is_none());
+    assert_eq!(fixture.db.read_agent_task(&owner, &second).unwrap().summary.latest_attempt.unwrap().attempt_number, 2);
+    let next = fixture.db.claim_next_agent_wake(&owner, &fixture.agent_id, &eid, generation, "mcp_app").unwrap().unwrap();
+    assert_eq!(next.wake.source_task_id.as_deref(), Some(second.as_str()));
+    fixture.db.prepare_agent_wake_dispatch(&owner, &fixture.agent_id, &eid, generation,
+        &next.wake.wake_id, &next.attempt.attempt_id, &next.claim_fence, &next.consume_token).unwrap();
+    let consumed = fixture.runtime.consume_agent_wake_mode(Some(&fixture.auth), Some(&window),
+        fixture.agent_id.clone(), eid, generation, next.wake.wake_id, next.consume_token, false);
+    assert!(consumed.success && consumed.output["project_fence_required"] == true, "{:?}", consumed.output);
+}
+#[tokio::test]
+async fn goal_worker_projects_hold_independent_fences_and_yield_without_goal_mutation() {
+    use crate::tool_runtime::kernel::{ToolCallRequest, ToolCallContext, ToolInvocationMetadata,
+        ToolProtocolCapabilities, ToolTransport, HostFileImportTrust};
+    let fixture = Workflow::new(true).await;
+    let owner = fixture.principal();
+    let worker = fixture.runtime.create_agent_identity(Some(&fixture.auth),
+        webcodex_tool_contracts::CreateAgentIdentityInput {
+            handle: "independent-goal-worker".into(),
+            display_name: "Independent Goal Worker".into(), description: None,
+            specialty_labels: vec![], idempotency_key: "independent-worker-agent".into(),
+        });
+    assert!(worker.success, "{:?}", worker.output);
+    let worker_id = worker.output["agent"]["agent_id"].as_str().unwrap().to_owned();
+    let other_root = tempfile::tempdir().unwrap();
+    let other_project = register_goal_activity_project(&fixture.runtime, "independent-goal-runner",
+        "goal-workflow-owner", "apps", other_root.path()).await;
+    let first_window = crate::client_window::ClientWindow::for_test("parallel-controller-window");
+    let worker_window = crate::client_window::ClientWindow::for_test("parallel-worker-window");
+    let mut tasks = Vec::new();
+    let mut refs = Vec::new();
+    let mut carriers = Vec::new();
+    for (label, project, agent, window) in [
+        ("platform", &fixture.project, &fixture.agent_id, &first_window),
+        ("apps", &other_project, &worker_id, &worker_window),
+    ] {
+        let task = fixture.db.create_agent_task(&owner, crate::db::NewAgentTask {
+            title: label.into(), instruction: "Work on exact assigned Project".into(),
+            assignee_agent_id: Some(agent.clone()), source_conversation_id: None, source_message_id: None,
+            referenced_project_id: Some(project.clone()), idempotency_key: format!("parallel-{label}-task"),
+        }).unwrap().task.summary.task_id;
+        fixture.db.associate_goal_agent_task(&owner, &fixture.goal_id, &task, &format!("parallel-{label}-link")).unwrap();
+        let start = fixture.db.start_agent_task_attempt(&owner, &task, agent, &format!("parallel-{label}-start")).unwrap();
+        let started = fixture.runtime.start_agent_task_endpoint_continuation(Some(&fixture.auth),
+            task.clone(), start.attempt.attempt_id.clone(), agent.clone(), start.attempt_fence.clone(),
+            start.attempt.attempt_controller_generation);
+        assert!(started.success, "{:?}", started.output);
+        let endpoint = fixture.runtime.attach_agent_endpoint(Some(&fixture.auth),
+            webcodex_tool_contracts::RotateAgentContinuationEndpointInput {
+                agent_id: agent.clone(), host: "ChatGPT".into(), client_attachment_id: Some(label.into()),
+                idempotency_key: format!("parallel-{label}-endpoint"),
+            });
+        assert!(endpoint.success, "{:?}", endpoint.output);
+        let eid = endpoint.output["endpoint"]["endpoint_id"].as_str().unwrap().to_owned();
+        let generation = endpoint.output["endpoint"]["controller_generation"].as_i64().unwrap();
+        let byte = if label == "platform" { 0x61 } else { 0x62 };
+        let binding = format!("wc_host_binding_{}", webcodex_core::compact::encode([byte;16]));
+        assert!(fixture.runtime.agent_continuation_bind_for_window(Some(&fixture.auth), Some(window),
+            agent.clone(), eid.clone(), generation, binding).success);
+        let claim = fixture.db.claim_next_agent_wake(&owner, agent, &eid, generation, "mcp_app").unwrap().unwrap();
+        let prepared = fixture.db.prepare_agent_wake_dispatch(&owner, agent, &eid, generation,
+            &claim.wake.wake_id, &claim.attempt.attempt_id, &claim.claim_fence, &claim.consume_token).unwrap();
+        if label == "apps" {
+            assert!(prepared.envelope.resume_hint.contains("Unfinished Goal worker"));
+        }
+        let consumed = fixture.runtime.consume_agent_wake_mode(Some(&fixture.auth), Some(window),
+            agent.clone(), eid.clone(), generation, claim.wake.wake_id, claim.consume_token, false);
+        assert!(consumed.success && consumed.output["project_fence_required"] == true, "{:?}", consumed.output);
+        let pin = fixture.db.live_agent_task_attempt_pin(&owner, &task).unwrap().unwrap();
+        let reference = fixture.db.get_or_create_agent_task_attempt_reference(&owner, &task,
+            &pin.attempt_id, &pin.assignee_agent_id, &pin.attempt_fence,
+            pin.attempt_controller_generation, chrono::Utc::now().timestamp_millis()).unwrap();
+        refs.push(format!("~ta{}", reference.ref_index));
+        tasks.push(task);
+        carriers.push((eid, generation));
+    }
+    let request = |project: &str| ToolCallRequest {
+        tool_name: "edit_project_files".into(),
+        arguments: json!({"project": project, "changes": [
+            {"path": "parallel-admission-test.txt", "kind": "create", "content": "test"}]}),
+    };
+    let first_request = request(&fixture.project);
+    let worker_request = request(&other_project);
+    let (first_permit, worker_permit) = tokio::join!(
+        fixture.runtime.admit_goal_project_invocation(Some(&fixture.auth), Some(&first_window),
+            Some(&refs[0]), &first_request, false),
+        fixture.runtime.admit_goal_project_invocation(Some(&fixture.auth), Some(&worker_window),
+            Some(&refs[1]), &worker_request, false),
+    );
+    let first_permit = first_permit.unwrap().unwrap();
+    let worker_permit = worker_permit.unwrap().unwrap();
+    // Both permits are held concurrently; neither requires the other's authority.
+    assert!(fixture.runtime.admit_goal_project_invocation(Some(&fixture.auth), Some(&first_window),
+        Some(&refs[1]), &worker_request, false).await.is_err());
+    assert!(fixture.runtime.admit_goal_project_invocation(Some(&fixture.auth), Some(&worker_window),
+        Some(&refs[0]), &first_request, false).await.is_err());
+    assert!(fixture.runtime.admit_goal_project_invocation(Some(&fixture.auth), None,
+        None, &worker_request, false).await.is_err());
+    drop(first_permit);
+    drop(worker_permit);
+    let revision = fixture.db.read_goal(&owner, &fixture.goal_id).unwrap().summary.revision;
+    let denied = fixture.runtime.checkpoint_goal_with_handoff(Some(&fixture.auth), fixture.goal_id.clone(),
+        revision, GoalCheckpoint { completed_step_ids: vec![], current_step_id: None, summary: "worker cannot coordinate".into() },
+        "parallel-worker-denied-checkpoint".into(), refs[1].clone()).await;
+    assert!(!denied.success);
+    let handoff_request = || ToolCallRequest {
+        tool_name: "start_agent_task_endpoint_continuation".into(),
+        arguments: json!({"attempt_ref":refs[1], "handoff":true}),
+    };
+    assert!(fixture.runtime.admit_goal_project_invocation(Some(&fixture.auth), Some(&first_window),
+        None, &handoff_request(), false).await.is_err());
+    let worker_pin = fixture.db.live_agent_task_attempt_pin(&owner, &tasks[1]).unwrap().unwrap();
+    let reference = fixture.db.get_or_create_agent_task_attempt_reference(&owner, &tasks[1],
+        &worker_pin.attempt_id, &worker_pin.assignee_agent_id, &worker_pin.attempt_fence,
+        worker_pin.attempt_controller_generation, chrono::Utc::now().timestamp_millis()).unwrap();
+    assert!(fixture.db.handoff_fenced_goal_worker_attempt(&owner, &reference, &other_project, false).is_err());
+    let context = || ToolCallContext { transport: ToolTransport::Mcp, session_id: None,
+        auth: Some(&fixture.auth), window: Some(&worker_window), record_oauth_scope_denials: false,
+        host_file_import_trust: HostFileImportTrust::Untrusted };
+    let result = fixture.runtime.call_tool_with_invocation_metadata(handoff_request(), context(),
+        ToolInvocationMetadata::default(), ToolProtocolCapabilities::default()).await;
+    assert!(result.success, "{:?}", result.result);
+    assert_eq!(fixture.db.read_goal(&owner, &fixture.goal_id).unwrap().summary.revision, revision);
+    assert_eq!(fixture.db.read_agent_task(&owner, &tasks[0]).unwrap().summary.latest_attempt.unwrap().attempt_number, 1);
+    assert_eq!(fixture.db.read_agent_task(&owner, &tasks[1]).unwrap().summary.latest_attempt.unwrap().attempt_number, 2);
+    assert!(fixture.runtime.admit_goal_project_invocation(Some(&fixture.auth), Some(&worker_window),
+        Some(&refs[1]), &worker_request, false).await.is_err());
+    fixture.db.conn_for_tests().execute(
+        "UPDATE wc_agent_task_attempts SET terminal_at_unix_ms=?2 WHERE attempt_id=?1",
+        rusqlite::params![worker_pin.attempt_id, chrono::Utc::now().timestamp_millis()-30_001],
+    ).unwrap();
+    let (eid, generation) = &carriers[1];
+    let next = fixture.db.claim_next_agent_wake(&owner, &worker_id, eid, *generation, "mcp_app").unwrap().unwrap();
+    fixture.db.prepare_agent_wake_dispatch(&owner, &worker_id, eid, *generation,
+        &next.wake.wake_id, &next.attempt.attempt_id, &next.claim_fence, &next.consume_token).unwrap();
+    let consumed = fixture.runtime.consume_agent_wake_mode(Some(&fixture.auth), Some(&worker_window),
+        worker_id.clone(), eid.clone(), *generation, next.wake.wake_id, next.consume_token, false);
+    assert!(consumed.success && consumed.output["project_fence_required"] == true, "{:?}", consumed.output);
+    let current = fixture.db.live_agent_task_attempt_pin(&owner, &tasks[1]).unwrap().unwrap();
+    let now = chrono::Utc::now().timestamp_millis();
+    fixture.db.conn_for_tests().execute(
+        "UPDATE wc_agent_task_attempts SET lease_expires_at_unix_ms=?2 WHERE attempt_id=?1",
+        rusqlite::params![current.attempt_id, now-1],
+    ).unwrap();
+    let expired = fixture.db.reconnect_goal_recovery_candidates(&owner, &worker_id, now).unwrap()
+        .observations.into_iter().find(|row| row.task_id == tasks[1]).unwrap();
+    assert_eq!(expired.assignee_agent_id, worker_id);
+    // A protected Task cannot lose its original Window through reassignment.
+    let error = fixture.db.assign_agent_task(&owner, &tasks[1], &fixture.agent_id).unwrap_err();
+    assert_eq!(error.code(), "goal_task_reassignment_requires_migration");
+    let wrong_window = crate::client_window::ClientWindow::for_test("mismatched-worker-carrier");
+    // Test-only persisted carrier mismatch; do not change the original Task fence.
+    fixture.db.conn_for_tests().execute(
+        "UPDATE wc_agent_endpoints SET mcp_app_client_window_key=?2 WHERE endpoint_id=?1",
+        rusqlite::params![eid, wrong_window.key()],
+    ).unwrap();
+    let blocked = fixture.db.reconnect_goal_recovery_candidates(&owner, &worker_id, now).unwrap()
+        .observations.into_iter().find(|row| row.task_id == tasks[1]).unwrap();
+    assert_eq!(blocked.state, webcodex_store::ExecutionProgressState::ProjectAdmissionBlocked);
+    assert!(fixture.db.recover_fenced_consumed_goal_attempt(&expired, now).unwrap().is_none());
+    fixture.db.conn_for_tests().execute(
+        "UPDATE wc_agent_endpoints SET mcp_app_client_window_key=?2 WHERE endpoint_id=?1",
+        rusqlite::params![eid, worker_window.key()],
+    ).unwrap();
+    let controller = fixture.runtime.agent_continuations.as_ref().unwrap();
+    assert!(crate::goal_wake_recovery::recover_expired_attempt(&fixture.db,
+        &fixture.runtime.runner_registry, Some(controller), &expired).await);
+    assert!(!crate::goal_wake_recovery::recover_expired_attempt(&fixture.db,
+        &fixture.runtime.runner_registry, Some(controller), &expired).await);
+    assert_eq!(fixture.db.read_agent_task(&owner, &tasks[1]).unwrap().summary.latest_attempt.unwrap().attempt_number, 3);
+    assert_eq!(fixture.db.read_agent_task(&owner, &tasks[0]).unwrap().summary.latest_attempt.unwrap().attempt_number, 1);
+    // The successor is unconsumed. A mismatched carrier must not claim or
+    // repeatedly recreate it, even after reopening the persistent database.
+    let next_attempt = fixture.db.read_agent_task(&owner, &tasks[1]).unwrap().summary.latest_attempt.unwrap();
+    fixture.db.conn_for_tests().execute(
+        "UPDATE wc_agent_endpoints SET mcp_app_client_window_key=?2 WHERE endpoint_id=?1",
+        rusqlite::params![eid, wrong_window.key()],
+    ).unwrap();
+    assert!(fixture.db.claim_next_agent_wake(&owner, &worker_id, eid, *generation, "mcp_app").unwrap().is_none());
+    fixture.db.conn_for_tests().execute(
+        "UPDATE wc_agent_task_attempts SET lease_expires_at_unix_ms=?2 WHERE attempt_id=?1",
+        rusqlite::params![next_attempt.attempt_id, now-1],
+    ).unwrap();
+    // Model an earlier installed view before restart. The v2 schema must be
+    // recreated, not silently retain that older admission predicate.
+    fixture.db.conn_for_tests().execute_batch(
+        "DROP VIEW wc_goal_task_admission_conflicts_v2;
+         CREATE VIEW IF NOT EXISTS wc_fresh_goal_task_admission_conflicts AS
+         SELECT task_id FROM wc_agent_tasks WHERE 0;",
+    ).unwrap();
+    let path = fixture.temp.path().join("goal-activity.db");
+    let Workflow { temp: _temp, runtime, db, .. } = fixture;
+    drop(runtime);
+    drop(db);
+    let reopened = crate::db::Database::open(&path).unwrap();
+    let now = chrono::Utc::now().timestamp_millis();
+    let blocked = reopened.reconnect_goal_recovery_candidates(&owner, &worker_id, now).unwrap()
+        .observations.into_iter().find(|row| row.task_id == tasks[1]).unwrap();
+    assert_eq!(blocked.state, webcodex_store::ExecutionProgressState::ProjectAdmissionBlocked);
+    for _ in 0..3 {
+        assert!(reopened.recover_unconsumed_goal_attempt(&blocked, now).unwrap().is_none());
+    }
+    assert_eq!(reopened.read_agent_task(&owner, &tasks[1]).unwrap().summary.latest_attempt.unwrap().attempt_number, 3);
+    reopened.conn_for_tests().execute(
+        "UPDATE wc_agent_endpoints SET mcp_app_client_window_key=?2 WHERE endpoint_id=?1",
+        rusqlite::params![eid, worker_window.key()],
+    ).unwrap();
+    assert!(reopened.recover_unconsumed_goal_attempt(&blocked, now).unwrap().is_some());
+    assert!(reopened.recover_unconsumed_goal_attempt(&blocked, now).unwrap().is_none());
+    assert_eq!(reopened.read_agent_task(&owner, &tasks[1]).unwrap().summary.latest_attempt.unwrap().attempt_number, 4);
+    assert_eq!(reopened.read_agent_task(&owner, &tasks[0]).unwrap().summary.latest_attempt.unwrap().attempt_number, 1);
+    assert_eq!(reopened.read_goal(&owner, &fixture.goal_id).unwrap().summary.revision, revision);
 }

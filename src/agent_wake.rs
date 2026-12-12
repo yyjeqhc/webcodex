@@ -123,6 +123,7 @@ pub(crate) struct McpAppHostBindingObservation {
 pub(crate) enum McpAppBindingState {
     Bound(McpAppHostBindingObservation),
     RestartRecovery,
+    SupersededView,
 }
 
 fn validate_mcp_app_binding_id(binding_id: &str) -> Result<(), CommunicationStoreError> {
@@ -191,6 +192,9 @@ enum EndpointContinuationCarrier {
         client_window_key: Option<String>,
         active_claim: Option<AgentWakeClaim>,
         dispatch_phase: Option<McpAppDispatchPhase>,
+        // Exact live carrier reported JSON-RPC method-not-found. Rebinding a
+        // genuinely different View may probe again; this View must not.
+        host_message_unsupported: bool,
     },
 }
 
@@ -216,7 +220,7 @@ impl EndpointContinuationCarrier {
             Self::Push(adapter) => adapter.production_auto_resume_available(),
             // A message channel is not evidence of confirmation-free execution.
             // This conservative projection does not suppress or replay delivery.
-            Self::McpApp { .. } => mcp_app_resume_mode.allows_unattended_claim(),
+            Self::McpApp { host_message_unsupported, .. } => !host_message_unsupported && mcp_app_resume_mode.allows_unattended_claim(),
         }
     }
 
@@ -431,6 +435,7 @@ impl AgentContinuationController {
         controller_generation: i64,
         binding_id: String,
         client_window_key: Option<&str>,
+        standby: bool,
     ) -> Result<AgentEndpointRecord, CommunicationStoreError> {
         let _transition = self
             .state
@@ -462,6 +467,26 @@ impl AgentContinuationController {
                 .renew_agent_endpoint(&principal, &endpoint_id, controller_generation)?
                 .endpoint);
         }
+        if standby {
+            // A superseded View is a standby, not an instruction to replace
+            // the current carrier. The transition lock makes this decision
+            // atomic with registration, unbind and other standby contenders.
+            let Some(window_key) = client_window_key else {
+                return Err(stale_host_binding());
+            };
+            if self.state.bindings.lock()
+                .expect("Agent continuation registry mutex poisoned")
+                .contains_key(&agent_id) {
+                return Err(CommunicationStoreError::new(
+                    "host_view_superseded", "A live same-Window View owns the carrier",
+                ));
+            }
+            if self.state.db.verify_mcp_app_window_continuity(
+                &principal, &agent_id, &endpoint_id, controller_generation, window_key,
+            )?.is_none() {
+                return Err(stale_host_binding());
+            }
+        }
         self.disable_exact_binding_for_replacement(
             &principal,
             &agent_id,
@@ -485,6 +510,7 @@ impl AgentContinuationController {
                         client_window_key: client_window_key.clone(),
                         active_claim: None,
                         dispatch_phase: None,
+                        host_message_unsupported: false,
                     },
                 },
             );
@@ -647,6 +673,7 @@ impl AgentContinuationController {
                             client_window_key: current_window_key,
                             active_claim,
                             dispatch_phase,
+                            ..
                         } if current_binding_id == binding_id
                             && !mcp_app_window_conflicts(
                                 current_window_key.as_deref(),
@@ -662,6 +689,17 @@ impl AgentContinuationController {
                                     .map(|claim| claim.attempt.attempt_id.clone()),
                                 dispatch_phase: *dispatch_phase,
                             })
+                        }
+                        EndpointContinuationCarrier::McpApp {
+                            binding_id: current_binding_id,
+                            client_window_key: Some(current_window_key),
+                            ..
+                        } if current_binding_id != binding_id
+                            && client_window_key == Some(current_window_key.as_str()) =>
+                        {
+                            // A new message-scoped View in this authorized
+                            // Window owns the carrier. Do not renew the old one.
+                            return Ok(McpAppBindingState::SupersededView);
                         }
                         _ => return Err(stale_host_binding()),
                     }
@@ -724,6 +762,12 @@ impl AgentContinuationController {
         self.state
             .db
             .renew_agent_endpoint(principal, endpoint_id, controller_generation)?;
+
+        if self.state.bindings.lock().expect("Agent continuation registry mutex poisoned")
+            .get(agent_id).is_some_and(|binding| matches!(&binding.carrier,
+                EndpointContinuationCarrier::McpApp { host_message_unsupported: true, .. })) {
+            return Ok(None);
+        }
 
         let existing = {
             let bindings = self
@@ -902,6 +946,7 @@ impl AgentContinuationController {
         wake_id: &str,
         attempt_id: &str,
         dispatch_accepted: bool,
+        host_message_unsupported: bool,
     ) -> Result<McpAppWakeFinish, CommunicationStoreError> {
         let _transition = self
             .state
@@ -951,6 +996,13 @@ impl AgentContinuationController {
             )
         };
         self.set_mcp_app_dispatch_phase(agent_id, binding_id, wake_id, attempt_id, dispatch_phase)?;
+        if host_message_unsupported && !dispatch_accepted && wake.state != AgentWakeState::Consumed {
+            let mut bindings = self.state.bindings.lock().expect("Agent continuation registry mutex poisoned");
+            if let Some(EndpointContinuationBinding { carrier: EndpointContinuationCarrier::McpApp {
+                host_message_unsupported, .. }, .. }) = bindings.get_mut(agent_id) {
+                *host_message_unsupported = true;
+            }
+        }
         let state_changed =
             wake.state != AgentWakeState::Consumed && previous_phase != dispatch_phase;
         Ok(McpAppWakeFinish {
@@ -1264,6 +1316,42 @@ impl AgentContinuationController {
             .is_some_and(|endpoint| endpoint.wake_capable)
     }
 
+    /// Recover only while the exact process-local carrier can request a fresh
+    /// unattended turn. A stale durable wake_capable bit after Host loss must
+    /// not create an endless sequence of unconsumed Attempts.
+    pub(crate) fn recover_goal_with_live_carrier(
+        &self,
+        row: &webcodex_store::ExecutionProgressObservation,
+        now: i64,
+    ) -> Result<Option<String>, CommunicationStoreError> {
+        let _transition = self.state.binding_transitions.lock()
+            .expect("Agent continuation binding transition mutex poisoned");
+        let (principal, endpoint_id, generation) = {
+            let bindings = self.state.bindings.lock()
+                .expect("Agent continuation registry mutex poisoned");
+            let Some(binding) = bindings.get(&row.assignee_agent_id) else {
+                return Ok(None);
+            };
+            if !binding.carrier.production_auto_resume_available(self.mcp_app_resume_mode) {
+                return Ok(None);
+            }
+            (binding.principal.clone(), binding.endpoint_id.clone(), binding.controller_generation)
+        };
+        if !self.state.db.verify_current_agent_endpoint(
+            &principal, &row.assignee_agent_id, &endpoint_id, generation,
+        ).ok().is_some_and(|endpoint| endpoint.wake_capable) {
+            return Ok(None);
+        }
+        // Store CAS independently checks the exact Attempt, owner, Goal and
+        // delivery history. Rotation cannot authorize a different generation:
+        // a newly rotated Endpoint has wake_capable=false until it binds.
+        if row.state==webcodex_store::ExecutionProgressState::ConsumedAttemptExpired {
+            self.state.db.recover_fenced_consumed_goal_attempt(row,now)
+        } else {
+            self.state.db.recover_unconsumed_goal_attempt(row, now)
+        }
+    }
+
     pub(crate) fn mcp_app_binding_observation(
         &self,
         agent_id: &str,
@@ -1540,6 +1628,7 @@ impl AgentContinuationController {
                 client_window_key: current_window_key,
                 active_claim,
                 dispatch_phase,
+                ..
             } if current_binding_id == binding_id
                 && !mcp_app_window_conflicts(current_window_key.as_deref(), client_window_key) =>
             {

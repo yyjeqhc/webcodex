@@ -898,6 +898,36 @@ impl Database {
         idempotency_key: &str,
         now: i64,
     ) -> Result<GoalMutation, GoalStoreError> {
+        self.checkpoint_goal_inner(principal, goal_id, expected_revision, checkpoint, idempotency_key, now, None, true)
+    }
+
+    /// Explicit final checkpoint of a consumed Goal turn. Progress and the
+    /// successor Wake are committed together or neither is committed.
+    pub fn checkpoint_goal_and_handoff(
+        &self,
+        principal: &CommunicationPrincipal,
+        goal_id: &str,
+        expected_revision: i64,
+        checkpoint: GoalCheckpoint,
+        idempotency_key: &str,
+        handoff: &crate::AgentTaskAttemptReferenceRecord,
+        project_jobs_quiescent: bool,
+    ) -> Result<GoalMutation, GoalStoreError> {
+        self.checkpoint_goal_inner(principal, goal_id, expected_revision, checkpoint, idempotency_key, now_unix_ms(), Some(handoff), project_jobs_quiescent)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn checkpoint_goal_inner(
+        &self,
+        principal: &CommunicationPrincipal,
+        goal_id: &str,
+        expected_revision: i64,
+        checkpoint: GoalCheckpoint,
+        idempotency_key: &str,
+        now: i64,
+        handoff: Option<&crate::AgentTaskAttemptReferenceRecord>,
+        project_jobs_quiescent: bool,
+    ) -> Result<GoalMutation, GoalStoreError> {
         validate_goal_principal(principal)?;
         validate_goal_id(goal_id)?;
         if expected_revision < 1 {
@@ -908,11 +938,22 @@ impl Database {
         }
         let checkpoint = checkpoint.normalized()?;
         let key = validate_idempotency_key(idempotency_key)?;
-        let hash = goal_request_hash(&json!({
+        let mut request = json!({
             "goal_id": goal_id,
             "expected_revision": expected_revision,
             "checkpoint": checkpoint,
-        }));
+        });
+        if let Some(handoff) = handoff {
+            request["handoff_attempt"] = json!({
+                "task_id": handoff.task_id,
+                "attempt_id": handoff.attempt_id,
+                "assignee_agent_id": handoff.assignee_agent_id,
+                "generation": handoff.attempt_controller_generation,
+                "ref_index": handoff.ref_index,
+            });
+        }
+        // Ordinary checkpoints keep their historical idempotency hash.
+        let hash = goal_request_hash(&request);
         let mut conn = self.lock_connection(crate::StoreDomain::Goal);
         let transaction = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -951,6 +992,30 @@ impl Database {
         // Validate the complete candidate before any mutation. A new checkpoint is
         // one recovery point even when its summary or selected steps are unchanged.
         let plan = current.plan.checkpoint(&checkpoint, now)?;
+        if let Some(handoff) = handoff {
+            if current.summary.lifecycle != GoalLifecycle::Active
+                || current.controller_agent_id.as_deref() != Some(handoff.assignee_agent_id.as_str())
+                || !current.correlations.iter().any(|c| c.kind == GoalCorrelationKind::AgentTask
+                    && c.reference_id == handoff.task_id)
+            {
+                return Err(GoalStoreError::new("goal_handoff_mismatch", "Final checkpoint requires the exact correlated Goal controller Task"));
+            }
+            // A replay is resolved above, even if the successor now has Jobs.
+            // Only a new handoff must observe a quiescent Project.
+            if !project_jobs_quiescent {
+                return Err(GoalStoreError::new("goal_handoff_jobs_active", "Final checkpoint requires all Project Jobs to finish"));
+            }
+            let authority = crate::agent_task::AttemptAuthority::validated(
+                principal, &handoff.task_id, &handoff.attempt_id, &handoff.assignee_agent_id,
+                &handoff.attempt_fence, handoff.attempt_controller_generation,
+            ).map_err(|e| GoalStoreError::new(e.code(), e.message()))?;
+            let successor = Self::handoff_agent_task_endpoint_in_transaction(
+                &transaction, principal, authority, now, true, None,
+            ).map_err(|e| GoalStoreError::new(e.code(), e.message()))?;
+            if successor.replayed {
+                return Err(GoalStoreError::new("goal_handoff_stale", "This predecessor has already yielded"));
+            }
+        }
         transaction.execute(
             "UPDATE wc_goals SET plan_json = ?2, revision = ?3, updated_at_unix_ms = ?4 WHERE goal_id = ?1 AND revision = ?5",
             params![goal_id, plan.persisted_json()?, next_revision, now, expected_revision],

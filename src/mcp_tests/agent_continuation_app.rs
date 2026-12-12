@@ -299,9 +299,11 @@ async fn agent_continuation_direct_presentation_reauthorizes_without_binding_or_
         panic!("foreign presentation");
     };
     assert_eq!(denied["result"]["structuredContent"]["success"], false);
-    assert!(denied["result"]["structuredContent"]["output"]
-        .get("agent_continuation")
-        .is_none());
+    assert!(
+        denied["result"]["structuredContent"]["output"]
+            .get("agent_continuation")
+            .is_none()
+    );
 
     let (_next_endpoint, next_generation) = attach(&runtime, &auth, &agent, "rotated-endpoint");
     assert_eq!(next_generation, generation + 1);
@@ -373,7 +375,7 @@ async fn agent_continuation_direct_presentation_reauthorizes_without_binding_or_
 async fn agent_continuation_app_surface_is_sparse_app_only_without_rendering_bindings() {
     assert_eq!(
         MCP_AGENT_CONTINUATION_UI_RESOURCE_URI,
-        "ui://webcodex/agent-continuation/v25"
+        "ui://webcodex/agent-continuation/v37"
     );
     let (_temp, _db, adaptive) = continuation_runtime();
     let auth = continuation_auth("continuation-surface");
@@ -427,11 +429,13 @@ async fn agent_continuation_app_surface_is_sparse_app_only_without_rendering_bin
             Some(&json!("^wc_app_call_[0-9a-f]{16}_[1-9][0-9]{0,5}$")),
             "{name} must advertise only the bounded adapter diagnostic id"
         );
-        assert!(!descriptor["inputSchema"]["required"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|field| field == "app_call_id"));
+        assert!(
+            !descriptor["inputSchema"]["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|field| field == "app_call_id")
+        );
     }
     assert_eq!(
         tool(&ui["result"], "bind_agent_continuation").unwrap()["inputSchema"]["required"],
@@ -464,10 +468,12 @@ async fn agent_continuation_app_surface_is_sparse_app_only_without_rendering_bin
     let McpOutcome::Ok(plain) = plain else {
         panic!("expected plain tools/list")
     };
-    assert!(tool(&plain["result"], "present_agent_continuation")
-        .unwrap()
-        .pointer("/_meta/ui/resourceUri")
-        .is_none());
+    assert!(
+        tool(&plain["result"], "present_agent_continuation")
+            .unwrap()
+            .pointer("/_meta/ui/resourceUri")
+            .is_none()
+    );
     assert!(tool(&plain["result"], "wait_for_agent_events").is_none());
     for name in APP_TOOLS {
         assert!(tool(&plain["result"], name).is_none());
@@ -487,10 +493,12 @@ async fn agent_continuation_app_surface_is_sparse_app_only_without_rendering_bin
     let McpOutcome::Ok(disabled) = disabled else {
         panic!("expected disabled tools/list")
     };
-    assert!(tool(&disabled["result"], "present_agent_continuation")
-        .unwrap()
-        .pointer("/_meta/ui/resourceUri")
-        .is_none());
+    assert!(
+        tool(&disabled["result"], "present_agent_continuation")
+            .unwrap()
+            .pointer("/_meta/ui/resourceUri")
+            .is_none()
+    );
     assert!(tool(&disabled["result"], "wait_for_agent_events").is_none());
     for name in APP_TOOLS {
         assert!(tool(&disabled["result"], name).is_none());
@@ -578,8 +586,11 @@ async fn agent_continuation_app_surface_is_sparse_app_only_without_rendering_bin
         "ui/message",
         "finish_agent_continuation_wake",
         "visibilitychange",
+        "IntersectionObserver",
+        "document.addEventListener(\"freeze\"",
+        "document.addEventListener(\"resume\"",
         "pagehide",
-        "beforeunload",
+        "pageshow",
         "ui/resource-teardown",
         "delivery_unknown",
     ] {
@@ -589,6 +600,7 @@ async fn agent_continuation_app_surface_is_sparse_app_only_without_rendering_bin
         );
     }
     for forbidden in [
+        "addEventListener(\"beforeunload\"",
         "localStorage",
         "console.log",
         "claim_fence",
@@ -1352,9 +1364,11 @@ async fn agent_continuation_app_protocol_uses_standard_result_without_model_proj
         foreign_bind["result"]["structuredContent"]["success"],
         false
     );
-    assert!(foreign_bind["result"]["_meta"]
-        .get("webcodex/agentContinuation")
-        .is_none());
+    assert!(
+        foreign_bind["result"]["_meta"]
+            .get("webcodex/agentContinuation")
+            .is_none()
+    );
 
     let bind = handle_with_app_policy(
         &runtime,
@@ -1380,12 +1394,13 @@ async fn agent_continuation_app_protocol_uses_standard_result_without_model_proj
         panic!("bind failed")
     };
     assert_eq!(bind["result"]["structuredContent"]["success"], true);
-    assert!(bind["result"]["_meta"]
-        .get("webcodex/agentContinuation")
-        .is_none());
+    assert!(
+        bind["result"]["_meta"]
+            .get("webcodex/agentContinuation")
+            .is_none()
+    );
     assert_eq!(
-        bind["result"]["structuredContent"]["output"]["agent_continuation"]["host_binding"]
-            ["bound"],
+        bind["result"]["structuredContent"]["output"]["agent_continuation"]["host_binding"]["bound"],
         true
     );
     let bind_content: Value = serde_json::from_str(
@@ -1485,13 +1500,15 @@ async fn agent_continuation_app_protocol_uses_standard_result_without_model_proj
             "structuredContent leaked {forbidden}"
         );
     }
-    assert!(prepare["result"]["_meta"]
-        .get("webcodex/agentContinuation")
-        .is_none());
-    let automatic_message = prepare["result"]["structuredContent"]["output"]["app_protocol"]
-        ["automatic_message"]
-        .as_str()
-        .expect("App-private exact continuation envelope");
+    assert!(
+        prepare["result"]["_meta"]
+            .get("webcodex/agentContinuation")
+            .is_none()
+    );
+    let automatic_message =
+        prepare["result"]["structuredContent"]["output"]["app_protocol"]["automatic_message"]
+            .as_str()
+            .expect("App-private exact continuation envelope");
     assert!(automatic_message.contains("consume_token=wc_wake_consume_"));
     assert!(automatic_message.contains(&format!("agent_id={receiver}")));
     assert!(automatic_message.contains(&format!("endpoint_id={receiver_endpoint}")));
@@ -1782,10 +1799,10 @@ async fn all_agent_wait_mcp_automatic_message_is_compact_and_guides_authoritativ
         panic!("ALL Wait Wake prepare failed")
     };
     assert_eq!(prepare["result"]["structuredContent"]["success"], true);
-    let automatic_message = prepare["result"]["structuredContent"]["output"]["app_protocol"]
-        ["automatic_message"]
-        .as_str()
-        .expect("ALL Wait exact continuation envelope");
+    let automatic_message =
+        prepare["result"]["structuredContent"]["output"]["app_protocol"]["automatic_message"]
+            .as_str()
+            .expect("ALL Wait exact continuation envelope");
     for required in [
         &format!("wait_id={wait_id}"),
         "mode=all",
@@ -2029,10 +2046,10 @@ async fn goal_scoped_agent_wait_mcp_message_names_goal_and_authoritative_rereads
         panic!("Goal-scoped Wait Wake prepare failed")
     };
     assert_eq!(prepare["result"]["structuredContent"]["success"], true);
-    let automatic_message = prepare["result"]["structuredContent"]["output"]["app_protocol"]
-        ["automatic_message"]
-        .as_str()
-        .expect("Goal-scoped Wait exact continuation envelope");
+    let automatic_message =
+        prepare["result"]["structuredContent"]["output"]["app_protocol"]["automatic_message"]
+            .as_str()
+            .expect("Goal-scoped Wait exact continuation envelope");
     for required in [
         &format!("wait_id={wait_id}"),
         &format!("goal_id={goal_id}"),

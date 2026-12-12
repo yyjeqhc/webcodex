@@ -205,6 +205,9 @@ fn communication_recovery_kind(
     match error_kind {
         "communication_store_unavailable" => store_failure_recovery,
         "agent_profile_changed" => RecoveryKind::Reobserve,
+        // A protected carrier conflict is not a transient transport failure.
+        // Never suggest blind redispatch or moving the existing Task fence.
+        "goal_project_fence_window_mismatch" | "goal_project_fence_unavailable" => RecoveryKind::UserAction,
         "endpoint_expired"
         | "endpoint_detached"
         | "endpoint_not_active"
@@ -247,22 +250,39 @@ pub(super) fn serialized_success<T: Serialize>(value: T) -> ToolResult {
 }
 
 pub(super) fn agent_continuation_projection(
+    db: &crate::db::Database,
+    principal: &CommunicationPrincipal,
     bootstrap: crate::db::AgentConversationBootstrapRecord,
     binding: crate::agent_wake::AgentHostBindingStatus,
     observation: Option<crate::agent_wake::McpAppHostBindingObservation>,
     recovery_kind: Option<&str>,
 ) -> serde_json::Value {
     let wake = bootstrap.wake.as_ref();
-    let dispatch_observation = observation.as_ref().and_then(|observation| {
-        if observation.active_wake_id.is_some() && wake.is_none() {
-            Some("continuation_consumed")
-        } else if observation.active_wake_id.as_deref() == wake.map(|wake| wake.wake_id.as_str()) {
-            observation.dispatch_phase.map(|phase| phase.as_str())
-        } else {
-            // A successor Wake must not inherit the previous Attempt's phase.
-            None
-        }
-    });
+    // Durable Wake state, not the lifetime of a process-local claim, owns
+    // delivery truth. Retirement and consumption both remove an unresolved
+    // Wake from bootstrap; only the exact consumption receipt proves takeover.
+    let dispatch_observation = match wake.map(|wake| wake.state) {
+        Some(AgentWakeState::Prepared) => Some("dispatch_prepared"),
+        Some(AgentWakeState::Delivered) => Some("dispatch_accepted"),
+        Some(AgentWakeState::DeliveryUnknown) => Some("dispatch_unknown"),
+        Some(_) => None,
+        None => observation
+            .as_ref()
+            .and_then(|observation| observation.active_wake_id.as_deref())
+            .filter(|wake_id| {
+                matches!(
+                    db.has_consumed_agent_wake(
+                        principal,
+                        &bootstrap.acting_agent.agent_id,
+                        &bootstrap.endpoint.endpoint_id,
+                        bootstrap.endpoint.controller_generation,
+                        wake_id,
+                    ),
+                    Ok(true)
+                )
+            })
+            .map(|_| "continuation_consumed"),
+    };
     json!({
         "agent_continuation": {
             "version": 1,
@@ -586,8 +606,18 @@ impl ToolRuntime {
         if agent.active_endpoint_count != 1 || agent.current_controller_generation < 1 {
             return None;
         }
+        self.current_agent_continuation_ref(principal, &agent.agent_id, Some(agent.current_controller_generation))
+    }
+
+    /// Read the exact current live carrier; a ref is a presentation selector, not authority.
+    pub(super) fn current_agent_continuation_ref(
+        &self,
+        principal: &CommunicationPrincipal,
+        agent_id: &str,
+        expected_generation: Option<i64>,
+    ) -> Option<String> {
         let db = self.communication_db.as_ref()?;
-        let live = match db.current_live_continuation_endpoint(principal, &agent.agent_id) {
+        let live = match db.current_live_continuation_endpoint(principal, agent_id) {
             Ok(live) => live,
             Err(error) => {
                 tracing::warn!(
@@ -598,10 +628,10 @@ impl ToolRuntime {
             }
         };
         let (endpoint_id, generation) = live?;
-        if generation != agent.current_controller_generation {
+        if expected_generation.is_some_and(|expected| generation != expected) {
             return None;
         }
-        self.issue_agent_continuation_ref(principal, &agent.agent_id, &endpoint_id, generation)
+        self.issue_agent_continuation_ref(principal, agent_id, &endpoint_id, generation)
     }
 
     fn resolve_agent_continuation_selector(
@@ -664,6 +694,7 @@ impl ToolRuntime {
     pub(crate) fn present_agent_continuation_with_selector(
         &self,
         auth: Option<&AuthContext>,
+        window: Option<&crate::client_window::ClientWindow>,
         agent_continuation_ref: Option<String>,
         agent_id: Option<String>,
         endpoint_id: Option<String>,
@@ -680,12 +711,28 @@ impl ToolRuntime {
             Ok(tuple) => tuple,
             Err(result) => return result,
         };
-        self.present_agent_continuation(auth, agent_id, endpoint_id, expected_controller_generation)
+        self.present_agent_continuation_for_window(
+            auth, window, agent_id, endpoint_id, expected_controller_generation,
+        )
     }
 
+    #[cfg(test)]
     pub(crate) fn present_agent_continuation(
         &self,
         auth: Option<&AuthContext>,
+        agent_id: String,
+        endpoint_id: String,
+        expected_controller_generation: i64,
+    ) -> ToolResult {
+        self.present_agent_continuation_for_window(
+            auth, None, agent_id, endpoint_id, expected_controller_generation,
+        )
+    }
+
+    fn present_agent_continuation_for_window(
+        &self,
+        auth: Option<&AuthContext>,
+        window: Option<&crate::client_window::ClientWindow>,
         agent_id: String,
         endpoint_id: String,
         expected_controller_generation: i64,
@@ -708,6 +755,21 @@ impl ToolRuntime {
             Ok(bootstrap) => bootstrap,
             Err(error) => return communication_error(error, RecoveryKind::Reconcile),
         };
+        // Presentation must not promise a bindable card for an Endpoint reserved
+        // for another Host Window. Only an explicit authorized rotation may move it.
+        if let Some(window) = window {
+            match db.mcp_app_registration_window_allows(
+                &principal, &agent_id, &endpoint_id, expected_controller_generation,
+                Some(window.key()),
+            ) {
+                Ok(true) => {}
+                Ok(false) => return ToolResult::err_with_output(
+                    "This Endpoint belongs to another Host Window. Return to that Window or explicitly rotate the Endpoint to move continuation here.",
+                    json!({"error_kind": "host_window_mismatch", "state_changed": false}),
+                ).with_recovery(RecoveryKind::UserAction),
+                Err(error) => return communication_error(error, RecoveryKind::Reconcile),
+            }
+        }
         let binding = self
             .agent_continuations
             .as_ref()
@@ -727,6 +789,8 @@ impl ToolRuntime {
             )
         });
         ToolResult::ok(agent_continuation_projection(
+            db,
+            &principal,
             bootstrap,
             binding,
             observation,
@@ -753,6 +817,70 @@ impl ToolRuntime {
         )
     }
 
+    pub(crate) async fn agent_continuation_bind_and_recover_for_window(
+        &self,
+        auth: Option<&AuthContext>,
+        window: Option<&crate::client_window::ClientWindow>,
+        agent_id: String,
+        endpoint_id: String,
+        expected_controller_generation: i64,
+        binding_id: String,
+        standby: bool,
+    ) -> ToolResult {
+        let result = self.agent_continuation_bind_mode_for_window(
+            auth, window, agent_id.clone(), endpoint_id.clone(),
+            expected_controller_generation, binding_id.clone(), standby,
+        );
+        if result.success && result.output["view_superseded"] == true {
+            return result;
+        }
+        if !result.success {
+            // A failed tools/call may become an opaque Host RPC error. Preserve
+            // the exact expiry decision as an observation, not a successful bind.
+            // Recovery still independently verifies Window continuity and generation.
+            if result.output["error_kind"] == "endpoint_expired" {
+                return ToolResult::ok(json!({
+                    "endpoint_recovery_required": true,
+                    "state_changed": false,
+                }));
+            }
+            return result;
+        }
+        // Bind has authenticated this exact Agent/Endpoint. Recover only its
+        // expired Goal Attempts under the watchdog's existing recovery fences.
+        if let (Ok(principal), Some(db)) = (communication_principal(auth), self.communication_db.as_ref()) {
+            let scan_db = db.clone();
+            let scan_agent = agent_id.clone();
+            let candidates = tokio::task::spawn_blocking(move || {
+                scan_db.reconnect_goal_recovery_candidates(
+                    &principal, &scan_agent, chrono::Utc::now().timestamp_millis(),
+                )
+            }).await;
+            match candidates {
+                Ok(Ok(page)) => {
+                    let mut changed = false;
+                    for row in &page.observations {
+                        changed |= crate::goal_wake_recovery::recover_expired_attempt(
+                            db, &self.runner_registry, self.agent_continuations.as_ref(), row,
+                        ).await;
+                    }
+                    if changed {
+                        let mut refreshed = self.agent_continuation_state_for_window(
+                            auth, window, agent_id, endpoint_id,
+                            expected_controller_generation, binding_id,
+                        );
+                        if refreshed.success { refreshed.output["state_changed"] = json!(true); }
+                        return refreshed;
+                    }
+                }
+                Ok(Err(error)) => tracing::warn!("Reconnect recovery scan failed: {error}"),
+                Err(error) => tracing::warn!("Reconnect recovery scan worker failed: {error}"),
+            }
+        }
+        result
+    }
+
+    #[cfg(test)]
     pub(crate) fn agent_continuation_bind_for_window(
         &self,
         auth: Option<&AuthContext>,
@@ -761,6 +889,21 @@ impl ToolRuntime {
         endpoint_id: String,
         expected_controller_generation: i64,
         binding_id: String,
+    ) -> ToolResult {
+        self.agent_continuation_bind_mode_for_window(
+            auth, window, agent_id, endpoint_id, expected_controller_generation, binding_id, false,
+        )
+    }
+
+    fn agent_continuation_bind_mode_for_window(
+        &self,
+        auth: Option<&AuthContext>,
+        window: Option<&crate::client_window::ClientWindow>,
+        agent_id: String,
+        endpoint_id: String,
+        expected_controller_generation: i64,
+        binding_id: String,
+        standby: bool,
     ) -> ToolResult {
         let principal = match communication_principal(auth) {
             Ok(principal) => principal,
@@ -779,8 +922,11 @@ impl ToolRuntime {
             expected_controller_generation,
             binding_id,
             window.map(crate::client_window::ClientWindow::key),
+            standby,
         ) {
             Ok(result) => result,
+            Err(error) if error.code() == "host_view_superseded" =>
+                return ToolResult::ok(json!({"view_superseded": true, "state_changed": false})),
             Err(error) => return communication_error(error, RecoveryKind::Reconcile),
         };
         let bootstrap = match db.bootstrap_agent_conversation(
@@ -801,7 +947,7 @@ impl ToolRuntime {
             &endpoint_id,
             expected_controller_generation,
         );
-        let mut output = agent_continuation_projection(bootstrap, binding, observation, None);
+        let mut output = agent_continuation_projection(db, &principal, bootstrap, binding, observation, None);
         output["state_changed"] = json!(true);
         ToolResult::ok(output)
     }
@@ -913,7 +1059,7 @@ impl ToolRuntime {
             &current_endpoint_id,
             current_generation,
         );
-        let mut output = agent_continuation_projection(bootstrap, binding, observation, None);
+        let mut output = agent_continuation_projection(db, &principal, bootstrap, binding, observation, None);
         output["endpoint_recovery"] = replacement;
         output["replayed"] = json!(replayed);
         output["state_changed"] = json!(state_changed);
@@ -974,6 +1120,11 @@ impl ToolRuntime {
             crate::agent_wake::McpAppBindingState::RestartRecovery => {
                 (None, Some("host_binding_missing_in_process"))
             }
+            crate::agent_wake::McpAppBindingState::SupersededView => {
+                // Successful, bounded observation: Hosts may erase business
+                // error payloads. No new binding, heartbeat or dispatch.
+                return ToolResult::ok(json!({"view_superseded": true}));
+            }
         };
         let bootstrap = match db.bootstrap_agent_conversation(
             &principal,
@@ -992,6 +1143,8 @@ impl ToolRuntime {
         let binding =
             controller.binding_status(&agent_id, &endpoint_id, expected_controller_generation);
         ToolResult::ok(agent_continuation_projection(
+            db,
+            &principal,
             bootstrap,
             binding,
             observation,
@@ -1165,6 +1318,7 @@ impl ToolRuntime {
             wake_id,
             attempt_id,
             outcome,
+            None,
         )
     }
 
@@ -1180,6 +1334,7 @@ impl ToolRuntime {
         wake_id: String,
         attempt_id: String,
         outcome: String,
+        host_issue: Option<webcodex_tool_contracts::tool_call::AgentHostDispatchIssue>,
     ) -> ToolResult {
         let dispatch_accepted = match outcome.as_str() {
             "dispatch_accepted" => true,
@@ -1195,6 +1350,13 @@ impl ToolRuntime {
                 .with_recovery(RecoveryKind::FixInput)
             }
         };
+        if dispatch_accepted && host_issue.is_some() {
+            return ToolResult::err_with_output(
+                "host_issue is only valid with delivery_unknown",
+                json!({"error_kind":"invalid_dispatch_observation","state_changed":false}),
+            )
+            .with_recovery(RecoveryKind::FixInput);
+        }
         let principal = match communication_principal(auth) {
             Ok(principal) => principal,
             Err(result) => return result,
@@ -1212,19 +1374,26 @@ impl ToolRuntime {
             &wake_id,
             &attempt_id,
             dispatch_accepted,
+            matches!(host_issue, Some(webcodex_tool_contracts::tool_call::AgentHostDispatchIssue::Unsupported)),
         ) {
-            Ok(finished) => ToolResult::ok(json!({
-                "agent_id": agent_id,
-                "endpoint_id": endpoint_id,
-                "controller_generation": expected_controller_generation,
-                "wake_id": finished.wake.wake_id,
-                "attempt_id": attempt_id,
-                "wake_state": finished.wake.state,
-                "wake_revision": finished.wake.revision,
-                "dispatch_observation": finished.dispatch_phase.as_str(),
-                "continuation_consumed": finished.wake.state == AgentWakeState::Consumed,
-                "state_changed": finished.state_changed,
-            })),
+            Ok(finished) => {
+                if !dispatch_accepted && finished.state_changed {
+                    tracing::warn!(wake_id = %wake_id, attempt_id = %attempt_id,
+                        host_issue = ?host_issue, "Host Wake dispatch unconfirmed");
+                }
+                ToolResult::ok(json!({
+                    "agent_id": agent_id,
+                    "endpoint_id": endpoint_id,
+                    "controller_generation": expected_controller_generation,
+                    "wake_id": finished.wake.wake_id,
+                    "attempt_id": attempt_id,
+                    "wake_state": finished.wake.state,
+                    "wake_revision": finished.wake.revision,
+                    "dispatch_observation": finished.dispatch_phase.as_str(),
+                    "continuation_consumed": finished.wake.state == AgentWakeState::Consumed,
+                    "state_changed": finished.state_changed,
+                }))
+            }
             Err(error) => communication_error(error, RecoveryKind::Reconcile),
         }
     }
@@ -1501,14 +1670,25 @@ impl ToolRuntime {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     pub(crate) fn consume_agent_wake(
+        &self, auth: Option<&AuthContext>, agent_id: String, endpoint_id: String,
+        expected_controller_generation: i64, wake_id: String, consume_token: String,
+    ) -> ToolResult {
+        self.consume_agent_wake_mode(auth, None, agent_id, endpoint_id, expected_controller_generation,
+            wake_id, consume_token, false)
+    }
+
+    pub(crate) fn consume_agent_wake_mode(
         &self,
         auth: Option<&AuthContext>,
+        window: Option<&crate::client_window::ClientWindow>,
         agent_id: String,
         endpoint_id: String,
         expected_controller_generation: i64,
         wake_id: String,
         consume_token: String,
+        require_project_fence: bool,
     ) -> ToolResult {
         let principal = match communication_principal(auth) {
             Ok(principal) => principal,
@@ -1517,14 +1697,17 @@ impl ToolRuntime {
         let Some(db) = self.communication_db.as_ref() else {
             return communication_store_unavailable();
         };
-        match db.consume_agent_wake(
-            &principal,
-            &agent_id,
-            &endpoint_id,
-            expected_controller_generation,
-            &wake_id,
-            &consume_token,
-        ) {
+        let result = if let Some(window) = window {
+            db.consume_agent_wake_for_host_window(&principal, &agent_id, &endpoint_id,
+                expected_controller_generation, &wake_id, &consume_token,
+                window.key(), require_project_fence)
+        } else if require_project_fence {
+            return ToolResult::err("Strict execution requires canonical Host Window provenance");
+        } else {
+            db.consume_agent_wake(&principal,&agent_id,&endpoint_id,
+                expected_controller_generation,&wake_id,&consume_token)
+        };
+        match result {
             Ok(result) => {
                 if result.state_changed {
                     if let Some(controller) = self.agent_continuations.as_ref() {
@@ -1708,6 +1891,10 @@ mod tests {
             communication_recovery_kind("wake_consume_token_mismatch", RecoveryKind::RetrySame),
             RecoveryKind::FixInput
         );
+        for error_kind in ["goal_project_fence_window_mismatch", "goal_project_fence_unavailable"] {
+            assert_eq!(communication_recovery_kind(error_kind, RecoveryKind::RetrySame),
+                RecoveryKind::UserAction, "{error_kind}");
+        }
     }
 
     #[test]

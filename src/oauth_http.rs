@@ -74,7 +74,7 @@ use responses::apply_oauth_no_store_headers;
 pub(crate) use revoke::oauth_revoke;
 pub(crate) use scope_registry::{
     normalize_oauth_scopes, oauth_discovery_scopes_supported, oauth_scopes_supported,
-    OAUTH_OFFLINE_ACCESS_SCOPE,
+    public_ingress_scope_allowed, OAUTH_OFFLINE_ACCESS_SCOPE,
 };
 #[cfg(test)]
 pub(crate) use shared_key_bridge::{

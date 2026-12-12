@@ -4,7 +4,8 @@ use webcodex_store::DynamicRegistrationOutcome;
 
 use super::clients::{registration_redirect_uris, MAX_CLIENT_NAME_LEN};
 use super::responses::{apply_oauth_no_store_headers, OAuthTokenError};
-use super::{normalize_oauth_scopes, OAUTH_OFFLINE_ACCESS_SCOPE};
+use super::scope_registry::{normalize_grant, GrantPolicy};
+use super::OAUTH_OFFLINE_ACCESS_SCOPE;
 use crate::models::{DynamicClientAuth, DynamicClientRegistration, OAuthClientRecord};
 
 #[derive(Deserialize)]
@@ -92,7 +93,12 @@ pub(crate) async fn oauth_register(
         .token_endpoint_auth_method
         .unwrap_or(DynamicClientAuth::Basic);
     let ceiling = webcodex_core::authority::profiles::LOCAL_USER.join(" ");
-    let scopes = normalize_oauth_scopes(input.scope.as_deref(), &ceiling)
+    let policy = if target.fence.is_some() {
+        GrantPolicy::PublicIngress
+    } else {
+        GrantPolicy::Strict
+    };
+    let scopes = normalize_grant(input.scope.as_deref(), &ceiling, policy)
         .map_err(|_| invalid_metadata("unsupported scope"))?;
     let allowed_scopes = scopes
         .split_ascii_whitespace()

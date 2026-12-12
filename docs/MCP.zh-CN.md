@@ -298,6 +298,8 @@ Quick 每次重建都要重新注册并授权，主机名变化时还需更新 M
 
 ## Claude 与其他 MCP client
 
+通过 Desktop 的 Cloudflare 入口连接时，请在授权页核对权限。读取和导出项目文件需要 `project:read`，导出还要求宿主能读取 MCP 资源链接。上传需要 `project:write`。Desktop 默认包含这两项权限，仍须检查项目访问权和 Runner 能力。如果只有附件导入失败，请检查宿主是否提供文件参数，以及[客户端是否受信任](AUTH_MODEL.zh-CN.md#oauth2)。动态注册的客户端即使有写权限，也需要单独配置信任才能导入宿主附件。
+
 使用同一份输出的 `/mcp` URL 与认证值。Claude 中添加 custom connector 并粘贴 MCP URL；
 其他 MCP client 同样使用 CLI 报告的 endpoint 与认证方式。仅本地 client 可用
 `webcodex share --tunnel none`，不需要 `cloudflared`。

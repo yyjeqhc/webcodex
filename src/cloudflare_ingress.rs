@@ -1293,10 +1293,7 @@ impl CloudflareControl {
         if scopes.len() > 64
             || scopes
                 .iter()
-                .any(|scope| !crate::oauth_http::oauth_scopes_supported().contains(&scope.as_str()))
-            || scopes
-                .iter()
-                .any(|scope| matches!(scope.as_str(), "admin" | "account:manage"))
+                .any(|scope| !crate::oauth_http::public_ingress_scope_allowed(scope))
         {
             return Err("cloudflare_scope_invalid");
         }

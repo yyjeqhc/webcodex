@@ -94,6 +94,8 @@ Manual Cloudflare OAuth and temporary OAuth Project Share use their provisioned 
 
 ## Claude and other MCP clients
 
+For a Desktop Cloudflare connection, check the scopes on the consent page. Reading and exporting Project files requires `project:read` and a host that can retrieve the MCP resource link for an export. Uploading requires `project:write`. Both scopes are in the Desktop default. Project access and Runner capabilities still apply. If only attachment import fails, check whether the host supplies file parameters and whether the [client is trusted for that source](AUTH_MODEL.md#oauth2). A dynamically registered client needs explicit file-import trust even with write access.
+
 Use the same printed `/mcp` URL and authentication values. In Claude, add a
 custom connector and paste the MCP URL. Other MCP clients should be configured
 with the same endpoint and the authentication mechanism reported by the CLI.

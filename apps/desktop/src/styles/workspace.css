@@ -24,3 +24,14 @@
 .workspace-project-filters .workspace-search { flex: 1 1 240px; min-width: 0; width: auto; margin-bottom: 0; }
 .project-filter-summary { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--ui-space-2); margin: var(--ui-space-3) 0 var(--ui-space-4); color: var(--ui-text-secondary); font-size: 14px; }
 .runner-device > button[aria-pressed="true"] { background: var(--ui-accent-soft); color: var(--ui-accent); }
+
+.project-sessions-link {
+  max-width: 100%; padding: 0; border: 0; background: transparent;
+  font: inherit; color: var(--ui-accent); cursor: pointer;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom;
+}
+.project-sessions-link:hover, .project-sessions-link:focus-visible { text-decoration: underline; }
+
+.project-path-row { display: flex; min-width: 0; gap: 4px; align-items: center; }
+.project-path-row .project-path { min-width: 0; overflow-wrap: anywhere; user-select: text; }
+.project-path-row button { flex-shrink: 0; }

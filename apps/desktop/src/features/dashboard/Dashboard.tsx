@@ -1,13 +1,15 @@
 import type { ActivityEntry, DesktopState } from "../../models/topology";
 import type { TunnelConnection } from "../../models/connections-tools";
 import { Button } from "@mantine/core";
-import { ArrowRight, Folder, History, MessageSquare } from "lucide-react";
+import { ArrowRight, Folder, History, MessageSquare, Sparkles } from "lucide-react";
 import { useProduct } from "../../i18n/product";
 import { useLocale } from "../../i18n/locale";
 import { activityMessage } from "../../i18n/presentation";
-import { ChatgptObservationText } from "../workspace/WorkspaceStatus";
+import { ChatgptObservationText, observationTime } from "../workspace/WorkspaceStatus";
 import type { ChatgptActivityQueryStatus } from "../../lib/desktop-observation";
-import { useWorkspace } from "../workspace/WorkspaceContext";
+import type { ActivityTarget } from "../../models/workspace";
+import { needsAttention } from "../activity/session-attention";
+import { projectName, useWorkspace } from "../workspace/WorkspaceContext";
 import { useCloudflareControl } from "../connection/useCloudflareControl";
 import { defaultGeminiProfile, verifiedPublicOrigin } from "../connection/gemini-status";
 
@@ -27,13 +29,13 @@ interface DashboardProps {
   activity: ActivityEntry[];
   refreshing: boolean;
   onRefresh: () => Promise<void>;
-  onNavigate: (page: "projects" | "activity") => void;
+  onNavigate: (page: "projects" | "activity", target?: ActivityTarget) => void;
   onConnection: (client: "chatgpt" | "gemini") => void;
   onStopQuickShare: () => void;
 }
 export function Dashboard({ state, chatgptActivityQueryStatus, activity, refreshing, onRefresh, onNavigate, onConnection, onStopQuickShare }: DashboardProps) {
   const p = useProduct();
-  const { t, formatTime } = useLocale();
+  const { t, formatTime, locale } = useLocale();
   const workspace = useWorkspace();
   const profiles = state.connections?.profiles ?? [];
   const openai = profiles.filter(profile => !profile.provider || profile.provider.kind === "openai");
@@ -43,7 +45,9 @@ export function Dashboard({ state, chatgptActivityQueryStatus, activity, refresh
     : openai.some(profile => profile.lifecycle === "starting") ? "appLink.start"
     : openai.some(profile => profile.lifecycle === "error" || profile.health === "degraded") ? "common.error"
     : state.topology?.server.kind === "remote" || !state.connections ? "appLink.check" : "appLink.off";
-  const latest = [...activity].reverse().find(entry => !entry.event_kind.startsWith("process_"));
+  const latest = [...activity].reverse().find(entry => entry.level !== "info" || !entry.event_kind.startsWith("process_"));
+  const recent = workspace.fleetStale ? [] : workspace.projects.filter(row => row.id && row.sessions?.latest_updated_at).slice(0, 3);
+  const attention = !workspace.fleetStale && workspace.sessions.some(needsAttention);
   return <section className="page-section workspace-page dashboard-page" aria-labelledby="home-title" data-webcodex-page="home">
     <header className="page-heading-row">
       <div><h1 id="home-title">{p("overview")}</h1>
@@ -52,10 +56,26 @@ export function Dashboard({ state, chatgptActivityQueryStatus, activity, refresh
     </header>
     <div className="dashboard-shortcuts">
       <button type="button" onClick={() => onConnection("chatgpt")}><MessageSquare aria-hidden="true" /><strong>ChatGPT</strong><span>{t(chatgpt)}<br /><ChatgptObservationText state={state} queryStatus={chatgptActivityQueryStatus} /></span><ArrowRight aria-hidden="true" /></button>
-      <button type="button" onClick={() => onConnection("gemini")}><MessageSquare aria-hidden="true" /><strong>Gemini</strong><span>{gemini ? <GeminiStatus key={JSON.stringify([gemini.configuration_id, gemini.revision])} profile={gemini} ready={Boolean(state.persistent_environment && state.readiness.server === "ready")} /> : t(state.connections?.config_error ? "common.error" : "appLink.off")}</span><ArrowRight aria-hidden="true" /></button>
+      <button type="button" onClick={() => onConnection("gemini")}><Sparkles aria-hidden="true" /><strong>Gemini</strong><span>{gemini ? <GeminiStatus key={JSON.stringify([gemini.configuration_id, gemini.revision])} profile={gemini} ready={Boolean(state.persistent_environment && state.readiness.server === "ready")} /> : t(state.connections?.config_error ? "common.error" : "appLink.off")}</span><ArrowRight aria-hidden="true" /></button>
       <button type="button" onClick={() => onNavigate("projects")}><Folder aria-hidden="true" /><strong>{p("projects")}</strong><span>{workspace.projects.length}</span><ArrowRight aria-hidden="true" /></button>
-      <button type="button" onClick={() => onNavigate("activity")}><History aria-hidden="true" /><strong>{p("serviceEvents")}</strong><span>{latest ? activityMessage(latest, t) + " · " + formatTime(latest.timestamp_ms) : p("noDesktopEvents")}</span><ArrowRight aria-hidden="true" /></button>
+      <button type="button" onClick={() => onNavigate("activity", "system")}><History aria-hidden="true" /><strong>{p("serviceEvents")}</strong><span>{latest ? activityMessage(latest, t) + " · " + formatTime(latest.timestamp_ms) : p("noDesktopEvents")}</span><ArrowRight aria-hidden="true" /></button>
     </div>
+    {(recent.length > 0 || attention) && <section className="home-recent">
+      <header className="workspace-section-heading">
+        <h2>{p("recentActivity")}</h2>
+        {attention && <button className="secondary-button" type="button" onClick={() => onNavigate("activity", "attention")}>
+          {p("sessionsNeedAttention")} <ArrowRight size={15} aria-hidden="true" />
+        </button>}
+      </header>
+      {recent.map(row => <button key={row.id} className="home-project" type="button"
+        onClick={() => onNavigate("activity", { contextKey: workspace.contextKey, projectId: row.id })}>
+        <Folder size={17} aria-hidden="true" />
+        <strong>{projectName(row)}</strong>
+        <span>{row.client_id}</span>
+        <time>{observationTime(row.sessions!.latest_updated_at! * 1000, locale)}</time>
+        <ArrowRight size={16} aria-hidden="true" />
+      </button>)}
+    </section>}
     {state.topology?.experience === "quick_share" && state.quick_share && <button className="secondary-button" onClick={onStopQuickShare} disabled={Boolean(state.current_operation)}>{p("stop")} Quick Share</button>}
   </section>;
 }

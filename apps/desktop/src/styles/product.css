@@ -757,3 +757,24 @@ input[type="checkbox"].desktop-switch:hover:not(:disabled):not(:checked) { backg
 .chatgpt-connection { margin-top: var(--ui-space-5); padding-top: var(--ui-space-4); border-top: 1px solid var(--ui-border-subtle); }
 .chatgpt-connection .workspace-section-heading { align-items: flex-start; gap: var(--ui-space-3); }
 .chatgpt-connection .workspace-section-heading .field-help { margin: 4px 0 0; }
+
+.selection-preview {
+  display: inline-block; width: 1.25em; height: 0.9em; margin-inline-end: 0.5em;
+  vertical-align: middle; border-radius: 4px; background: var(--ui-selection-fill);
+  border: 1px solid var(--ui-selection-color);
+}
+
+.home-recent { margin-block: 24px; }
+.home-project {
+  display: grid; grid-template-columns: auto minmax(0, 1fr) minmax(0, 25%) auto auto;
+  width: 100%; align-items: center; gap: 12px; padding: 14px 12px;
+  background: transparent; color: var(--ui-text-secondary); font-size: 14px; text-align: start;
+  border: 0; border-top: 1px solid var(--ui-border-subtle); cursor: pointer;
+}
+.home-project strong, .home-project span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.home-project strong { color: var(--ui-text-primary); }
+.home-project:hover, .home-project:focus-visible { background: var(--ui-surface-secondary); }
+@media (max-width: 600px) {
+  .home-project { grid-template-columns: auto minmax(0, 1fr) auto auto; gap: 8px; }
+  .home-project span { grid-column: 2; grid-row: 2; }
+}

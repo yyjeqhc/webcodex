@@ -121,11 +121,11 @@ function RunnerCapacitySettings({ state, onState, active }: Props) {
     : error && <div className="error-card" role="alert"><strong>{error.message}</strong><span>{error.next_action}</span></div>;
   return <section className="settings-section" aria-labelledby="runner-capacity-title">
     <h2 id="runner-capacity-title">{s("Runner job capacity")}</h2>
-    <p className="field-help">{s("Server-reported durable job capacity. Stop-requested jobs remain in the running count until termination because they still occupy execution slots. Other request queues are separate.")}</p>
+    {capacity.state === "available" && capacity.running > 0 && <p className="field-help">{s("Server-reported durable job capacity. Stop-requested jobs remain in the running count until termination because they still occupy execution slots. Other request queues are separate.")}</p>}
     <RunnerCapacitySummary capacity={capacity} />
     {!stale && observation?.runner.jobs && <section className="workspace-section" aria-label={s("Runner jobs")}>
       <h3>{s("Runner jobs")}</h3>
-      <p className="field-help">{s("Read-only job inventory. Stop controls require a separately authorized action.")}</p>
+      {observation.runner.jobs.length > 0 && <p className="field-help">{s("Read-only job inventory. Stop controls require a separately authorized action.")}</p>}
       {observation.runner.jobs.length === 0
         ? <p>{s("No retained jobs in this inventory.")}</p>
         : <ul className="changed-files" data-testid="runner-job-inventory">{observation.runner.jobs.map(job => <li key={job.job_id}>

@@ -89,7 +89,7 @@ Choose **View devices and projects** to refresh the existing authorized inventor
 
 ## Start each day on Home
 
-Home shows Server, Runner, and connection status, a short ChatGPT handoff, and shortcuts to Projects, Activity, and Extensions. Project and activity lists live on their respective pages. Healthy state avoids duplicate readiness information; problems still expose recovery actions. A local Full Runtime is healthy with no default Project; Project readiness is not a prerequisite for starting Desktop.
+Home shows ChatGPT and Gemini connection status, Projects and Service events. Recent activity links up to three projects with the latest observed session updates. Choose **Needs attention** to inspect loaded sessions with open tasks, questions, risks or failed checks. You can start Desktop without a default project.
 
 - **Projects** shows observed Runtime Projects and an optional **Add local folder** shortcut. Model/runtime path resolution remains the normal workflow.
 - **Activity** and **Extensions** operate on the Runtime Project associated with the selected Session or observed context.
@@ -104,7 +104,7 @@ Projects lists working folders before **Devices**. Runner reads files and runs c
 
 Activity separates **Tool calls**, **Workflow Sessions**, and **Service events**. Call sources show their latest call and open the full history. **Call completed** describes execution, not ChatGPT receipt. Sessions show progress, running jobs, and outstanding items; **Open** does not imply running. Check results use readable states, without duplicate job counts or empty attention items. HTTP delivery evidence and internal identifiers remain in details.
 
-Home and the sidebar show the **Local Runner** status and count locally ready Tunnels without claiming current ChatGPT presence. Project session counts describe open sessions. On platforms without native permission probing, desktop access settings explain the missing probe and point to desktop sign-in and the Projects session status; missing permission evidence does not imply unavailable desktop tools.
+Select a project name to open its Workflow Sessions. Use **Copy path** beside the folder path to copy it, including for a remote device. Counts show open sessions from the current overview scan. An unavailable summary does not imply zero sessions. On platforms without native permission probing, desktop access settings explain the missing probe and point to desktop sign-in and the Projects session status; missing permission evidence does not imply unavailable desktop tools.
 
 ## Connect ChatGPT
 

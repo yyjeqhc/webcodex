@@ -16,7 +16,8 @@ import { Sidebar } from "../../components/Sidebar";
 import { Dashboard } from "../dashboard/Dashboard";
 import { connectionFixture, connectionSnapshot } from "../../test/connections-fixtures";
 
-const native = vi.hoisted(() => ({ invoke: vi.fn() }));
+const native = vi.hoisted(() => ({ invoke: vi.fn(), writeText: vi.fn() }));
+vi.mock("@tauri-apps/plugin-clipboard-manager", () => ({writeText: native.writeText}));
 const api = vi.hoisted(() => ({ managedInstructionsRead: vi.fn(async () => ({ path:"/fixture/desktop/instructions/AGENTS.md", exists:false, content:"", revision:"missing" })), prepareProjectUnregister: vi.fn(), prepareProjectsUnregister: vi.fn(), unregisterProject: vi.fn(), unregisterProjects: vi.fn(), runnerSettings: vi.fn(), updateRunnerSettings: vi.fn(), restartOwnedRunner: vi.fn(), sshResources: vi.fn(), addRunnerPlugin: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: native.invoke, isTauri: () => false }));
 vi.mock("../../lib/desktop-api", () => ({ desktopApi: api }));
@@ -314,6 +315,17 @@ describe("product workspace task flows", () => {
     expect(screen.queryByText("No Tunnel connections saved in Desktop")).not.toBeInTheDocument();
   });
 
+  it("links recent projects and the attention filter without additional scans", async () => {
+    const navigate = vi.fn();
+    render(wrap(<Dashboard state={state} refreshing={false} onRefresh={vi.fn()} activity={[]}
+      onConnection={vi.fn()} onNavigate={navigate} onStopQuickShare={vi.fn()} />));
+    fireEvent.click(await screen.findByRole("button", { name: /alpha/ }));
+    expect(navigate).toHaveBeenCalledWith("activity", expect.objectContaining({ projectId: alpha.id }));
+    fireEvent.click(screen.getByRole("button", { name: "Needs attention" }));
+    expect(navigate).toHaveBeenCalledWith("activity", "attention");
+    expect(native.invoke.mock.calls.map(([, args]) => args.request.kind)).toEqual(["overview", "projects", "windows"]);
+  });
+
   it("keeps a viewer read-only without offering a local project picker", () => {
     const viewer = { ...state, project: null, saved_projects: [], workspace_runner: null,
       topology: { ...state.topology!, server: { kind: "remote" as const, url: "https://central.example" }, runner: { kind: "none" as const } } } as DesktopState;
@@ -441,10 +453,33 @@ describe("product workspace task flows", () => {
     expect(merged[0].id).toBe(remote.id);
   });
 
+  it("uses only same-poll overview summaries matching the inventory identity and path", async () => {
+    const normal = native.invoke.getMockImplementation()!;
+    const rows = [
+      { ...alpha, sessions: undefined },
+      { ...beta, path: "/different", sessions: undefined },
+      { ...alpha, id: "agent:other:alpha", name: "other", sessions: undefined },
+    ];
+    native.invoke.mockImplementation((command, value) => value.request.kind === "projects"
+      ? Promise.resolve({ projects: rows, total: rows.length, truncated: false })
+      : normal(command, value));
+    const onSessions = vi.fn();
+    render(wrap(<ProjectsPanel onSessions={onSessions} />));
+    expect(await screen.findByLabelText("Open sessions: 2")).toBeVisible();
+    expect(screen.getAllByText("Unavailable")).toHaveLength(2);
+    fireEvent.click(screen.getByRole("button", {name: "alpha · Workflow Sessions"}));
+    expect(onSessions).toHaveBeenCalledWith(expect.objectContaining({projectId: alpha.id}));
+    const row = within(screen.getByRole("row", { name: "alpha" }));
+    native.writeText.mockResolvedValue(undefined);
+    fireEvent.click(row.getByRole("button", { name: "Copy path" }));
+    expect(native.writeText).toHaveBeenCalledWith(alpha.path);
+    expect(await row.findByText("Path copied")).toBeVisible();
+  });
+
   it("shows Runner Projects as read-only observed runtime inventory", async () => {
     const normal = native.invoke.getMockImplementation()!;
     native.invoke.mockImplementation((command, value) => value.request.kind === "projects"
-      ? Promise.resolve({ projects: [alpha, { ...beta, sessions: undefined }], total: 2, truncated: false })
+      ? Promise.resolve({ projects: [alpha, { ...beta, id: "agent:mini:unscanned", sessions: undefined }], total: 2, truncated: false })
       : normal(command, value));
     render(wrap(<ProjectsPanel />));    await screen.findByLabelText("Open sessions: 2"); expect(await screen.findAllByText("feat/export")).toHaveLength(2);
     const missingSummary = screen.getByRole("row", { name: "beta" });
@@ -1228,7 +1263,7 @@ describe("project Git overview", () => {
     render(wrap(<ProjectsPanel />));
     await screen.findAllByText("feat/export");
     const row = screen.getByRole("row", { name: "alpha" });
-    expect(row).toHaveTextContent(productText("en-US", "projectStatusUnconfirmed"));
+    expect(row).toHaveTextContent(productText("en-US", "offline"));
     expect(native.invoke.mock.calls.some(([, args]) => args.request.kind === "project_git" && args.request.project === alpha.id)).toBe(false);
   });
 

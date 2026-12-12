@@ -28,7 +28,7 @@ export function exposureStatusKey(exposure: ExposureReadiness): ProductKey {
     case "starting": return "starting";
     case "disabled": return "exposureOff";
     case "error": return "unavailable";
-    default: return "projectStatusUnconfirmed";
+    default: return "statusUnconfirmed";
   }
 }
 export function tunnelReadinessText(connections: ConnectionsSnapshot | undefined, p: (key: ProductKey) => string): string {

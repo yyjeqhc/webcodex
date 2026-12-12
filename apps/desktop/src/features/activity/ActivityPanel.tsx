@@ -6,11 +6,12 @@ import { useLocale } from "../../i18n/locale";
 import { useProduct } from "../../i18n/product";
 import { useShellText } from "../../i18n/runtime-shell";
 import type { ActivityEntry } from "../../models/topology";
-import type { WindowDetail, WindowSummary, WorkflowSession } from "../../models/workspace";
+import type { ActivityTarget, WindowDetail, WindowSummary, WorkflowSession } from "../../models/workspace";
 import { displayProjectPath, projectName, sessionTitle, useWorkspace, workspaceQuery } from "../workspace/WorkspaceContext";
 import { observationTime } from "../workspace/WorkspaceStatus";
 import { WindowActivityDetail } from "./WindowActivityDetail";
 import { WorkflowSessionDetail, sessionLifecycle, SessionAttention, validationLabel } from "./WorkflowSessionDetail";
+import { needsAttention } from "./session-attention";
 import { SystemActivity } from "./SystemActivity";
 import { WorkspaceEmptyState } from "../../components/WorkspaceEmptyState";
 import { ProjectPicker } from "../../../../../frontend/src/ui/ProjectPicker";
@@ -22,10 +23,7 @@ const PAGE_SIZE = 8;
 type SessionFilter = "all" | "running" | "attention";
 function sessionMatchesFilter(session: WorkflowSession, filter: SessionFilter): boolean {
   if (filter === "running") return session.running_call || session.running_jobs > 0;
-  if (filter === "attention") {
-    const attention = session.overview.attention;
-    return attention.open_todos > 0 || attention.open_questions > 0 || attention.open_risks > 0 || session.overview.validation?.state === "failed";
-  }
+  if (filter === "attention") return needsAttention(session);
   return true;
 }
 
@@ -53,10 +51,13 @@ function useWindowPreviews(rows: WindowSummary[], enabled: boolean, revision: nu
   return data;
 }
 
-export function ActivityPanel({ activity, initialTab = "windows" }: { activity: ActivityEntry[]; initialTab?: Tab }) {
+export function ActivityPanel({ activity, target }: { activity: ActivityEntry[]; target?: ActivityTarget }) {
   const p = useProduct(); const s = useShellText(); const { locale } = useLocale(); const workspace = useWorkspace();
-  const [tab, setTab] = useState<Tab>(initialTab); const [selectedProject, setProject] = useState(""); const [page, setPage] = useState(0);
-  const [selectedSessionFilter, setSessionFilter] = useState<SessionFilter>("all");
+  const [tab, setTab] = useState<Tab>(typeof target === "object" || target === "attention" ? "sessions" : target ?? "windows");
+  const [selectedProject, setProject] = useState(() => typeof target === "object" &&
+    target.contextKey === workspace.contextKey && workspace.projects.some(row => row.id === target.projectId) ? target.projectId : "");
+  const [page, setPage] = useState(0);
+  const [selectedSessionFilter, setSessionFilter] = useState<SessionFilter>(target === "attention" ? "attention" : "all");
   const selectionRef = useRef<HTMLDivElement | null>(null);
   useFlowingSelection(selectionRef, tab, { variant: "underline" });
   const [filterContext, setFilterContext] = useState(workspace.contextKey);
@@ -66,7 +67,12 @@ export function ActivityPanel({ activity, initialTab = "windows" }: { activity: 
   const filtersInvalid = filterContext !== workspace.contextKey || authorizationLost;
   const project = filtersInvalid ? "" : selectedProject;
   const sessionFilter = filtersInvalid ? "all" : selectedSessionFilter;
-  useEffect(() => { setFilterContext(workspace.contextKey); setSessionFilter("all"); setProject(""); }, [workspace.contextKey]);
+  useEffect(() => {
+    if (filterContext === workspace.contextKey) return;
+    setFilterContext(workspace.contextKey);
+    setSessionFilter("all");
+    setProject("");
+  }, [filterContext, workspace.contextKey]);
   useEffect(() => {
     if (authorizationLost) { setSessionFilter("all"); setProject(""); }
   }, [authorizationLost]);

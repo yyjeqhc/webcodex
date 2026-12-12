@@ -44,6 +44,7 @@ beforeEach(() => {
   vi.clearAllMocks(); localStorage.clear(); localStorage.setItem("webcodex.desktop.locale", "en-US");
   native.invoke.mockImplementation(async (_name, args) => {
     if (args.request.kind === "overview") return { client_id: "fixture-runner", projects: [], recent_sessions: { sessions: [] } };
+    if (args.request.kind === "projects") return { projects: [], total: 0, truncated: false };
     if (args.request.kind === "windows") return { windows: [] };
     return { instructions: { files: [], scan_complete: true }, skills: { available: true, catalog: { skills: [] } }, plugins: { available: true, catalog: { plugins: [] } }, can_reload_plugins: true };
   });
@@ -353,9 +354,9 @@ it("preserves capability-first tabs and Coding-only authorization after the shar
   expect(screen.getAllByRole("tab").map(tab => tab.textContent)).toEqual(["Coding agents", "SSH resources", "MCP servers", "Native Plugins", "Skills", "Instructions"]);
   expect(screen.getByRole("tab", { name: "Coding agents" })).toHaveAttribute("aria-selected", "true");
   expect(screen.queryByRole("button", { name: /^Projects:/ })).not.toBeInTheDocument();
-  fireEvent.click(await screen.findByRole("button", { name: "Authorize Runner Capabilities" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Authorize Runner capabilities" }));
   expect(api.authorizeRunnerCapabilities).not.toHaveBeenCalled();
-  fireEvent.click(screen.getByRole("button", { name: "Confirm Authorize Runner Capabilities" }));
+  fireEvent.click(screen.getByRole("button", { name: "Confirm Runner authorization" }));
   await waitFor(() => expect(api.authorizeRunnerCapabilities).toHaveBeenCalledExactlyOnceWith(target));
   expect(api.sshResources).not.toHaveBeenCalled();
   await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());

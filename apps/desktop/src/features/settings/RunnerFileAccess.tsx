@@ -144,20 +144,23 @@ export function RunnerFileAccess({
   return <section className="settings-section" aria-labelledby="settings-file-access-title" data-webcodex-section="file-access">
     <h2 id="settings-file-access-title">{p("fileAccess")}</h2>
     <div className="field-group">
-      <strong>{p("runnerAllowedFolders")}</strong>
       <p>{p("fileAccessHelp")}</p>
     </div>
     {loading && <p className="workspace-notice" role="status">{p("loading")}</p>}
-    {settings && access?.using_default_roots && <div className="workspace-notice"><p>{p("noCustomFolders")}</p><strong>{p("currentDefaultAccess")}</strong><PathList paths={access.effective_roots} /></div>}
-    {settings && access && !access.using_default_roots && <>
+    {settings && access && <div className="workspace-notice">
+      <strong>{p("effectiveAccess")}</strong>
+      <PathList paths={access.effective_roots} />
+      {access.using_default_roots && <p>{p("noCustomFolders")}</p>}
+    </div>}
+    {settings && access && !access.using_default_roots && <details open className="connection-details">
+      <summary>{p("runnerAllowedFolders")}</summary>
       {retainedDefaultRoots.length > 0 && <div className="field-group"><strong>{p("currentDefaultAccess")}</strong><PathList paths={retainedDefaultRoots} /></div>}
       {additionalRoots.length > 0 && <div className="field-group"><strong>{p("additionalAuthorizedFolders")}</strong>
         <PathList paths={additionalRoots} removable={configuredRoots.length > 1} disabled={busy || disabled}
           onRemove={path => void apply(configuredRoots.filter(root => !sameAccessPath(root, path)))} />
       </div>}
-    </>}
+    </details>}
     {settings && access && !access.using_default_roots && <button type="button" className="text-button" disabled={busy || disabled} onClick={() => void apply([])} data-webcodex-action="restore-default-file-access">{p("restoreDefaultAccess")}</button>}
-    {settings && access && !access.using_default_roots && <details><summary>{p("effectiveAccess")}</summary><PathList paths={access.effective_roots} /></details>}
     {settings && access?.allow_cwd_anywhere && <p className="workspace-notice" role="note">{p("fileAccessBroadPolicy")}</p>}
     <button type="button" className="secondary-button" disabled={!settings || busy || disabled} onClick={() => void add()} data-webcodex-action="add-allowed-root">{busy ? p("loading") : p("addFolder")}</button>
     {error && <div className="error-card" role="alert"><strong>{error.message}</strong><span>{error.next_action}</span><code>{error.code}</code></div>}

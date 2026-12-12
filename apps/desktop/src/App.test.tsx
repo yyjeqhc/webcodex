@@ -320,6 +320,9 @@ beforeEach(() => {
     fireEvent.click(await screen.findByRole("button", {name: /服务事件/}));
     expect(screen.getByRole("tab", {name: "服务事件", selected: true})).toBeVisible();
     fireEvent.click(screen.getByRole("button", {name: "项目"}));
+    fireEvent.click(await screen.findByRole("button", {name: "repo · 工作会话"}));
+    expect(screen.getByRole("button", {name: /项目.*repo/})).toBeVisible();
+    fireEvent.click(screen.getByRole("button", {name: "项目"}));
     fireEvent.click(screen.getByRole("button", {name: "工作会话"}));
     expect(screen.getByRole("tab", {name: "工作会话", selected: true})).toBeVisible();
     fireEvent.click(screen.getByRole("button", {name: "首页"}));

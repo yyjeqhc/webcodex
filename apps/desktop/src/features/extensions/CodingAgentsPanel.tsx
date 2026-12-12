@@ -1,3 +1,4 @@
+import { RunnerApplyStatus } from "./RunnerApplyStatus";
 import { useEffect, useRef, useState } from "react";
 import { desktopApi } from "../../lib/desktop-api";
 import type { DesktopState, RunnerSettings, SettingsTarget } from "../../models/topology";
@@ -55,7 +56,8 @@ export function CodingAgentsPanel({ state, onState, settings, onRestarted }: {
   return <div role="presentation">
     <div className="extension-toolbar"><button type="button" className="primary-button" disabled={disabled || !settings || configured.config_error} onClick={() => settings && setEditor({ profile: null, revision: configured.revision, target: settings.target })}>{r("addCodingAgent")}</button><button type="button" className="secondary-button" disabled={disabled || loading} onClick={refresh}>{p("refresh")}</button></div>
     <RunnerCapabilityAuthorization settings={settings} capability="coding_agents" disabled={disabled} refreshKey={revision} onAuthorized={refresh} />
-    {configured.restart_required && <div className="extension-apply-bar" role="status"><span>{savedRevision === configured.revision ? r("savedRestart") : p("unconfirmedSettings")}</span><button type="button" className="secondary-button" disabled={disabled || !settings?.can_restart} onClick={() => void restart()}>{p("restartRunner")}</button></div>}
+    {configured.restart_required && <RunnerApplyStatus saved={savedRevision === configured.revision} empty={configured.profiles.length === 0 && !configured.global_settings}
+      disabled={disabled || !settings?.can_restart} onRestart={() => void restart()} />}
     {configured.config_error && <p role="alert" className="workspace-notice">{c("configError")}</p>}
     {failed && <p role="alert" className="workspace-notice">{c("operationFailed")}</p>}
     {loading && <p role="status">{p("loading")}</p>}

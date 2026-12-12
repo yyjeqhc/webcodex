@@ -56,7 +56,10 @@ describe("Desktop Coding Agents", () => {
     const initial = state();
     initial.coding_agents = { ...EMPTY_CODING_AGENTS, revision: 2, restart_required: true };
     render(<Harness initial={initial} />);
-    expect(await screen.findByText(/Could not confirm whether Runner/)).toBeVisible();
+    const summary = await screen.findByText("Configuration status");
+    expect(summary.closest("details")).not.toHaveAttribute("open");
+    fireEvent.click(summary);
+    expect(screen.getByText(/Could not confirm whether Runner/)).toBeVisible();
     expect(screen.queryByText("Saved · Restart Runner to apply")).toBeNull();
     expect(api.restartOwnedRunner).not.toHaveBeenCalled();
   });

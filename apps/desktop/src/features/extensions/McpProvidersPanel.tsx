@@ -1,3 +1,4 @@
+import { RunnerApplyStatus } from "./RunnerApplyStatus";
 import { useRef, useState } from "react";
 import { desktopApi } from "../../lib/desktop-api";
 import type { DesktopState, RunnerSettings } from "../../models/topology";
@@ -36,7 +37,9 @@ export function McpProvidersPanel({ state, onState, settings, onRestarted }: { s
   return <div className="mcp-providers" role="presentation">
     <div className="extension-toolbar"><button type="button" className="primary-button" disabled={disabled || providers.config_error} onClick={() => setEditor({ profile: null, revision: providers.revision })}>{c("addMcpProvider")}</button></div>
     <p className="workspace-notice">{c("sharedProviders")}</p>
-    {(saved || providers.restart_required) && <div className="extension-apply-bar" role="status"><span>{saved ? c("saved") : p("unconfirmedSettings")}{saved && providers.restart_required ? ` · ${p("needsRestart")}` : ""}</span>{providers.restart_required && <button type="button" className="secondary-button" disabled={disabled || !settings?.can_restart} onClick={() => void restart()}>{p("restartRunner")}</button>}</div>}
+    {providers.restart_required && <RunnerApplyStatus saved={saved} empty={providers.profiles.length === 0}
+      disabled={disabled || !settings?.can_restart} onRestart={() => void restart()} />}
+    {saved && !providers.restart_required && <p role="status">{c("saved")}</p>}
     {providers.config_error && <p className="workspace-notice" role="alert">{c("configError")}</p>}
     {failed && !deleting && <p className="workspace-notice" role="alert">{c("operationFailed")}</p>}
     {providers.profiles.map(profile => <article key={profile.id} className="extension-row mcp-provider-row" aria-labelledby={`mcp-provider-${profile.id}`} data-mcp-provider-id={profile.id}>

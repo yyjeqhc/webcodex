@@ -87,7 +87,7 @@ const zh: Record<string, string> = {
   "Full tracing may contain sensitive tool inputs and results. Enable it only temporarily.": "完整追踪可能包含敏感工具输入和结果，仅建议临时开启。",
   "Confirm full tracing": "确认开启完整追踪", "Save": "保存", "Restart required": "需要重启才能生效",
   "Saved": "已保存",
-  "Copy Runtime Console credential": "复制 Runtime Console 凭据", "Copy sensitive credential": "复制敏感凭据", "Sensitive clipboard action": "敏感剪贴板操作",
+  "Copy Runtime Console credential": "复制运行控制台凭据", "Copy sensitive credential": "复制敏感凭据", "Sensitive clipboard action": "敏感剪贴板操作",
   "This copies the managed user credential to your clipboard. Do not share it; clipboard managers may retain it.": "将当前托管用户凭据复制到剪贴板。请勿分享；剪贴板管理器可能保留它。",
   "Copy diagnostic report": "复制诊断报告", "Export support bundle": "导出诊断包", "Copied": "已复制", "Support bundle exported": "诊断包已导出",
   "The copied report excludes configuration contents. The support bundle adds an allowlisted nonsecret diagnostic configuration snapshot that may include private local paths; review it before sharing. Credentials, raw configuration and project code remain excluded.": "复制的诊断报告不包含配置正文。诊断包会额外加入经过白名单筛选的非秘密诊断配置快照，其中可能包含本机私密路径；分享前请检查。凭据、原始配置和项目代码仍会排除。",

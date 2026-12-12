@@ -106,7 +106,7 @@ fn dynamically_registered_clients_narrow_global_discovery_scopes_without_widenin
 
     // Existing manually registered clients keep strict allow-list semantics.
     assert_eq!(
-        scope_registry::normalize_authorize_scopes(Some(&global), &client).unwrap_err(),
+        scope_registry::normalize_authorize_scopes(Some(&global), &client, false).unwrap_err(),
         OAuthAuthorizeError::InvalidScope("invalid scope")
     );
 
@@ -116,7 +116,8 @@ fn dynamically_registered_clients_narrow_global_discovery_scopes_without_widenin
         refresh: true,
     });
     client.allowed_scopes = webcodex_core::authority::profiles::LOCAL_USER.join(" ");
-    let narrowed = scope_registry::normalize_authorize_scopes(Some(&global), &client).unwrap();
+    let narrowed =
+        scope_registry::normalize_authorize_scopes(Some(&global), &client, false).unwrap();
     assert_eq!(
         narrowed,
         format!("{} offline_access", client.allowed_scopes)
@@ -126,13 +127,41 @@ fn dynamically_registered_clients_narrow_global_discovery_scopes_without_widenin
 
     // Unknown scopes and a request with no permitted WebCodex permission fail closed.
     assert_eq!(
-        scope_registry::normalize_authorize_scopes(Some("runtime:read unknown"), &client)
+        scope_registry::normalize_authorize_scopes(Some("runtime:read unknown"), &client, false)
             .unwrap_err(),
         OAuthAuthorizeError::InvalidScope("invalid scope")
     );
     assert_eq!(
-        scope_registry::normalize_authorize_scopes(Some("account:manage offline_access"), &client)
-            .unwrap_err(),
+        scope_registry::normalize_authorize_scopes(
+            Some("account:manage offline_access"),
+            &client,
+            false
+        )
+        .unwrap_err(),
         OAuthAuthorizeError::InvalidScope("empty scope")
     );
+}
+
+#[test]
+fn public_grants_filter_even_stale_allow_lists_and_never_default_after_narrowing() {
+    use scope_registry::{normalize_grant, GrantPolicy::PublicIngress};
+    let grant =
+        |request| normalize_grant(request, "account:manage project:read admin", PublicIngress);
+    assert_eq!(grant(None).unwrap(), "project:read");
+    assert_eq!(
+        grant(Some(
+            "project:read project:write account:manage offline_access"
+        ))
+        .unwrap(),
+        "project:read offline_access"
+    );
+    for request in [
+        "project:read unknown",
+        "project:read admin",
+        "project:write offline_access",
+        "offline_access",
+        "account:manage",
+    ] {
+        assert!(grant(Some(request)).is_err());
+    }
 }

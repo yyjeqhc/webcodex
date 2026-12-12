@@ -962,7 +962,13 @@ pub(crate) async fn oauth_authorize(req: &mut Request, depot: &mut Depot, res: &
             .get_bound_session(&session_cookie, crate::public_ingress_auth::binding(depot))
             .is_some()
         {
-            authorize_render_consent(res, &config, &db, &query);
+            authorize_render_consent(
+                res,
+                &config,
+                &db,
+                &query,
+                crate::public_ingress_auth::entry(depot).is_some(),
+            );
             return;
         }
     }
@@ -1223,19 +1229,20 @@ fn issue_managed_authorization_code(
         return;
     }
 
-    let scopes = match normalize_authorize_scopes(parsed.scope.as_deref(), client) {
-        Ok(scopes) => scopes,
-        Err(_) => {
-            redirect_with_oauth_error(
-                res,
-                config,
-                &parsed.redirect_uri,
-                "invalid_scope",
-                parsed.state.as_deref(),
-            );
-            return;
-        }
-    };
+    let scopes =
+        match normalize_authorize_scopes(parsed.scope.as_deref(), client, ingress.is_some()) {
+            Ok(scopes) => scopes,
+            Err(_) => {
+                redirect_with_oauth_error(
+                    res,
+                    config,
+                    &parsed.redirect_uri,
+                    "invalid_scope",
+                    parsed.state.as_deref(),
+                );
+                return;
+            }
+        };
 
     if !config.oauth2.accepts_client_registration(client, ingress)
         || !client.is_managed_user_owned()
@@ -1283,7 +1290,8 @@ fn issue_managed_authorization_code(
     let plaintext_code = generate_oauth_authorization_code();
     let code_hash = hash_token(&plaintext_code);
     let record = OAuthAuthorizationCodeRecord {
-        admin_authority: managed_admin_authority(client, user_id, authority_scopes),
+        admin_authority: ingress.is_none()
+            && managed_admin_authority(client, user_id, authority_scopes),
         id: uuid::Uuid::new_v4().to_string(),
         code_hash,
         client_id: client.client_id.clone(),
@@ -1332,6 +1340,7 @@ fn authorize_render_consent(
     config: &crate::Config,
     db: &crate::Database,
     query: &str,
+    public_ingress: bool,
 ) {
     let parsed = match parse_authorize_query(query) {
         Ok(p) => p,
@@ -1370,7 +1379,8 @@ fn authorize_render_consent(
         return;
     }
 
-    let scopes = match normalize_authorize_scopes(parsed.scope.as_deref(), &client) {
+    let scopes = match normalize_authorize_scopes(parsed.scope.as_deref(), &client, public_ingress)
+    {
         Ok(s) => s.split_whitespace().map(str::to_string).collect::<Vec<_>>(),
         Err(_) => {
             res.status_code(StatusCode::BAD_REQUEST);

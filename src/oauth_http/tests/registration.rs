@@ -91,6 +91,10 @@ async fn registration_discovery_and_validation_are_scoped_to_managed_https_issue
             json!({"redirect_uris":["https://example.com/cb#bad"]}),
             "invalid_redirect_uri",
         ),
+        (
+            json!({"scope":"runtime:read account:manage"}),
+            "invalid_client_metadata",
+        ),
         (json!({"scope":"admin"}), "invalid_client_metadata"),
         (json!({"scope":"account:manage"}), "invalid_client_metadata"),
         (

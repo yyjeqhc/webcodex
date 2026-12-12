@@ -8,11 +8,13 @@ import { normalizeDesktopError } from "../../i18n/presentation";
 import { useProduct } from "../../i18n/product";
 import { useLocale } from "../../i18n/locale";
 import { useConnectionsTools } from "../../i18n/connections-tools";
+import { NamedRoute } from "./NamedRoute";
 import { WorkspaceDialog } from "../workspace/WorkspaceDialog";
 
-export function ConnectionEditor({ profile, geminiNamed = false, chatgptPreset = false, initialAutostart = true, environmentId, persistentLocal, onState, onClose, onSetup }: {
+export function ConnectionEditor({ ingressPort, profile, geminiNamed = false, chatgptPreset = false, initialAutostart = true, environmentId, persistentLocal, onState, onClose, onSetup }: {
   profile: TunnelConnection | null;
   persistentLocal: boolean;
+  ingressPort?: number;
   environmentId?: string | null;
   geminiNamed?: boolean;
   chatgptPreset?: boolean;
@@ -101,6 +103,7 @@ export function ConnectionEditor({ profile, geminiNamed = false, chatgptPreset =
       </fieldset>}
       {persistentLocal && profile && <div className="connection-owner-summary" role="note"><strong>{c("connectionLifecycle")}</strong><span>{selectedOwner}</span><small>{c("lifecycleLockedHelp")}</small></div>}
       {!simpleChatgpt && <TextInput className="field-group" id="connection-profile-name" label={c("name")} aria-label={c("name")} name="name" value={name} onChange={event => setName(event.currentTarget.value)} required maxLength={160} disabled={busy} autoFocus />}
+      {named && persistentLocal && <NamedRoute editing port={ingressPort} />}
       {(!cloudflare || named) && <TextInput className="field-group" id="connection-profile-tunnel-id" label="Tunnel ID" aria-label="Tunnel ID" name="tunnel_id" value={tunnelId} onChange={event => setTunnelId(event.currentTarget.value)} required maxLength={256} pattern="(?:[A-Za-z0-9_]|-)+" spellCheck={false} autoCapitalize="none" autoFocus={simpleChatgpt} disabled={busy || identityLocked} description={identityLocked ? c("tunnelIdentityLocked") : undefined} />}
       {!cloudflare && <PasswordInput className="field-group" id="connection-profile-api-key" label="API key" aria-label="API key" name="api_key" value={apiKey} onChange={event => setApiKey(event.currentTarget.value)} required={!profile?.credential_present} maxLength={8192} autoComplete="new-password" spellCheck={false} disabled={busy} description={profile?.credential_present ? p("savedKey") : undefined} />}
       {named && <><TextInput label={c("publicOrigin")} aria-label={c("publicOrigin")} type="url" maxLength={2048} required value={publicOrigin} onChange={event => setPublicOrigin(event.currentTarget.value)} placeholder="https://mcp.example.com" disabled={busy} /><PasswordInput label={c("cloudflareToken")} aria-label={c("cloudflareToken")} value={cloudflareToken} onChange={event => setCloudflareToken(event.currentTarget.value)} required={!profile?.credential_present} maxLength={8192} autoComplete="new-password" disabled={busy} description={profile?.credential_present ? p("savedKey") : undefined} /></>}

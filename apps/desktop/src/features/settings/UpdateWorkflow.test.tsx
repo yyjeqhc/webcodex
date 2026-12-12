@@ -46,6 +46,17 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.useRealTimers(); });
 
 describe("verified update presentation", () => {
+  it("collapses ordinary release details but keeps active downloads visible", () => {
+    const value = updates(download({phase: "available", pending_install: false}));
+    const view = render(wrap(<UpdateBanner updates={value} />));
+    const summary = screen.getByText(/Stable update · WebCodex 0.5.0/);
+    expect(summary.closest("details")).not.toHaveAttribute("open");
+    fireEvent.click(summary);
+    expect(screen.getByRole("button", {name: "Download update"})).toBeVisible();
+    view.rerender(wrap(<UpdateBanner updates={updates(download({phase: "downloading"}))} />));
+    expect(screen.getByRole("progressbar")).toBeVisible();
+  });
+
   it("shows known progress and allows cancellation but never installation", () => {
     const value = updates(download({ phase: "downloading", downloaded_bytes: 48 * 1024 * 1024, total_bytes: 77 * 1024 * 1024 }));
     render(wrap(<UpdateWorkflow updates={value} />));

@@ -425,7 +425,7 @@
   "error.ipcTitle": "Desktop 本機通訊中斷",
   "error.ipcAction": "請嘗試重新整理狀態或重新開啟頁面；如持續出現，請查看活動記錄或重新啟動 Desktop。",
   "error.unknownTitle": "發生了原因尚未確認的錯誤",
-  "error.unknownAction": "目前缺少足夠的可信診斷資訊，系統不會編造原因。請開啟故障排除或活動記錄進一步檢查。",
+  "error.unknownAction": "暫時無法確定原因。請開啟故障排除或活動記錄進一步檢查。",
   "error.confirmationTitle": "繼續前需要明確確認",
   "error.confirmationAction": "請先檢查目前狀態與執行中的工作，再明確確認此項變更。",
   "error.stageSummary": "失敗階段：{{stage}}",

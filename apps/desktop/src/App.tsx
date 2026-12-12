@@ -33,7 +33,7 @@ function DesktopApp() {
   const [connectionFocus, setConnectionFocus] = useState<"chatgpt" | "gemini">();
   const [extensionTab, setExtensionTab] = useState<ExtensionTab>();
   const [settingsSection, setSettingsSection] = useState<"diagnostics" | "runtime" | "network" | "access" | undefined>();
-  const { state, activity, chatgptActivityQueryStatus, navigation, previousPage, setNavigation, refreshing, preserveWorkspacePollDeadline, error, setError, cancelSubmittingId, showSetup, setupOrigin, closeSetup, setStartupAttempt, mainRef, commitState, openSetup, refresh, resumeRuntime, cancelCurrentOperation, runStateOperation } = useDesktopWorkspace();
+  const { state, activity, chatgptActivityQueryStatus, navigation, previousPage, activityTab, setNavigation, refreshing, preserveWorkspacePollDeadline, error, setError, cancelSubmittingId, showSetup, setupOrigin, closeSetup, setStartupAttempt, mainRef, commitState, openSetup, refresh, resumeRuntime, cancelCurrentOperation, runStateOperation } = useDesktopWorkspace();
   const coreFailure = state?.runtime_error?.code === "desktop_core_unavailable" ? state.runtime_error : null;
   const updates = useRuntimeUpdates(Boolean(state && !state.current_operation && !state.configuration_issue && !coreFailure));
   const openSettings = (section: "diagnostics" | "runtime" | "network" | "access") => { setSettingsSection(section); setNavigation("settings"); };
@@ -166,15 +166,15 @@ function DesktopApp() {
             onRefresh={refresh}
             activity={activity}
             onConnection={client => { setConnectionFocus(client); setNavigation("connection"); }}
-            onNavigate={setNavigation}
+            onNavigate={page => setNavigation(page, page === "activity" ? "system" : undefined)}
             onStopQuickShare={() => void runStateOperation(desktopApi.stopQuickShare)}
           />
         ))}
         {navigation === "projects" && (
-          <ProjectsPanel onComputerSettings={() => openSettings("access")} onState={commitState} />
+          <ProjectsPanel onSessions={() => setNavigation("activity", "sessions")} onComputerSettings={() => openSettings("access")} onState={commitState} />
         )}
         {navigation === "connection" && <ConnectionPanel initialClient={connectionFocus} key={state.persistent_environment} state={state} chatgptActivityQueryStatus={chatgptActivityQueryStatus} onState={commitState} onSettings={openSettings} />}
-        {navigation === "activity" && <ActivityPanel activity={activity} />}
+        {navigation === "activity" && <ActivityPanel initialTab={activityTab} activity={activity} />}
         {navigation === "extensions" && <ExtensionsPanel state={state} onState={commitState} initialTab={extensionTab} />}
         {navigation === "console" && <RuntimeConsolePanel state={state} onSettings={() => openSettings("runtime")} />}
         {navigation === "settings" && <SettingsPanel state={state} onState={commitState} onChangeSetup={() => { setSettingsSection("runtime"); openSetup(); }} onStopRuntime={() => void runStateOperation(desktopApi.stopLocalRuntime)} initialSection={settingsSection} onActivity={() => setNavigation("activity")} onConnection={() => setNavigation("connection")} updates={updates} />}

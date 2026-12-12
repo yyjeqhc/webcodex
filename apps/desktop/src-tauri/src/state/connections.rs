@@ -501,11 +501,20 @@ impl DesktopCore {
     }
 
     fn project_persistent_connections(&mut self) {
-        let profiles = super::environment::store().and_then(|store| {
-            webcodex_environment::tunnel_profile_observations(&store)
-                .map_err(super::environment::desktop_error)
-        });
-        self.snapshot.connections = observed_connections(&self.tunnel_config, profiles);
+        let Ok(store) = super::environment::store() else {
+            self.snapshot.connections = ConnectionsSnapshot {
+                config_error: true,
+                ..Default::default()
+            };
+            return;
+        };
+        let profiles = webcodex_environment::tunnel_profile_observations(&store)
+            .map_err(super::environment::desktop_error);
+        self.snapshot.connections = observed_connections(
+            &self.tunnel_config,
+            profiles,
+            configured_ingress(&store, self.config.persistent_environment.as_deref()),
+        );
     }
 
     pub(super) async fn start_connection_process(
@@ -752,9 +761,28 @@ impl DesktopCore {
     }
 }
 
+pub(super) fn configured_ingress(
+    store: &webcodex_environment::EnvironmentStore,
+    expected: Option<&str>,
+) -> Option<u16> {
+    let record = store.load_environment().ok()??;
+    if record.environment_id != expected?
+        || !matches!(
+            record.request.mode,
+            webcodex_environment::EnvironmentMode::Create { .. }
+        )
+    {
+        return None;
+    }
+    webcodex_environment::cloudflare_ingress_port(store)
+        .ok()
+        .flatten()
+}
+
 pub(super) fn observed_connections(
     config: &TunnelConfig,
     profiles: DesktopResult<webcodex_environment::ObservedTunnelProfiles>,
+    cloudflare_ingress_port: Option<u16>,
 ) -> ConnectionsSnapshot {
     let profiles = profiles.and_then(|profiles| {
         config.ensure_observed_catalog_compatible(profiles.iter().map(|(profile, _)| profile))?;
@@ -767,6 +795,7 @@ pub(super) fn observed_connections(
         };
     };
     let mut snapshot = ConnectionsSnapshot {
+        cloudflare_ingress_port,
         profiles: profiles
             .into_iter()
             .map(|(profile, observation)| persistent_connection_projection(profile, observation))

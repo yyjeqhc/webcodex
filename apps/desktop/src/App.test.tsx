@@ -314,6 +314,19 @@ beforeEach(() => {
     expect(api.resumeSavedConnections).not.toHaveBeenCalled();
   });
 
+  it("opens the relevant activity tab from home and projects without changing normal navigation", async () => {
+    api.getState.mockResolvedValue(readyState);
+    renderApp();
+    fireEvent.click(await screen.findByRole("button", {name: /服务事件/}));
+    expect(screen.getByRole("tab", {name: "服务事件", selected: true})).toBeVisible();
+    fireEvent.click(screen.getByRole("button", {name: "项目"}));
+    fireEvent.click(screen.getByRole("button", {name: "工作会话"}));
+    expect(screen.getByRole("tab", {name: "工作会话", selected: true})).toBeVisible();
+    fireEvent.click(screen.getByRole("button", {name: "首页"}));
+    fireEvent.click(screen.getByRole("button", {name: "活动"}));
+    expect(screen.getByRole("tab", {name: "工具调用", selected: true})).toBeVisible();
+  });
+
   it("does not enable lightweight until one-time Runtime autostart settles", async () => {
     const resumed = deferred<DesktopState>();
     api.getState.mockResolvedValue({ ...readyState, runtime_autostart: true });

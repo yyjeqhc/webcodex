@@ -14,7 +14,7 @@ import { projectRunnerId } from "./project-device";
 import { AddLocalProject } from "./AddLocalProject";
 import { AddDevice } from "./AddDevice";
 
-export function ProjectsPanel({ onComputerSettings, onState }: { onComputerSettings?: () => void; onState?: (state: DesktopState) => void }) {
+export function ProjectsPanel({ onComputerSettings, onState, onSessions }: { onSessions?: () => void; onComputerSettings?: () => void; onState?: (state: DesktopState) => void }) {
   const p = useProduct();
   const workspace = useWorkspace();
   const [query, setQuery] = useState("");
@@ -221,6 +221,7 @@ export function ProjectsPanel({ onComputerSettings, onState }: { onComputerSetti
   return <section className="page-section workspace-page" aria-labelledby="projects-title" data-webcodex-page="projects">
     <header className="page-heading-row"><h1 id="projects-title">{p("projects")} <span className="heading-count">{workspace.projects.length}</span></h1>
       <div className="project-heading-actions">
+        {onSessions && <button type="button" className="secondary-button" onClick={onSessions}>{p("sessions")}</button>}
         {onState && <AddLocalProject state={workspace.state} onState={onState} onAdded={workspace.refresh} />}
         <button type="button" className="secondary-button" onClick={workspace.refresh} disabled={workspace.busy}>{p("refresh")}</button>
       </div>

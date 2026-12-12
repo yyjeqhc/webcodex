@@ -320,7 +320,7 @@ describe("product workspace task flows", () => {
     render(wrap(<Dashboard state={viewer} refreshing={false} onRefresh={vi.fn()} activity={[]}
       onConnection={vi.fn()} onNavigate={vi.fn()} onStopQuickShare={vi.fn()} />, viewer));
     expect(screen.queryByRole("button", { name: "Add Project" })).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /Desktop events/ })).toHaveTextContent("No Desktop events in this app session");
+    expect(screen.getByRole("button", { name: /Service events/ })).toHaveTextContent("No Desktop events in this app session");
     expect(screen.queryByRole("button", { name: /Recent activity/ })).not.toBeInTheDocument();
   });
   it("describes locally ready tunnels without counting a live but unhealthy process as ready", () => {
@@ -448,7 +448,7 @@ describe("product workspace task flows", () => {
       : normal(command, value));
     render(wrap(<ProjectsPanel />));    await screen.findByLabelText("Open sessions: 2"); expect(await screen.findAllByText("feat/export")).toHaveLength(2);
     const missingSummary = screen.getByRole("row", { name: "beta" });
-    expect(within(missingSummary).getByText("Not checked")).toBeInTheDocument();
+    expect(within(missingSummary).getByText("Unavailable")).toBeInTheDocument();
     expect(missingSummary).not.toHaveTextContent("No activity observed yet");
     expect(screen.getAllByRole("row")).toHaveLength(3);
     for (const row of screen.getAllByRole("row")) expect(within(row).queryByRole("button", { name: /Use project|Select project/ })).not.toBeInTheDocument();
@@ -977,7 +977,8 @@ describe("Workflow Session loaded-record filters", () => {
     expect(native.invoke).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Clear filters" }));
     expect(filter).toHaveValue("All");
-    expect(screen.getByText("Matching loaded sessions")).toHaveTextContent("Matching loaded sessions 4");
+    expect(screen.queryByText("Matching loaded sessions")).toBeNull();
+    expect(screen.getByText("Loaded sessions")).toHaveTextContent("Loaded sessions 4");
     expect(native.invoke).not.toHaveBeenCalled();
   });
 

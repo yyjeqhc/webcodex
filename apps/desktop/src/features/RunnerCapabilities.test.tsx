@@ -52,6 +52,15 @@ beforeEach(() => {
 });
 
 describe("Desktop Coding Agents", () => {
+  it("distinguishes unconfirmed startup settings from a new save even for an empty list", async () => {
+    const initial = state();
+    initial.coding_agents = { ...EMPTY_CODING_AGENTS, revision: 2, restart_required: true };
+    render(<Harness initial={initial} />);
+    expect(await screen.findByText(/Could not confirm whether Runner/)).toBeVisible();
+    expect(screen.queryByText("Saved · Restart Runner to apply")).toBeNull();
+    expect(api.restartOwnedRunner).not.toHaveBeenCalled();
+  });
+
   it("saves desired configuration with names-only environment then explicitly restarts and observes Active", async () => {
     const captured: CodingAgentRequest[] = [];
     const saved = state(); saved.coding_agents = { ...EMPTY_CODING_AGENTS, revision: 1, profiles: [profile], restart_required: true };
@@ -61,7 +70,7 @@ describe("Desktop Coding Agents", () => {
       return { ...saved, coding_agents: { ...saved.coding_agents, restart_required: false } };
     });
     render(<Harness />);
-    fireEvent.click(screen.getByRole("button", { name: "Add Coding Agent" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add coding agent" }));
     const dialog = screen.getByRole("dialog", { name: "Add coding agent" });
     fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "Pi Agent" } });
     fireEvent.change(within(dialog).getByLabelText("Provider ID"), { target: { value: "pi" } });

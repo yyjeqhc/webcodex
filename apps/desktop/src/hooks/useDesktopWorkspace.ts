@@ -14,9 +14,9 @@ const ACTIVE_OPERATION_OBSERVATION_INTERVAL_MS = 1_000;
 export function useDesktopWorkspace() {
   const [state, setState] = useState<DesktopState | null>(null);
   const [activity, setActivity] = useState<ActivityEntry[]>([]);
-  const [{navigation, previousPage}, setPage] = useState<{navigation: Navigation; previousPage?: Navigation}>({navigation: "home"});
-  const selectPage = useCallback((page: Navigation) => {
-    setPage(current => current.navigation === page ? current : { navigation: page, previousPage: current.navigation });
+  const [{navigation, previousPage, activityTab}, setPage] = useState<{navigation: Navigation; previousPage?: Navigation; activityTab?: "system" | "sessions"}>({navigation: "home"});
+  const selectPage = useCallback((page: Navigation, activityTab?: "system" | "sessions") => {
+    setPage(current => current.navigation === page ? current : { navigation: page, previousPage: current.navigation, activityTab });
   }, []);
   const [refreshing, setRefreshing] = useState(false);
   const [runtimeObservations, setRuntimeObservations] = useState(0);
@@ -24,9 +24,9 @@ export function useDesktopWorkspace() {
   const [cancelSubmittingId, setCancelSubmittingId] = useState<string | null>(null);
   const [setupOrigin, setSetupOrigin] = useState<"home" | "settings" | "connection" | null>(null);
   const showSetup = setupOrigin !== null;
-  const setNavigation = useCallback((page: Navigation) => {
+  const setNavigation = useCallback((page: Navigation, activityTab?: "system" | "sessions") => {
     setSetupOrigin(null);
-    selectPage(page);
+    selectPage(page, activityTab);
   }, [selectPage]);
   const [startupAttempt, setStartupAttempt] = useState(0);
   const [windowFocused, setWindowFocused] = useState(true);
@@ -374,5 +374,5 @@ export function useDesktopWorkspace() {
     }
   };
 
-  return { state, activity, chatgptActivityQueryStatus, navigation, previousPage, setNavigation, refreshing: refreshing || runtimeObservations > 0, preserveWorkspacePollDeadline: runtimeObservations > 0 && !refreshing, error, setError, cancelSubmittingId, showSetup, setupOrigin, closeSetup, setStartupAttempt, mainRef, commitState, openSetup, refresh, resumeRuntime, cancelCurrentOperation, runStateOperation };
+  return { state, activity, chatgptActivityQueryStatus, navigation, previousPage, activityTab, setNavigation, refreshing: refreshing || runtimeObservations > 0, preserveWorkspacePollDeadline: runtimeObservations > 0 && !refreshing, error, setError, cancelSubmittingId, showSetup, setupOrigin, closeSetup, setStartupAttempt, mainRef, commitState, openSetup, refresh, resumeRuntime, cancelCurrentOperation, runStateOperation };
 }

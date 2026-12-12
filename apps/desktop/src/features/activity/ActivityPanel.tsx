@@ -53,9 +53,9 @@ function useWindowPreviews(rows: WindowSummary[], enabled: boolean, revision: nu
   return data;
 }
 
-export function ActivityPanel({ activity }: { activity: ActivityEntry[] }) {
+export function ActivityPanel({ activity, initialTab = "windows" }: { activity: ActivityEntry[]; initialTab?: Tab }) {
   const p = useProduct(); const s = useShellText(); const { locale } = useLocale(); const workspace = useWorkspace();
-  const [tab, setTab] = useState<Tab>("windows"); const [selectedProject, setProject] = useState(""); const [page, setPage] = useState(0);
+  const [tab, setTab] = useState<Tab>(initialTab); const [selectedProject, setProject] = useState(""); const [page, setPage] = useState(0);
   const [selectedSessionFilter, setSessionFilter] = useState<SessionFilter>("all");
   const selectionRef = useRef<HTMLDivElement | null>(null);
   useFlowingSelection(selectionRef, tab, { variant: "underline" });
@@ -95,9 +95,9 @@ export function ActivityPanel({ activity }: { activity: ActivityEntry[] }) {
       {tab === "sessions" && <div className="activity-session-filter"><Select id="activity-session-filter" size="md" classNames={{ input: "ui-mantine-input", label: "ui-mantine-label" }} label={p("sessionFilter")} value={sessionFilter} searchValue={p(sessionFilter === "all" ? "allSessions" : sessionFilter === "running" ? "runningSessions" : "sessionsNeedAttention")} allowDeselect={false} onChange={value => { if (value) setSessionFilter(value as SessionFilter); }} data={[
         { value: "all", label: p("allSessions") }, { value: "running", label: p("runningSessions") }, { value: "attention", label: p("sessionsNeedAttention") },
       ]} /></div>}
-      <div className="activity-counts" aria-live={tab === "sessions" ? "polite" : undefined}>{tab === "windows" ? <><span>{p("callSources")} <strong>{windows.length}</strong></span><span>{p("callsInProgress")} <strong>{windows.reduce((total, row) => total + row.active_count, 0)}</strong></span></> : <><span>{p("loadedSessions")} <strong>{workspace.sessions.length}</strong></span><span>{p("matchingLoadedSessions")} <strong>{sessions.length}</strong></span></>}</div>
+      <div className="activity-counts" aria-live={tab === "sessions" ? "polite" : undefined}>{tab === "windows" ? <><span>{p("callSources")} <strong>{windows.length}</strong></span><span>{p("callsInProgress")} <strong>{windows.reduce((total, row) => total + row.active_count, 0)}</strong></span></> : <><span>{p("loadedSessions")} <strong>{workspace.sessions.length}</strong></span>{(project || sessionFilter !== "all") && <span>{p("matchingLoadedSessions")} <strong>{sessions.length}</strong></span>}</>}</div>
     </div>}
-    {tab === "sessions" && <div className="activity-session-filter-help"><p className="field-help">{p("sessionFilterHelp")}</p>
+    {tab === "sessions" && (historyPartial || project || sessionFilter !== "all") && <div className="activity-session-filter-help">{(historyPartial || sessionFilter === "attention") && <p className="field-help">{p("sessionFilterHelp")}</p>}
       {(project || sessionFilter !== "all") && sessions.length > 0 && <button type="button" className="secondary-button" onClick={clearSessionFilters}>{p("clearActivityFilters")}</button>}
     </div>}
     {workspace.loading && <p role="status" className="workspace-notice">{p("loading")}</p>}

@@ -889,6 +889,12 @@ fn adaptive_gateway_file_import_preserves_target_aware_host_trust() {
 
 async fn adaptive_gateway_file_import_preserves_target_aware_host_trust_impl() {
     let _lock = lock_mcp_import_test().await;
+    for target in ["import_host_files", "  import_host_files\t"] {
+        check_gateway_import_trust(target).await;
+    }
+}
+
+async fn check_gateway_import_trust(target: &str) {
     let (_db_tmp, db) = test_db();
     let user = seed_user(&db, "alice");
     let client =
@@ -906,16 +912,10 @@ async fn adaptive_gateway_file_import_preserves_target_aware_host_trust_impl() {
         &service,
         &token,
         "tools/call",
-        mcp_2026_params(json!({
-            "name": crate::mcp::tools::ADAPTIVE_RUNTIME_GATEWAY_TOOL_NAME,
-            "arguments": {
-                "tool": "import_host_files",
-                "arguments": {
-                    "project": "agent:importer:demo",
-                    "openaiFileIdRefs": []
-                }
-            }
-        })),
+        mcp_2026_params(adaptive_runtime_gateway_params(
+            target,
+            json!({"project": "agent:importer:demo", "openaiFileIdRefs": []}),
+        )),
     )
     .await;
 

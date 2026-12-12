@@ -217,6 +217,14 @@ pub(super) fn mcp_suggested_tool_call_route(
     crate::model_surface::suggested_tool_call_route(target, operator_extension_admitted)
 }
 
+// Resolve the same target for request policy, file provenance, audit and dispatch.
+fn adaptive_runtime_gateway_target(value: &Value) -> Option<&str> {
+    value
+        .as_str()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+}
+
 fn unwrap_adaptive_runtime_gateway_arguments(arguments: Value) -> Result<(String, Value), String> {
     let mut outer = arguments
         .as_object()
@@ -224,8 +232,9 @@ fn unwrap_adaptive_runtime_gateway_arguments(arguments: Value) -> Result<(String
         .ok_or_else(|| "adaptive runtime gateway arguments must be an object".to_string())?;
     let target = outer
         .remove("tool")
-        .and_then(|value| value.as_str().map(str::trim).map(str::to_string))
-        .filter(|value| !value.is_empty())
+        .as_ref()
+        .and_then(adaptive_runtime_gateway_target)
+        .map(str::to_owned)
         .ok_or_else(|| {
             "adaptive runtime gateway field 'tool' must be a non-empty string".to_string()
         })?;
@@ -272,10 +281,11 @@ pub(super) struct McpToolCallParams {
 pub(super) fn tool_name_from_params(params: &Value) -> Option<String> {
     let name = params.get("name").and_then(Value::as_str)?;
     if name == ADAPTIVE_RUNTIME_GATEWAY_TOOL_NAME {
-        return params["arguments"]["tool"]
-            .as_str()
-            .map(str::to_string)
-            .or_else(|| Some(name.to_string()));
+        return Some(
+            adaptive_runtime_gateway_target(&params["arguments"]["tool"])
+                .unwrap_or(name)
+                .to_owned(),
+        );
     }
     Some(name.to_string())
 }

@@ -12,7 +12,7 @@ use std::mem::size_of;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::os::windows::process::CommandExt;
 use std::process::{Child, Command, ExitStatus};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
@@ -40,36 +40,95 @@ const ERROR_NO_MORE_FILES: u32 = 18;
 /// Poll interval used by `wait_tree_exit`.
 const TREE_POLL: Duration = Duration::from_millis(20);
 
-// Each suspended launch takes a system-wide thread snapshot. Keep a small
-// process-wide budget independent of Job admission (internal probes and
-// scripts use this path too). Never queue blocking workers behind a stalled
-// launch. Running trees no longer occupy a slot.
+// Toolhelp snapshots are system-wide. Bound concurrent suspended launches
+// separately from running trees, but absorb a burst of admitted Runner Jobs
+// (up to 64) without creating a suspended child for every waiting caller.
 const MAX_SUSPENDED_SPAWNS: usize = 16;
-type SpawnSlot = Mutex<Option<OwnedHandle>>;
-static SPAWN_SLOTS: [SpawnSlot; MAX_SUSPENDED_SPAWNS] =
-    [const { Mutex::new(None) }; MAX_SUSPENDED_SPAWNS];
+const MAX_WAITERS: usize = 64;
+const STARTUP_WAIT: Duration = Duration::from_secs(1);
+static STARTUPS: StartupGate = StartupGate::new();
 
-fn reserve_spawn(slots: &[SpawnSlot]) -> io::Result<MutexGuard<'_, Option<OwnedHandle>>> {
-    for slot in slots {
-        // A panic during startup may have left an untracked child. Keep
-        // poisoned slots unavailable just like busy ones.
-        let Ok(mut pending) = slot.try_lock() else {
-            continue;
-        };
-        if let Some(process) = pending.as_ref() {
-            // An earlier cleanup could not confirm exit. Only the original
-            // process handle can release this slot, never a recycled PID.
-            if !matches!(process_exited(process, 0), Ok(true)) {
-                continue;
-            }
-            *pending = None;
-        }
-        return Ok(pending);
+struct StartupGate {
+    state: Mutex<StartupState>,
+    available: Condvar,
+}
+
+struct StartupState {
+    launching: usize,
+    waiting: usize,
+    pending_exit: Vec<OwnedHandle>,
+}
+
+impl StartupState {
+    fn full(&mut self) -> bool {
+        // Only the original handle can confirm exit, never a recycled PID.
+        self.pending_exit
+            .retain(|p| !matches!(process_exited(p, 0), Ok(true)));
+        self.launching + self.pending_exit.len() >= MAX_SUSPENDED_SPAWNS
     }
-    Err(io::Error::new(
-        io::ErrorKind::WouldBlock,
-        "Windows managed process startup capacity exhausted",
-    ))
+}
+
+impl StartupGate {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(StartupState {
+                launching: 0,
+                waiting: 0,
+                pending_exit: Vec::new(),
+            }),
+            available: Condvar::new(),
+        }
+    }
+
+    fn reserve(&self) -> io::Result<StartupPermit<'_>> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("Windows startup gate poisoned"))?;
+        if state.full() {
+            if state.launching != 0 && state.waiting < MAX_WAITERS {
+                state.waiting += 1;
+                (state, _) = self
+                    .available
+                    .wait_timeout_while(state, STARTUP_WAIT, |s| s.launching != 0 && s.full())
+                    .map_err(|_| io::Error::other("Windows startup gate poisoned"))?;
+                state.waiting -= 1;
+            }
+            if state.full() {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "Windows managed process startup capacity exhausted",
+                ));
+            }
+        }
+        state.launching += 1;
+        Ok(StartupPermit {
+            gate: self,
+            pending_exit: None,
+        })
+    }
+}
+
+struct StartupPermit<'a> {
+    gate: &'a StartupGate,
+    pending_exit: Option<OwnedHandle>,
+}
+
+impl Drop for StartupPermit<'_> {
+    fn drop(&mut self) {
+        let Ok(mut state) = self.gate.state.lock() else {
+            return;
+        };
+        state.launching -= 1;
+        if let Some(handle) = self.pending_exit.take() {
+            state.pending_exit.push(handle);
+            if state.launching == 0 {
+                self.gate.available.notify_all();
+            }
+        } else {
+            self.gate.available.notify_one();
+        }
+    }
 }
 
 fn process_exited(process: &OwnedHandle, timeout_ms: u32) -> io::Result<bool> {
@@ -209,10 +268,11 @@ impl ManagedChild {
 
     /// Like [`ManagedChild::spawn`], but with extra [`SpawnOptions`].
     ///
-    /// Returns [`io::ErrorKind::WouldBlock`] before creating a process if all
-    /// startup slots are busy or awaiting confirmation of failed child exit.
+    /// Waits up to one second for a startup slot during bursts. Returns
+    /// [`io::ErrorKind::WouldBlock`] before process creation if capacity
+    /// remains exhausted or the bounded waiting room is full.
     pub fn spawn_with_options(command: &mut Command, options: SpawnOptions) -> io::Result<Self> {
-        let mut slot = reserve_spawn(&SPAWN_SLOTS)?;
+        let mut permit = STARTUPS.reserve()?;
         let job = JobObject::create()?;
         job.set_limits(options.windows_silent_child_breakaway)?;
 
@@ -227,7 +287,12 @@ impl ManagedChild {
             .assign(process_handle)
             .and_then(|()| resume_process_threads(process_handle))
         {
-            return Err(cleanup_failed_spawn(child, job, error, &mut slot));
+            return Err(cleanup_failed_spawn(
+                child,
+                job,
+                error,
+                &mut permit.pending_exit,
+            ));
         }
 
         Ok(Self {

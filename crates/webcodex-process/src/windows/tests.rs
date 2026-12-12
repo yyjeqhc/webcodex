@@ -6,7 +6,7 @@ use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
 #[test]
 fn saturated_startup_rejects_before_create_process_and_releases_on_error() {
     let mut held: Vec<_> = (0..MAX_SUSPENDED_SPAWNS)
-        .map(|_| reserve_spawn(&SPAWN_SLOTS).unwrap())
+        .map(|_| STARTUPS.reserve().unwrap())
         .collect();
     let mut command = Command::new("webcodex-nonexistent-startup-test.exe");
     assert_eq!(
@@ -32,18 +32,21 @@ fn unconfirmed_cleanup_holds_capacity_until_exit_is_observed() {
     let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
     assert!(!event.is_null());
     // SAFETY: transfer the freshly created event exactly once.
-    let slots = [Mutex::new(Some(unsafe {
-        OwnedHandle::from_raw_handle(event)
-    }))];
+    let gate = StartupGate::new();
+    let event = unsafe { OwnedHandle::from_raw_handle(event) };
+    for _ in 0..MAX_SUSPENDED_SPAWNS {
+        let mut permit = gate.reserve().unwrap();
+        permit.pending_exit = Some(event.try_clone().unwrap());
+    }
     for _ in 0..512 {
         assert_eq!(
-            reserve_spawn(&slots).unwrap_err().kind(),
+            gate.reserve().err().unwrap().kind(),
             io::ErrorKind::WouldBlock
         );
     }
-    // SAFETY: the slot still owns the event and no other thread can access it.
-    assert_ne!(unsafe { SetEvent(event) }, 0);
-    assert!(reserve_spawn(&slots).unwrap().is_none());
+    // SAFETY: the original event handle is still open.
+    assert_ne!(unsafe { SetEvent(event.as_raw_handle()) }, 0);
+    assert!(gate.reserve().is_ok());
 }
 
 #[test]
@@ -77,4 +80,25 @@ fn failed_start_kills_both_unassigned_and_assigned_children() {
         assert!(slot.is_none());
         assert!(process_exited(&observer.unwrap(), 0).unwrap());
     }
+}
+
+#[test]
+fn admitted_burst_waits_for_startup_capacity_before_creating_more_children() {
+    let gate = StartupGate::new();
+    let mut held: Vec<_> = (0..MAX_SUSPENDED_SPAWNS)
+        .map(|_| gate.reserve().unwrap())
+        .collect();
+    std::thread::scope(|scope| {
+        let waiter = scope.spawn(|| gate.reserve().unwrap());
+        let start = Instant::now();
+        while gate.state.lock().unwrap().waiting == 0 {
+            assert!(start.elapsed() < STARTUP_WAIT);
+            std::thread::yield_now();
+        }
+        held.pop();
+        let _permit = waiter.join().unwrap();
+        let state = gate.state.lock().unwrap();
+        assert_eq!(state.launching, MAX_SUSPENDED_SPAWNS);
+        assert_eq!(state.waiting, 0);
+    });
 }

@@ -803,6 +803,8 @@ jobs:
           retention-days: 7
       - name: Run Windows library and CLI tests
         run: cargo test --locked -p webcodex-runner-config -p webcodex-process -p webcodex-cli
+      - name: Verify suspended child cleanup before and after Job Object assignment
+        run: cargo test --locked -p webcodex-process --lib windows::tests::failed_start_kills_both_unassigned_and_assigned_children -- --ignored --exact
       - name: Run Windows unified upgrade transactions including native v0.4.3 fixture
         run: |
           cargo test --locked -p webcodex-environment --lib upgrade::

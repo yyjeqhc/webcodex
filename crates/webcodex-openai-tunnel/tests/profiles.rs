@@ -22,6 +22,35 @@ fn bound(cp: &str, mcp: &str, id: &str, key: &str, proxy: ControlPlaneProxy) -> 
 }
 
 #[tokio::test]
+async fn unavailable_explicit_proxy_reports_refusal_without_exposing_its_url() {
+    // Reserve the port without listening, so another test cannot take it.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let mut cp = Server::new().await;
+    let mcp = Server::new().await;
+    let client = bound(
+        &cp.url,
+        &mcp.url,
+        "private_tunnel",
+        "private-control",
+        ControlPlaneProxy::Explicit(format!(
+            "http://user:private@{}",
+            socket.local_addr().unwrap()
+        )),
+    );
+    let health = client.health();
+    let (stop, task) = start(client);
+    let failure = wait_for_failure(&health).await;
+    assert_eq!(finish(stop, task).await, Ok(()));
+    assert_eq!(
+        serde_json::to_value(failure.cause).unwrap(),
+        serde_json::json!({"kind":"connection_refused"})
+    );
+    assert!(failure.retry_delay_ms.is_some());
+    assert!(cp.requests.try_recv().is_err());
+}
+
+#[tokio::test]
 async fn two_explicit_profiles_keep_credentials_and_health_independent() {
     let mut a = Server::new().await;
     let mut b = Server::new().await;

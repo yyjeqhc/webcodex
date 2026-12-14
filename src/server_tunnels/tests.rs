@@ -27,6 +27,7 @@ fn fixture() -> (tempfile::TempDir, EmbeddedTunnelProfile, TunnelStatus) {
         local_mcp_ready: true,
         shutdown_outcome: None,
         diagnostic: None,
+        startup_poll_failure: None,
     }])));
     (temp, profile, status)
 }
@@ -41,6 +42,33 @@ fn create_health_file(path: &Path) {
     }
     // On Windows the file inherits the EnvironmentStore directory's private ACL.
     options.open(path).unwrap();
+}
+
+#[test]
+fn startup_poll_failure_is_optional_and_never_persisted() {
+    let (_temp, profile, status) = fixture();
+    let live = || serde_json::to_value(status.snapshot()).unwrap();
+    assert!(live()[0].get("startup_poll_failure").is_none());
+    status.update(0, |state| {
+        state.state = TunnelState::Failed;
+        state.tunnel_ready = false;
+        state.local_mcp_ready = false;
+        state.diagnostic = Some("tunnel_startup_timeout".into());
+        state.startup_poll_failure = Some(StartupPollFailure {
+            attempt: 3,
+            cause: webcodex_openai_tunnel::PollFailureKind::ConnectionRefused,
+            retry_delay_ms: Some(870),
+        });
+    });
+    persist_status(&profile, &status, 0).unwrap();
+    assert_eq!(
+        live()[0]["startup_poll_failure"]["cause"]["kind"],
+        "connection_refused"
+    );
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&profile.readiness_path).unwrap()).unwrap();
+    assert_eq!(saved["diagnostic"], "tunnel_startup_timeout");
+    assert!(saved.get("startup_poll_failure").is_none());
 }
 
 #[test]

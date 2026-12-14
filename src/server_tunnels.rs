@@ -18,7 +18,7 @@ use tokio::{
 use webcodex_environment::{
     embedded_tunnel_profiles, write_embedded_tunnel_observation, EmbeddedTunnelProfile, TunnelState,
 };
-use webcodex_openai_tunnel::ControlPlaneProxy;
+use webcodex_openai_tunnel::{ControlPlaneProxy, StartupPollFailure};
 
 /// Only safe observations; no Tunnel IDs, proxy URLs, tokens, payloads or headers.
 #[derive(Clone, Debug, Serialize)]
@@ -30,6 +30,8 @@ pub(crate) struct ProfileStatus {
     local_mcp_ready: bool,
     shutdown_outcome: Option<&'static str>,
     diagnostic: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    startup_poll_failure: Option<StartupPollFailure>,
 }
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TunnelStatus(Arc<Mutex<Vec<ProfileStatus>>>);
@@ -90,6 +92,7 @@ impl TunnelSupervisor {
                     local_mcp_ready: false,
                     shutdown_outcome: None,
                     diagnostic: None,
+                    startup_poll_failure: None,
                 })
                 .collect(),
         )));
@@ -254,10 +257,12 @@ async fn run_profile(
                     ready = probe_local_mcp(&probe, &mcp_url, profile.local_token.expose()) => ready,
                 };
                 let ready = health.is_ready();
+                let failure = if reached_ready || ready { None } else { health.startup_poll_failure() };
                 reached_ready |= ready && local;
                 status.update(index, |state| {
                     state.state = if reached_ready { TunnelState::Running } else { TunnelState::Starting };
                     state.tunnel_ready = ready; state.local_mcp_ready = local;
+                    state.startup_poll_failure = failure;
                 });
                 persist_heartbeat(&profile, &status, index);
             }
@@ -269,7 +274,10 @@ async fn run_profile(
     });
     let _ = persist_status(&profile, &status, index);
     let clean = tunnel.stop_with_outcome().await.is_ok();
+    // The last poll can finish between the final heartbeat and shutdown.
+    let failure = health.startup_poll_failure();
     status.update(index, |state| {
+        state.startup_poll_failure = failure;
         state.state = if clean && outcome.is_none() {
             TunnelState::Stopped
         } else {

@@ -116,11 +116,15 @@ fn render_result(
         StatusCode::BAD_REQUEST
     };
     res.status_code(status);
+    // The status endpoint bypasses tools_call. Use the same ToolDefinition
+    // projection here while preserving the operator-only project receipt.
+    let audit_output = match operation {
+        "get_runtime_status" => action_audit_output_for_tool(operation, &result.output),
+        _ => result.output.clone(),
+    };
     let mut event = ActionAuditRecord::new(operation.to_string(), result.success, status)
         .error(result.error.clone())
-        .summary(json!({
-            "output": result.output.clone(),
-        }));
+        .summary(json!({"output": audit_output}));
     event.project = project;
     audit.record(event);
     res.render(Json(result));

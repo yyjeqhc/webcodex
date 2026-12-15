@@ -337,6 +337,14 @@ provider 不会整体继承 Runner 环境。`env_from_env` 只复制显式列出
 
 provider connection 在第一次真实交互时启动，并在健康时复用。发生 fatal stdio/protocol failure 时只会退休当前 connection；WebCodex 绝不会重放刚才失败的 request。后续由 caller 明确发起的新 request 可以在同一逻辑 provider identity 下建立新 connection；effectful `tools/call` 在 dispatch 前仍会重新 `tools/list` 并核对已绑定 schema。Server 只看到逻辑 provider `id`/`name`，不会拿到 executable path、环境 value、PID、stderr 或 Runner credential。`mcp_tool(action=list)` 只表示 provider id 是否可路由。`mcp_tool(action=status, server=...)` 是纯 Runner-side lifecycle observation，不会启动、initialize 或 ping provider，只返回 `never_started`、`healthy`、`connection_retired` 或 `busy`。这里的 `healthy` 只表示当前保留 connection 的子进程仍在运行，不代表执行过端到端 MCP health probe。`list(server=...)` 与 `describe` 才会与 provider 交互。
 
+### Windows 进程身份与外部 broker
+
+在 Windows 上，每个直接 stdio provider 子进程都以 Runner 现有的 process identity 运行。gateway 没有 per-provider `run_as` 或 user-token selector，也不会 provision Scheduled Task、验证 broker 的 token SID，或在配置中嵌入 provider 密码。`env_from_env` 只控制环境变量，不改变 Windows security principal。
+
+由 operator 自行管理的 restricted-account broker 或 authenticated local-pipe/stdio bridge 属于自管集成，位于 Runner 的身份与 process-tree 边界之外。WebCodex 尚未验证或认证此类 bridge；Runner 不负责外部 broker 的 pipe ACL、重启、跨进程 cancellation 或清理。operator 应在 identity/ACL 不匹配时 fail closed，限制 broker 的工具与路径，为 I/O 和 timeout 设界，记录拒绝审计，并避免重放结果不确定的 effectful call。
+
+gateway 只拥有其直接 provider connection。fatal transport/protocol failure 会退休该 connection，且不会重放失败 request。后续明确 request 可以建立新的直接 stdio connection，但不会重启外部 broker，也不保证从 broker/pipe 故障中恢复。
+
 ### Provider-side gateway V1 compatibility
 
 Runner 到 configured local provider 的内建 gateway 有意限制为 bounded stdio tool subset，并不是所有 MCP feature 的透明 bridge：

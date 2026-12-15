@@ -481,6 +481,86 @@ async fn http_runtime_status_rejects_wrong_bearer() {
     assert_eq!(effective_status(&resp), StatusCode::UNAUTHORIZED);
 }
 
+#[test]
+fn runtime_status_audit_size_is_independent_of_inventory() {
+    let output = json!({
+        "runners": {"count": 500, "online_count": 42,
+                    "clients": vec![json!({"client_id": "private-runner"}); 500]},
+        "projects": {"items": vec!["private-project"; 1000]},
+        "effective_config": {"diagnostics": "x".repeat(16384)}
+    });
+    assert_eq!(
+        action_audit_output_for_tool("get_runtime_status", &output),
+        json!({"runner_count": 500, "online_runner_count": 42})
+    );
+}
+
+#[tokio::test]
+async fn http_runtime_status_persists_counts_and_preserves_diagnostics() {
+    let (_tmp, db) = test_db();
+    let project = tempfile::tempdir().unwrap();
+    let (runtime, _registry) = register_import_agent(project.path()).await;
+    let service = Service::new(build_projects_router(
+        test_config(Some("secret")),
+        db.clone(),
+        runtime,
+    ));
+
+    for (id, endpoint, request) in [
+        ("status-direct", "/api/runtime/status", json!({})),
+        (
+            "status-generic",
+            "/api/tools/call",
+            json!({"tool": "get_runtime_status", "params": {"compact": false}}),
+        ),
+    ] {
+        let mut response = TestClient::post(format!("http://localhost{endpoint}"))
+            .bearer_auth("secret")
+            .add_header("x-action-session-id", id, true)
+            .json(&request)
+            .send(&service)
+            .await;
+        assert_eq!(effective_status(&response), StatusCode::OK);
+        let body: Value = response.take_json().await.unwrap();
+        assert_eq!(
+            body["output"]["runners"]["clients"][0]["client_id"],
+            "importer"
+        );
+        let events = db.list_action_events(id, 2).unwrap();
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        assert_eq!(event.operation.as_deref(), Some("get_runtime_status"));
+        let summary: Value = serde_json::from_str(&event.summary_json).unwrap();
+        assert_eq!(
+            summary["output"],
+            json!({"runner_count": 1, "online_runner_count": 1})
+        );
+        if id == "status-direct" {
+            assert!(event.summary_json.len() <= 256);
+        } else {
+            assert_eq!(summary["model_ergonomics"]["success"], true);
+        }
+    }
+
+    let mut response = TestClient::post("http://localhost/api/runtime/status")
+        .bearer_auth("secret")
+        .add_header("x-action-session-id", "status-failure", true)
+        .json(&json!({"client_id":"missing-runner"}))
+        .send(&service)
+        .await;
+    assert_eq!(effective_status(&response), StatusCode::BAD_REQUEST);
+    let body: Value = response.take_json().await.unwrap();
+    assert_eq!(body["output"]["error_kind"], "unknown_client_id");
+    let events = db.list_action_events("status-failure", 2).unwrap();
+    assert_eq!(events.len(), 1);
+    assert!(events[0]
+        .error_summary
+        .as_deref()
+        .unwrap()
+        .contains("unknown_client_id"));
+    assert!(!events[0].summary_json.contains("missing-runner"));
+}
+
 #[tokio::test]
 async fn http_runtime_status_correct_bearer_returns_summary() {
     let config = test_config(Some("secret"));

@@ -142,7 +142,12 @@ pub(super) const DEFINITIONS: &[ToolDefinition] = &[
         model_spec(
             control_def(
                 "get_runtime_status",
-                super::ToolAuditPolicy::TYPED_CANONICAL.session_input(
+                // Keep fleet diagnostics independent of inventory size. A compact
+                // single-Runner response has no fleet counts, so both stay null.
+                super::ToolAuditPolicy::typed_fields(&[
+                    super::ToolAuditResultField::pointer("runner_count", "/runners/count"),
+                    super::ToolAuditResultField::pointer("online_runner_count", "/runners/online_count"),
+                ]).session_input(
                     super::ToolAuditSessionInputPolicy::OmitTopLevel(&["client_id"]),
                 ),
                 ModelVisible,

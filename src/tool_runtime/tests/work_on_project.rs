@@ -213,18 +213,10 @@ async fn call_hygiene_in_window_with_local_runner_metadata(
                 .expect("hygiene diagnostics must use the typed internal script payload");
             assert_eq!(
                 script.script,
-                crate::tool_runtime::hygiene::hygiene_diagnostic_command(),
+                crate::tool_runtime::hygiene::HYGIENE_STATUS,
                 "Session fixture must not hide an unexpected hygiene subprocess"
             );
-            complete_patch_agent_request(
-                runtime,
-                client_id,
-                &request.request_id,
-                0,
-                "\n@@WEBCODEX_HYGIENE_STATUS@@0\n",
-                "",
-            )
-            .await;
+            complete_patch_agent_request(runtime, client_id, &request.request_id, 0, "", "").await;
         } else {
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }

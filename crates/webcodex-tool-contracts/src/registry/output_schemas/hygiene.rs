@@ -20,7 +20,7 @@ pub(super) fn output_schema_for_tool(name: &str) -> Option<Value> {
                 "clean",
                 nullable_schema(
                     "boolean",
-                    "True when Git is available and no findings were reported; null when Git hygiene is not applicable.",
+                    "True after a complete Git inspection without findings. False for observed findings. Null for non-Git projects or incomplete inspection without findings.",
                 ),
             ),
             (
@@ -36,7 +36,7 @@ pub(super) fn output_schema_for_tool(name: &str) -> Option<Value> {
             ),
             (
                 "truncated",
-                schema_type("boolean", "Present as true when findings were truncated to max_findings; omitted otherwise."),
+                schema_type("boolean", "True when inspection was incomplete or max_findings limited the result. See verdict.warning_reasons for inspection_incomplete or truncated_by_limit. Omitted otherwise."),
             ),
             (
                 "warnings",

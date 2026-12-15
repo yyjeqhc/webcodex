@@ -74,7 +74,7 @@ pub(crate) fn project_closeout_decision(
             "workspace_state": {
                 "checked": facts.workspace.was_checked(), "clean": facts.workspace_clean(), "conflicts": facts.workspace_conflicts().unwrap_or(0),
                 "hygiene_checked": facts.hygiene.as_ref().map(Observation::was_checked),
-                "hygiene_clean": facts.hygiene_observed().and_then(|h| h.clean).unwrap_or(true),
+                "hygiene_clean": facts.hygiene_clean(),
             },
             "active_jobs": display.get("jobs").cloned().unwrap_or_else(|| json!({})),
             "evidence_integrity": integrity,

@@ -3,7 +3,7 @@
 use super::super::*;
 use super::support::*;
 use crate::tool_runtime::tool_audit::ToolCallAuditProjection;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::fs;
 use tempfile::TempDir;
 
@@ -66,7 +66,24 @@ async fn dispatch_hygiene_with_agent(
                 "hygiene diagnostics must not enqueue a Python helper: {}",
                 payload.script
             );
-            complete_agent_request_by_running_locally(runtime, client_id, req).await;
+            if !include_tracked.unwrap_or(false) {
+                assert!(!payload.script.contains("git ls-files"));
+            }
+            // Reproduce the Runner's retained tail even with a local test shell.
+            let (exit, stdout, stderr) = run_runner_shell_request_locally(&req);
+            let start = stdout.len().saturating_sub(16 * 1024);
+            let tail = String::from_utf8_lossy(&stdout.as_bytes()[start..]);
+            complete_patch_agent_request_with_truncation(
+                runtime,
+                client_id,
+                &req.request_id,
+                exit,
+                &tail,
+                &stderr,
+                start > 0,
+                false,
+            )
+            .await;
         } else {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
@@ -151,8 +168,164 @@ fn workspace_hygiene_check_stays_long_tail() {
 }
 
 // =========================================================================
-// 2. Clean git repo
+// 2. Git status and inspection coverage
 // =========================================================================
+
+#[tokio::test]
+async fn workspace_hygiene_large_inventory_cannot_displace_status() {
+    let runtime = test_runtime();
+    let client = "hyc-inventory";
+    let (tmp, project) = setup_clean_git_repo(&runtime, client, "demo").await;
+    for n in 0..350 {
+        fs::write(
+            tmp.path().join(format!(
+                "fixture-{n:05}-abcdefghijklmnopqrstuvwxyz0123456789.txt"
+            )),
+            "",
+        )
+        .unwrap();
+    }
+    let (code, _, _, _) = crate::tool_runtime::helpers::run_command_sync(
+        "git add . && git commit -qm inventory",
+        tmp.path(),
+        30,
+    );
+    assert_eq!(code, 0);
+
+    for dirty in [false, true] {
+        if dirty {
+            fs::write(tmp.path().join("untracked.txt"), "ordinary").unwrap();
+        }
+        for tracked in [false, true] {
+            let result = dispatch_hygiene_with_agent(
+                &runtime,
+                client,
+                project.clone(),
+                None,
+                Some(tracked),
+                None,
+            )
+            .await;
+            assert!(result.success, "{:?}", result.error);
+            let out = &result.output;
+            assert_eq!(out["git_available"], true);
+            assert_eq!(
+                out["clean"],
+                match (dirty, tracked) {
+                    (true, _) => json!(false),
+                    (false, true) => Value::Null,
+                    (false, false) => json!(true),
+                }
+            );
+            if dirty {
+                assert_eq!(out["findings"][0]["kind"], "dirty_worktree");
+            }
+            if tracked {
+                assert_eq!(out["truncated"], true);
+                assert_eq!(out["verdict"]["status"], "warn");
+                assert_reason_list_contains(
+                    &out["verdict"],
+                    "warning_reasons",
+                    "inspection_incomplete",
+                );
+            } else {
+                assert!(out.get("truncated").is_none());
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn workspace_hygiene_partial_status_and_entry_limits_preserve_evidence() {
+    let runtime = test_runtime();
+    let client = "hyc-tail";
+    let (_tmp, project) = setup_clean_git_repo(&runtime, client, "demo").await;
+    for (stdout, truncated, expected) in [
+        ("?? .env\n".to_string(), true, Value::Null),
+        ("切断\n M README.md\n".to_string(), true, json!(false)),
+        (
+            (0..501).map(|n| format!(" M path-{n}\n")).collect(),
+            false,
+            json!(false),
+        ),
+    ] {
+        let check = runtime.workspace_hygiene_check(project.clone(), None, None, None);
+        let respond = async {
+            let request = wait_for_patch_agent_request(&runtime, client).await;
+            assert_internal_posix_script_contains(&request, "git status --porcelain=v1");
+            complete_patch_agent_request_with_truncation(
+                &runtime,
+                client,
+                &request.request_id,
+                0,
+                &stdout,
+                "",
+                truncated,
+                false,
+            )
+            .await;
+        };
+        let (result, ()) = tokio::join!(check, respond);
+        assert!(result.success);
+        assert_eq!(result.output["git_available"], true);
+        assert_eq!(result.output["clean"], expected);
+        assert_eq!(result.output["truncated"], true);
+        assert_eq!(result.output["verdict"]["status"], "warn");
+        assert!(!result.output["verdict"]["warning_reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("truncated_by_limit")));
+    }
+}
+
+#[tokio::test]
+async fn workspace_hygiene_git_errors_do_not_imply_non_git_or_discard_changes() {
+    let runtime = test_runtime();
+    let client = "hyc-errors";
+    let (_tmp, project) = setup_clean_git_repo(&runtime, client, "demo").await;
+    for status_ok in [false, true] {
+        let check = runtime.workspace_hygiene_check(project.clone(), None, Some(true), None);
+        let respond = async {
+            let request = wait_for_patch_agent_request(&runtime, client).await;
+            let failed = if status_ok {
+                complete_patch_agent_request(
+                    &runtime,
+                    client,
+                    &request.request_id,
+                    0,
+                    " M README.md\n",
+                    "",
+                )
+                .await;
+                let inventory = wait_for_patch_agent_request(&runtime, client).await;
+                assert_internal_posix_script_contains(&inventory, "git ls-files");
+                inventory
+            } else {
+                request
+            };
+            complete_patch_agent_request(
+                &runtime,
+                client,
+                &failed.request_id,
+                128,
+                "",
+                "fatal: private diagnostic",
+            )
+            .await;
+        };
+        let (result, ()) = tokio::join!(check, respond);
+        assert_eq!(result.success, status_ok);
+        assert!(!result.output.to_string().contains("private diagnostic"));
+        if status_ok {
+            assert_eq!(result.output["git_available"], true);
+            assert_eq!(result.output["clean"], false);
+            assert_eq!(result.output["truncated"], true);
+            assert_eq!(result.output["findings"][0]["kind"], "dirty_worktree");
+        } else {
+            assert!(!result.error.unwrap().contains("private diagnostic"));
+        }
+    }
+}
 
 #[tokio::test]
 async fn workspace_hygiene_check_clean_git_repo() {

@@ -81,6 +81,15 @@ impl CloseoutFacts {
     pub(crate) fn workspace_conflicts(&self) -> Option<u64> {
         self.workspace.observed().and_then(|facts| facts.conflicts)
     }
+    // Compact closeout uses a boolean. Preserve the existing default for
+    // inapplicable checks, but never treat incomplete coverage as clean.
+    pub(crate) fn hygiene_clean(&self) -> bool {
+        match self.hygiene.as_ref() {
+            Some(Observation::Failed) => false,
+            Some(Observation::Observed(h)) => h.clean.unwrap_or(!h.truncated),
+            None | Some(Observation::NotChecked) => true,
+        }
+    }
     pub(crate) fn hygiene_observed(&self) -> Option<&HygieneFacts> {
         self.hygiene.as_ref().and_then(Observation::observed)
     }

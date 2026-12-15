@@ -573,7 +573,7 @@ pub(super) fn finish_decision_output(
     let mut decision = json!({
         "workspace_clean": facts.workspace_clean(),
         "workspace_conflicts": facts.workspace_conflicts().unwrap_or(0),
-        "hygiene_clean": hygiene.and_then(|h| h.clean).unwrap_or(true),
+        "hygiene_clean": facts.hygiene_clean(),
         "hygiene_secret_like_paths": hygiene.map(|h| h.secret_like_paths).unwrap_or(0),
         "hygiene_truncated": hygiene.is_some_and(|h| h.truncated),
         "jobs": compact_jobs(presentation.get("jobs").unwrap_or(&Value::Null)),

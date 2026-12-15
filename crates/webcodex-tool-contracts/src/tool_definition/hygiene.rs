@@ -28,7 +28,7 @@ pub(super) const DEFINITIONS: &[ToolDefinition] = &[model_spec(
             shell_like: false,
             session_evidence: super::ToolSessionEvidencePolicy::NONE.review(super::ToolReviewEvidence::HygieneReview),
         }.define(),
-        "Default pre-final workspace hygiene review; read-only. Detects dirty worktree, untracked temp/smoke files, cache dirs, secret-like names, and large untracked files before validation or handoff. Never reads file contents.",
+        "Default pre-final workspace hygiene review; read-only. Detects dirty worktree, untracked temp/smoke files, cache dirs, secret-like names, and large untracked files before validation or handoff. Never reads file contents. include_tracked adds a bounded tracked-name scan. inspection_incomplete means coverage is partial even when no findings are shown. Review remaining paths separately. Increasing max_findings only helps truncated_by_limit.",
 )];
 
 pub(super) const CLEANUP_DEFINITIONS: &[ToolDefinition] = &[

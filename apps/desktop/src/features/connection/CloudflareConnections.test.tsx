@@ -93,6 +93,16 @@ describe("Cloudflare connection configuration",()=>{
 });
 
 describe("Cloudflare private native controls and OAuth handoff",()=>{
+  it.each([
+    ["cloudflare_probe_http_503", "HTTP 503"],
+    ["cloudflare_probe_denied", "/.well-known/webcodex-connection"],
+    ["cloudflare_version_check_failed", "WEBCODEX_CLOUDFLARED_BIN"],
+  ])("explains %s without publishing a URL", async (reason_code, hint) => {
+    api.cloudflareConnection.mockResolvedValue({...status, lifecycle:"error", public_origin:null, reason_code});
+    render(wrap(<CloudflareConnectionCard profile={connectionFixture({id:"cf",revision:4,provider:{kind:"cloudflare_quick"}})} canStart busy={false} onEdit={vi.fn()} onDelete={vi.fn()} />));
+    expect(await screen.findByRole("alert")).toHaveTextContent(hint);
+    expect(screen.queryByRole("button", {name:"Copy MCP address"})).toBeNull();
+  });
   it("routes an incorrect Runner owner to explicit Runtime repair",async()=>{
     const repair=vi.fn();
     api.cloudflareConnection.mockResolvedValue({...status,lifecycle:"error",public_origin:null,reason_code:"cloudflare_owner_repair_required"});
@@ -290,6 +300,12 @@ describe("Cloudflare private native controls and OAuth handoff",()=>{
     fireEvent.click(await screen.findByRole("button", {name:"Copy MCP address"}));
     await waitFor(() => expect(screen.queryByText("https://current.example/mcp")).toBeNull());
     expect(clipboard.writeText).not.toHaveBeenCalled();
+  });
+  it("shows the probe status in Gemini setup without offering a public URL", async () => {
+    api.cloudflareConnection.mockResolvedValue({...status, lifecycle: "error", public_origin: null, reason_code: "cloudflare_probe_http_502"});
+    render(wrap(<CloudflareConnectionCard profile={gemini} canStart busy={false} onEdit={vi.fn()} onDelete={vi.fn()} onEnableRegistration={vi.fn()} />));
+    expect(await screen.findByText(/forwarding probe returned HTTP 502/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", {name:"Copy MCP address"})).toBeNull();
   });
   it("provides a concrete Runtime owner-repair reason instead of implying that a public URL exists", async () => {
     const repair = vi.fn();

@@ -1,6 +1,6 @@
 //! The Server owns public admission even when a separate service owns cloudflared.
 use crate::project_entry::cloudflare_transport::{
-    prepare_cloudflared, prepare_cloudflared_interactive, CloudflareTransport,
+    prepare_cloudflared, prepare_cloudflared_interactive, start_failure_code, CloudflareTransport,
 };
 use crate::public_ingress_auth::{ClientIngressGate, PublicIngressRequest};
 use salvo::conn::{Listener, TcpListener};
@@ -15,7 +15,6 @@ use webcodex_environment::EnvironmentStore;
 use webcodex_environment::{CloudflareTunnelRuntimeProfile, TunnelHostMode, TunnelProvider};
 use webcodex_store::{PublicIngressEntry, PublicIngressEntrySpec, PublicIngressMode};
 
-const PROBE_PATH: &str = "/.well-known/webcodex-connection";
 const START_TIMEOUT: Duration = Duration::from_secs(60);
 // A fresh Quick hostname may remain unavailable to the local resolver after
 // the connector registers. Keep its exact forwarding proof pending long enough
@@ -702,24 +701,12 @@ impl CloudflareControl {
                             deadline,
                         )
                         .await
-                        .map_err(|error| {
-                            if error.code == "tunnel_unavailable" {
-                                "cloudflare_start_failed"
-                            } else {
-                                error.code
-                            }
-                        })?,
+                        .map_err(start_failure_code)?,
                     ),
                     TunnelProvider::CloudflareQuick => {
                         CloudflareTransport::start_quick(&binary, &profile.local_target, deadline)
                             .await
-                            .map_err(|error| {
-                                if error.code == "tunnel_unavailable" {
-                                    "cloudflare_start_failed"
-                                } else {
-                                    error.code
-                                }
-                            })?
+                            .map_err(start_failure_code)?
                     }
                     _ => return Err("cloudflare_provider_invalid"),
                 };
@@ -767,14 +754,24 @@ async fn probe_json<T: serde::de::DeserializeOwned>(
     origin: &str,
     path: &str,
     limit: usize,
-) -> Result<Option<T>, &'static str> {
+) -> Result<T, &'static str> {
     let mut response = client
         .get(format!("{origin}{path}"))
         .send()
         .await
         .map_err(|_| "cloudflare_probe_unavailable")?;
     if !response.status().is_success() {
-        return Ok(None);
+        // A status is evidence about this request only. Never retain the
+        // response body, redirect target or arbitrary upstream text.
+        return Err(match response.status().as_u16() {
+            300..=399 => "cloudflare_probe_redirect",
+            401 | 403 => "cloudflare_probe_denied",
+            404 => "cloudflare_probe_http_404",
+            502 => "cloudflare_probe_http_502",
+            503 => "cloudflare_probe_http_503",
+            530 => "cloudflare_probe_http_530",
+            _ => "cloudflare_probe_http_error",
+        });
     }
     if response
         .content_length()
@@ -793,9 +790,7 @@ async fn probe_json<T: serde::de::DeserializeOwned>(
         }
         bytes.extend_from_slice(&chunk);
     }
-    serde_json::from_slice(&bytes)
-        .map(Some)
-        .map_err(|_| "cloudflare_forwarding_mismatch")
+    serde_json::from_slice(&bytes).map_err(|_| "cloudflare_forwarding_mismatch")
 }
 
 fn discovery_matches(
@@ -829,18 +824,17 @@ async fn verify_discovery(origin: &str) -> bool {
             16 * 1024
         ),
     );
-    matches!((resource, server), (Ok(Some(resource)), Ok(Some(server))) if discovery_matches(origin, &resource, &server))
+    matches!((resource, server), (Ok(resource), Ok(server)) if discovery_matches(origin, &resource, &server))
 }
 
 async fn forwarding_matches(
     client: &reqwest::Client,
     origin: &str,
     prepared: &PreparedIngress,
-) -> Result<bool, &'static str> {
-    let Some(observed) = probe_json::<PreparedIngress>(client, origin, PROBE_PATH, 4096).await?
-    else {
-        return Ok(false);
-    };
+) -> Result<(), &'static str> {
+    let path =
+        crate::route_metadata::spec(crate::route_metadata::RouteId::CloudflareForwardingProbe).path;
+    let observed = probe_json::<PreparedIngress>(client, origin, path, 4096).await?;
     if observed.profile_id != prepared.profile_id
         || observed.server_instance_id != prepared.server_instance_id
         || observed.process_generation != prepared.process_generation
@@ -851,7 +845,7 @@ async fn forwarding_matches(
     {
         return Err("cloudflare_forwarding_mismatch");
     }
-    Ok(true)
+    Ok(())
 }
 
 fn forwarding_timeout(provider: &TunnelProvider, host_mode: &TunnelHostMode) -> Duration {
@@ -878,20 +872,21 @@ async fn verify_forwarding(
 async fn wait_for_forwarding<F, Fut>(timeout: Duration, mut probe: F) -> Result<(), &'static str>
 where
     F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<bool, &'static str>>,
+    Fut: std::future::Future<Output = Result<(), &'static str>>,
 {
     let deadline = tokio::time::Instant::now() + timeout;
+    let mut last_reason = "cloudflare_forwarding_timeout";
     loop {
         if tokio::time::Instant::now() >= deadline {
-            return Err("cloudflare_forwarding_timeout");
+            return Err(last_reason);
         }
-        match tokio::time::timeout_at(deadline, probe())
-            .await
-            .map_err(|_| "cloudflare_forwarding_timeout")?
-        {
-            Ok(true) => return Ok(()),
-            Err("cloudflare_forwarding_mismatch") => return Err("cloudflare_forwarding_mismatch"),
-            _ => {}
+        match tokio::time::timeout_at(deadline, probe()).await {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err("cloudflare_forwarding_mismatch")) => {
+                return Err("cloudflare_forwarding_mismatch")
+            }
+            Ok(Err(reason)) => last_reason = reason,
+            Err(_) => return Err(last_reason),
         }
         tokio::time::sleep_until(
             (tokio::time::Instant::now() + Duration::from_millis(250)).min(deadline),
@@ -966,7 +961,7 @@ impl CloudflareControl {
         let ready = match probe_client() {
             Ok(client) => forwarding_matches(&client, &origin, &prepared)
                 .await
-                .unwrap_or(false),
+                .is_ok(),
             Err(_) => false,
         };
         if let Ok(mut guard) = self.attempt.lock() {

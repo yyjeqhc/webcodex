@@ -20,7 +20,11 @@ describe("Cloudflare connection configuration",()=>{
     let saved:TunnelProfileRequest|undefined;
     api.saveTunnelProfile.mockImplementation(async request=>{saved=structuredClone(request);return {};});
     render(wrap(<ConnectionEditor profile={null} persistentLocal onState={vi.fn()} onClose={vi.fn()} />));
+    expect(screen.queryByRole("combobox", { name: "Tunnel protocol" })).toBeNull();
     selectOption(screen.getByRole("combobox", { name: "Connection provider" }), "cloudflare_named");
+    const protocol = screen.getByRole("combobox", { name: "Tunnel protocol" });
+    expect(protocol).toHaveValue("Automatic");
+    selectOption(protocol, "http2");
     expect(screen.getByText(/Save the planned HTTPS hostname/)).toBeVisible();
     expect(screen.getByText("Save the connection to prepare the local address.")).toBeVisible();
     expect(screen.queryByRole("button", {name:"Copy Service URL"})).toBeNull();
@@ -29,7 +33,7 @@ describe("Cloudflare connection configuration",()=>{
     fireEvent.change(screen.getByLabelText("Fixed HTTPS origin"),{target:{value:"https://mcp.example/"}});
     fireEvent.change(screen.getByLabelText("Tunnel token"),{target:{value:"private-named-token"}});
     fireEvent.click(screen.getByRole("button",{name:"Save"}));
-    await waitFor(()=>expect(saved?.provider).toEqual({kind:"cloudflare_named",public_origin:"https://mcp.example",tunnel_id:"named-id"}));
+    await waitFor(()=>expect(saved?.provider).toEqual({kind:"cloudflare_named",public_origin:"https://mcp.example",tunnel_id:"named-id",protocol:"http2"}));
     expect(saved).toMatchObject({cloudflare_token:"private-named-token",api_key:null,host_mode:"embedded",expected_revision:null});
     expect(screen.getByLabelText("Tunnel token")).toHaveValue("");
     expect(api.saveTunnelProfile.mock.calls[0][0].cloudflare_token).toBeNull();
@@ -39,6 +43,7 @@ describe("Cloudflare connection configuration",()=>{
     api.saveTunnelProfile.mockImplementation(async request=>{saved=structuredClone(request);return {};});
     render(wrap(<ConnectionEditor profile={null} persistentLocal onState={vi.fn()} onClose={vi.fn()} />));
     selectOption(screen.getByRole("combobox", { name: "Connection provider" }), "cloudflare_quick");
+    expect(screen.queryByRole("combobox", { name: "Tunnel protocol" })).toBeNull();
     expect(screen.queryByLabelText("API key")).toBeNull();expect(screen.queryByLabelText("Tunnel ID")).toBeNull();expect(screen.queryByLabelText("Tunnel token")).toBeNull();
     expect(screen.getByText(/addresses change on reconnect/)).toBeInTheDocument();
     fireEvent.change(screen.getByLabelText("Name"),{target:{value:"Quick"}});
@@ -61,7 +66,16 @@ describe("Cloudflare connection configuration",()=>{
     render(wrap(<ConnectionEditor profile={profile} persistentLocal onState={vi.fn()} onClose={vi.fn()} />));
     expect(screen.getByLabelText("Tunnel token")).toHaveValue("");expect(screen.getByRole("combobox", { name: "Connection provider" })).toBeDisabled();expect(screen.getByLabelText("Tunnel ID")).toBeDisabled();
     fireEvent.click(screen.getByRole("button",{name:"Save"}));
-    await waitFor(()=>expect(saved).toMatchObject({id:"cf",expected_revision:4,cloudflare_token:null}));
+    await waitFor(()=>expect(saved).toMatchObject({id:"cf",expected_revision:4,cloudflare_token:null,provider:{protocol:"auto"}}));
+  });
+  it("loads a saved QUIC preference and allows an explicit return to automatic", async () => {
+    const profile = connectionFixture({ id: "cf", revision: 5, provider: { kind: "cloudflare_named", public_origin: "https://current.example", tunnel_id: "named", protocol: "quic" }, tunnel_id: "named", source: "environment", host_mode: "embedded" });
+    render(wrap(<ConnectionEditor profile={profile} persistentLocal onState={vi.fn()} onClose={vi.fn()} />));
+    const protocol = screen.getByRole("combobox", { name: "Tunnel protocol" });
+    expect(protocol).toHaveValue("QUIC");
+    selectOption(protocol, "auto");
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(api.saveTunnelProfile.mock.calls[0][0]).toMatchObject({ expected_revision: 5, cloudflare_token: null, provider: { protocol: "auto" } }));
   });
   it("omits an untouched DCR policy on edit and explains explicit revocation", async () => {
     const profile = connectionFixture({ provider: {kind:"cloudflare_quick"}, oauth_dynamic_registration_enabled: true });

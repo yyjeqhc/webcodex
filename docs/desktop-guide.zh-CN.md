@@ -102,6 +102,8 @@ ChatGPT 在不同工作目录之间切换时，不需要先停止 Runtime 或 Op
 
 一个 Server 只允许一个活动的 Cloudflare 连接。切换时先停止正在使用的连接，并在编辑配置时明确选择哪个随服务启动。
 
+使用 Cloudflare Named 时，**隧道传输协议**默认设为**自动**，由 cloudflared 选择。UDP 不稳定时可以尝试 **HTTP/2**，需要固定使用 QUIC 时选择 **QUIC**。修改在隧道下次启动时生效。Quick 始终使用 HTTP/2。
+
 | 遇到的情况 | 如何继续 |
 | --- | --- |
 | 所有者或 Runner 不可用 | 打开 Runtime 设置，检查本机 Server 和同一用户的 Runner。若提示缺少 `cloudflared`，点击**连接 Gemini**可自动下载校验版本，离线环境也可手动安装 2025.4.0 或更高版本后再启动连接。 |

@@ -1,4 +1,5 @@
-export type TunnelProvider = { kind: "openai" } | { kind: "cloudflare_named"; public_origin: string; tunnel_id: string } | { kind: "cloudflare_quick" };
+export type CloudflareProtocol = "auto" | "http2" | "quic";
+export type TunnelProvider = { kind: "openai" } | { kind: "cloudflare_named"; public_origin: string; tunnel_id: string; protocol?: CloudflareProtocol } | { kind: "cloudflare_quick" };
 export interface CloudflareConnectionStatus {
   profile_id: string; configuration_id: string; server_instance_id: string; process_generation: number;
   lifecycle: "stopped" | "starting" | "running" | "disconnected" | "error";

@@ -522,6 +522,7 @@ async fn probe_requires_exact_server_profile_generation_and_nonce_and_bounds_bod
 async fn embedded_quick_forwarding_waits_for_resolution_without_extending_other_modes() {
     let named = TunnelProvider::CloudflareNamed {
         public_origin: "https://named.example".into(),
+        protocol: webcodex_environment::CloudflareProtocol::Auto,
         tunnel_id: "fixture".into(),
     };
     for (provider, host_mode, expected, elapsed) in [

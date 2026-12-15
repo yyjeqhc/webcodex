@@ -136,6 +136,8 @@ For a **long-term connection**, choose **Use a fixed address**. You can reuse a 
 
 One Cloudflare connection can be active per Server. When switching, stop the active connection and explicitly select which one starts automatically in its editor.
 
+For Cloudflare Named, leave **Tunnel protocol** on **Automatic** to let cloudflared choose. Try **HTTP/2** when UDP is unreliable, or choose **QUIC** to require QUIC. The choice applies on the next tunnel launch. Quick always uses HTTP/2.
+
 | What you see | How to continue |
 | --- | --- |
 | Owner or Runner unavailable | Open Runtime settings and check the local Server and its owner’s Runner. If `cloudflared` is missing, click **Connect Gemini** to download a verified binary automatically, or install version 2025.4.0 or later manually and start the connection again. |

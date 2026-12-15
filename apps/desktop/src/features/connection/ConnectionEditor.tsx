@@ -3,7 +3,7 @@ import { Alert, Button, Checkbox, Select, PasswordInput, TextInput } from "@mant
 import { desktopApi } from "../../lib/desktop-api";
 import type { DesktopError, DesktopState } from "../../models/topology";
 import { DesktopErrorAlert } from "../../components/DesktopErrorAlert";
-import type { TunnelConnection, TunnelHostMode, TunnelProfileRequest, TunnelProvider } from "../../models/connections-tools";
+import type { CloudflareProtocol, TunnelConnection, TunnelHostMode, TunnelProfileRequest, TunnelProvider } from "../../models/connections-tools";
 import { normalizeDesktopError } from "../../i18n/presentation";
 import { useProduct } from "../../i18n/product";
 import { useLocale } from "../../i18n/locale";
@@ -31,6 +31,9 @@ export function ConnectionEditor({ ingressPort, profile, geminiNamed = false, ch
   const [apiKey, setApiKey] = useState("");
   const [providerKind, setProviderKind] = useState<TunnelProvider["kind"]>(profile?.provider?.kind ?? (geminiNamed ? "cloudflare_named" : "openai"));
   const [publicOrigin, setPublicOrigin] = useState(profile?.provider?.kind === "cloudflare_named" ? profile.provider.public_origin : "");
+  const [protocol, setProtocol] = useState<CloudflareProtocol>(
+    profile?.provider?.kind === "cloudflare_named" ? profile.provider.protocol ?? "auto" : "auto",
+  );
   const [cloudflareToken, setCloudflareToken] = useState("");
   const cloudflare = providerKind !== "openai";
   const named = providerKind === "cloudflare_named";
@@ -64,7 +67,7 @@ export function ConnectionEditor({ ingressPort, profile, geminiNamed = false, ch
     if (cloudflare) {
       if (environmentId) request.expected_target = {environment_id: environmentId, configuration_id: profile?.configuration_id ?? null};
       if (!profile || dcr !== savedDcr) request.oauth_dynamic_registration_enabled = dcr;
-      request.provider = named ? {kind:"cloudflare_named",public_origin:publicOrigin.trim().replace(/\/$/, ""),tunnel_id:tunnelId.trim()} : {kind:"cloudflare_quick"};
+      request.provider = named ? {kind:"cloudflare_named",public_origin:publicOrigin.trim().replace(/\/$/, ""),tunnel_id:tunnelId.trim(),protocol} : {kind:"cloudflare_quick"};
       request.cloudflare_token = named ? cloudflareToken || null : null;
       request.api_key = null;
     }
@@ -107,6 +110,18 @@ export function ConnectionEditor({ ingressPort, profile, geminiNamed = false, ch
       {(!cloudflare || named) && <TextInput className="field-group" id="connection-profile-tunnel-id" label="Tunnel ID" aria-label="Tunnel ID" name="tunnel_id" value={tunnelId} onChange={event => setTunnelId(event.currentTarget.value)} required maxLength={256} pattern="(?:[A-Za-z0-9_]|-)+" spellCheck={false} autoCapitalize="none" autoFocus={simpleChatgpt} disabled={busy || identityLocked} description={identityLocked ? c("tunnelIdentityLocked") : undefined} />}
       {!cloudflare && <PasswordInput className="field-group" id="connection-profile-api-key" label="API key" aria-label="API key" name="api_key" value={apiKey} onChange={event => setApiKey(event.currentTarget.value)} required={!profile?.credential_present} maxLength={8192} autoComplete="new-password" spellCheck={false} disabled={busy} description={profile?.credential_present ? p("savedKey") : undefined} />}
       {named && <><TextInput label={c("publicOrigin")} aria-label={c("publicOrigin")} type="url" maxLength={2048} required value={publicOrigin} onChange={event => setPublicOrigin(event.currentTarget.value)} placeholder="https://mcp.example.com" disabled={busy} /><PasswordInput label={c("cloudflareToken")} aria-label={c("cloudflareToken")} value={cloudflareToken} onChange={event => setCloudflareToken(event.currentTarget.value)} required={!profile?.credential_present} maxLength={8192} autoComplete="new-password" disabled={busy} description={profile?.credential_present ? p("savedKey") : undefined} /></>}
+      {named && persistentLocal && <Select
+        label={c("tunnelProtocol")}
+        aria-label={c("tunnelProtocol")}
+        description={c("tunnelProtocolHelp")}
+        value={protocol}
+        allowDeselect={false}
+        disabled={busy}
+        data={[{ value: "auto", label: c("protocolAuto") }, { value: "http2", label: "HTTP/2" }, { value: "quic", label: "QUIC" }]}
+        onChange={value => {
+          if (value === "auto" || value === "http2" || value === "quic") setProtocol(value);
+        }}
+      />}
       {cloudflare && <Checkbox label={c("dcrLabel")} description={savedDcr && !dcr ? c("dcrDisable") : c("dcrHelp")} checked={dcr} onChange={event => setDcr(event.currentTarget.checked)} disabled={busy} />}
       {providerKind === "cloudflare_quick" && <p className="workspace-notice">{c("quickReauthorize")}</p>}
       {!simpleChatgpt && (cloudflare || !persistentLocal || hostMode === "embedded") && <Checkbox className="profile-checkbox" id="connection-profile-autostart" label={hostMode === "embedded" ? c("serverAutostart") : c("autostart")} checked={autostart} onChange={event => setAutostart(event.currentTarget.checked)} disabled={busy} />}

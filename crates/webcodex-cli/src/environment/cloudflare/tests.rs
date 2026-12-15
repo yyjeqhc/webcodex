@@ -30,6 +30,49 @@ fn profile() -> CloudflareTunnelRuntimeProfile {
 }
 
 #[test]
+fn cloudflare_protocol_is_closed_and_named_only() {
+    for (arg, expected) in [
+        ("auto", CloudflareProtocol::Auto),
+        ("http2", CloudflareProtocol::Http2),
+        ("quic", CloudflareProtocol::Quic),
+    ] {
+        assert_eq!(
+            input(&[
+                "configure-tunnel",
+                "named",
+                "--protocol",
+                arg,
+                "--expected-revision",
+                "4"
+            ])
+            .unwrap()
+            .protocol,
+            Some(expected)
+        );
+    }
+    for provider in ["cloudflare_quick", "openai"] {
+        assert!(input(&[
+            "configure-tunnel",
+            "--provider",
+            provider,
+            "--protocol",
+            "http2"
+        ])
+        .is_err());
+    }
+    assert!(input(&["cloudflare-start", "named", "--protocol", "quic"]).is_err());
+    assert!(input(&["configure-tunnel", "--protocol", "http3"]).is_err());
+    assert!(input(&[
+        "configure-tunnel",
+        "--protocol",
+        "auto",
+        "--protocol",
+        "quic"
+    ])
+    .is_err());
+}
+
+#[test]
 fn cloudflare_configuration_is_explicit_and_credential_inputs_are_files() {
     let named = input(&[
         "configure-tunnel",

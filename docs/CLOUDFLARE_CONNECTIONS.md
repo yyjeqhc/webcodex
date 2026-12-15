@@ -38,6 +38,21 @@ profile edits require the displayed `--expected-revision N`; omitting credential
 retains only that exact profile's existing token. Provider/host transfer cannot
 silently take over a running owner.
 
+For Named tunnels, **Tunnel protocol** controls how cloudflared connects to
+Cloudflare. **Automatic** leaves the choice to cloudflared. Try **HTTP/2** if
+UDP is unreliable, or select **QUIC** to require it. Quick stays on HTTP/2.
+
+To change a saved Named profile, replace N with its current revision.
+
+```sh
+webcodex environment configure-tunnel personal --expected-revision N --protocol http2 --json
+```
+
+Use `--protocol quic` to require QUIC or `--protocol auto` to restore Automatic.
+Omitting the option keeps the saved choice. New profiles and older records
+without a choice default to Automatic. The change takes effect on the next
+tunnel launch. Follow any apply or restart instructions shown after saving.
+
 Start or explicitly restart the Server when configuration reports that action,
 then observe and start the selected embedded profile:
 

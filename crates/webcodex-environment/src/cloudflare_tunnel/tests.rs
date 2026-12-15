@@ -32,6 +32,7 @@ fn named(origin: &str, id: &str) -> TunnelProvider {
     TunnelProvider::CloudflareNamed {
         public_origin: origin.into(),
         tunnel_id: id.into(),
+        protocol: CloudflareProtocol::Auto,
     }
 }
 fn bind(store: &EnvironmentStore, record: &TunnelRecord, token: Option<&str>) -> Option<PathBuf> {
@@ -92,6 +93,18 @@ fn fresh_user_ingress_persists_one_private_port_without_a_public_profile() {
             .count(),
         1
     );
+}
+
+#[test]
+fn named_protocol_defaults_without_rewriting_legacy_bindings_and_rejects_unknown_values() {
+    let mut legacy = serde_json::json!({
+        "kind":"cloudflare_named", "public_origin":"https://mcp.example.com", "tunnel_id":"named"
+    });
+    let provider: TunnelProvider = serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(provider, named("https://mcp.example.com", "named"));
+    assert_eq!(serde_json::to_value(provider).unwrap(), legacy);
+    legacy["protocol"] = serde_json::json!("http3");
+    assert!(serde_json::from_value::<TunnelProvider>(legacy).is_err());
 }
 
 #[test]
@@ -282,6 +295,9 @@ fn runtime_materialization_binds_owner_actual_local_targets_revision_and_protect
         .unwrap();
     let mut named = record("named", named("https://mcp.example.com", "id-one"), true);
     named.oauth_dynamic_registration_enabled = true;
+    if let TunnelProvider::CloudflareNamed { protocol, .. } = &mut named.provider {
+        *protocol = CloudflareProtocol::Http2;
+    }
     let mut quick = record("quick", TunnelProvider::CloudflareQuick, false);
     quick.host_mode = TunnelHostMode::Standalone;
     let token_path = bind(&store, &named, Some("private-named-token")).unwrap();
@@ -300,6 +316,19 @@ fn runtime_materialization_binds_owner_actual_local_targets_revision_and_protect
     let selected = load_cloudflare_server_materializations(&store.root().join("server")).unwrap();
     assert_eq!(selected.len(), 2);
     assert!(selected[0].oauth_dynamic_registration_enabled);
+    assert!(matches!(
+        selected[0].provider,
+        TunnelProvider::CloudflareNamed {
+            protocol: CloudflareProtocol::Http2,
+            ..
+        }
+    ));
+    assert_eq!(
+        load_cloudflare_tunnel_materialization(&paths[0])
+            .unwrap()
+            .provider,
+        selected[0].provider
+    );
     assert!(!selected[1].oauth_dynamic_registration_enabled);
     assert_eq!(selected[0].runner_client_id.as_deref(), Some("client-one"));
     assert_eq!(selected[1].host_mode, TunnelHostMode::Standalone);
@@ -313,6 +342,7 @@ fn runtime_materialization_binds_owner_actual_local_targets_revision_and_protect
     assert!(!standalone.autostart);
     assert!(standalone.token_file.is_none());
     let snapshot = serde_json::to_string(&tunnel_profile_snapshots(&store).unwrap()).unwrap();
+    assert!(snapshot.contains(r#""protocol":"http2""#));
     assert!(!snapshot.contains("private-bootstrap"));
     assert!(!snapshot.contains("private-named-token"));
 }
@@ -373,6 +403,18 @@ fn name_edits_preserve_applied_runtime_revision_and_origin_or_token_edits_advanc
     let (retained, changed) =
         updated_record(Some(&enabled), &request, enabled.name.clone(), false).unwrap();
     assert!(!changed && retained.oauth_dynamic_registration_enabled);
+    if let TunnelProvider::CloudflareNamed { protocol, .. } = &mut request.provider {
+        *protocol = CloudflareProtocol::Quic;
+    }
+    let (edited, changed) =
+        updated_record(Some(&saved), &request, saved.name.clone(), false).unwrap();
+    assert!(changed);
+    assert_eq!((edited.revision, edited.runtime_revision), (4, 3));
+    assert!(same_provider_identity(&saved.provider, &edited.provider));
+    assert_eq!(
+        edited.effective_configuration_id(),
+        saved.effective_configuration_id()
+    );
     request.provider = named("https://new.example.com", "id-one");
     let (changed, runtime_changed) =
         updated_record(Some(&saved), &request, saved.name.clone(), false).unwrap();

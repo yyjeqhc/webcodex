@@ -8,7 +8,15 @@ const CONTROL_ACTION_REJECTED: &str = "The owning Server rejected the Cloudflare
 const INGRESS_RESTART_REQUIRED: &str = "The owning Server has not applied its Cloudflare ingress configuration; restart that Server, then refresh its profile status and retry";
 
 pub(super) fn validate_input(input: &Input) -> Result<(), String> {
+    if input.protocol.is_some()
+        && input
+            .tunnel_provider
+            .is_some_and(|kind| kind != ServerTunnelProvider::CloudflareNamed)
+    {
+        return Err("--protocol requires a Cloudflare Named Tunnel".into());
+    }
     if (input.tunnel_provider.is_some()
+        || input.protocol.is_some()
         || input.public_origin.is_some()
         || input.tunnel_id.is_some()
         || input.name.is_some()
@@ -99,6 +107,9 @@ pub(super) fn selected_provider(
             _ => ServerTunnelProvider::Openai,
         }
     });
+    if input.protocol.is_some() && provider != ServerTunnelProvider::CloudflareNamed {
+        return Err("--protocol requires a Cloudflare Named Tunnel".into());
+    }
     if provider == ServerTunnelProvider::Openai
         && (input.token_file.is_some()
             || input.public_origin.is_some()
@@ -155,15 +166,22 @@ pub(super) async fn configure(
         .map(|path| read_named_credentials(&absolute(path)?))
         .transpose()?;
     let kind = selected_provider(store, input)?;
-    let (saved_origin, saved_identity) = match saved.map(|profile| &profile.provider) {
-        Some(TunnelProvider::CloudflareNamed {
-            public_origin,
-            tunnel_id,
-        }) => (Some(public_origin.as_str()), Some(tunnel_id.as_str())),
-        _ => (None, None),
-    };
+    let (saved_origin, saved_identity, saved_protocol) =
+        match saved.map(|profile| &profile.provider) {
+            Some(TunnelProvider::CloudflareNamed {
+                public_origin,
+                tunnel_id,
+                protocol,
+            }) => (
+                Some(public_origin.as_str()),
+                Some(tunnel_id.as_str()),
+                *protocol,
+            ),
+            _ => (None, None, CloudflareProtocol::Auto),
+        };
     let provider = match kind {
         ServerTunnelProvider::CloudflareNamed => TunnelProvider::CloudflareNamed {
+            protocol: input.protocol.unwrap_or(saved_protocol),
             public_origin: one_value(
                 input.public_origin.as_deref(),
                 credentials

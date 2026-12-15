@@ -12,15 +12,16 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
 use super::helpers::{shell_escape_simple, validate_project_relative_path};
+use super::shell::ProjectCommandOutput;
 use super::tool_result::ToolResult;
 use super::ToolRuntime;
+use crate::runner_protocol::ShellCommandExecutionState;
 
 const DEFAULT_MAX_FINDINGS: usize = 50;
 const MAX_MAX_FINDINGS: usize = 200;
 const LARGE_UNTRACKED_BYTES: u64 = 5 * 1024 * 1024; // 5 MiB
 const HYGIENE_SCRIPT_TIMEOUT_SECS: u64 = 30;
 const HYGIENE_MAX_SCRIPT_ENTRIES: usize = 500;
-const HYGIENE_DIAGNOSTIC_SENTINEL: &str = "@@WEBCODEX_HYGIENE_STATUS@@";
 const HYGIENE_MAX_SIZE_PROBE_COMMAND_LEN: usize = 7_000;
 
 /// Kind of hygiene risk identified for a path or the worktree.
@@ -372,14 +373,19 @@ fn suggested_hygiene_actions(findings: &[HygieneFinding]) -> Vec<Value> {
     actions
 }
 
-/// Build the structured hygiene summary JSON from the resolved inputs.
-pub(crate) fn build_hygiene_summary(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Coverage {
+    NonGit,
+    Complete,
+    Incomplete,
+}
+
+fn build_hygiene_summary(
     project: &str,
     resolved_project: Option<&str>,
-    git_available: bool,
+    coverage: Coverage,
     findings: &[HygieneFinding],
     truncated: bool,
-    warnings: &[String],
 ) -> Value {
     let mut critical = 0u64;
     let mut high = 0u64;
@@ -412,7 +418,11 @@ pub(crate) fn build_hygiene_summary(
         }
     }
 
-    let clean = git_available.then_some(findings.is_empty());
+    let clean = match coverage {
+        Coverage::NonGit => None,
+        Coverage::Incomplete if findings.is_empty() => None,
+        _ => Some(findings.is_empty()),
+    };
 
     let findings_json: Vec<Value> = findings
         .iter()
@@ -429,7 +439,7 @@ pub(crate) fn build_hygiene_summary(
         .collect();
 
     let suggested_next_actions = suggested_hygiene_actions(findings);
-    let verdict = hygiene_verdict(git_available, findings, truncated, &suggested_next_actions);
+    let verdict = hygiene_verdict(coverage, findings, truncated, &suggested_next_actions);
     let counts = [
         ("findings", findings.len() as u64),
         ("critical", critical),
@@ -453,7 +463,7 @@ pub(crate) fn build_hygiene_summary(
     let mut summary = json!({
         "project": project,
         "resolved_project": resolved_project,
-        "git_available": git_available,
+        "git_available": coverage != Coverage::NonGit,
         "clean": clean,
         "verdict": verdict,
     });
@@ -463,17 +473,17 @@ pub(crate) fn build_hygiene_summary(
     if !findings_json.is_empty() {
         summary["findings"] = Value::Array(findings_json);
     }
-    if truncated {
+    if truncated || coverage == Coverage::Incomplete {
         summary["truncated"] = Value::Bool(true);
     }
-    if !warnings.is_empty() {
-        summary["warnings"] = json!(warnings);
+    if coverage == Coverage::NonGit {
+        summary["warnings"] = json!(["non_git_project"]);
     }
     summary
 }
 
 fn hygiene_verdict(
-    git_available: bool,
+    coverage: Coverage,
     findings: &[HygieneFinding],
     truncated: bool,
     suggested_next_actions: &[Value],
@@ -486,7 +496,14 @@ fn hygiene_verdict(
         .map(ToString::to_string)
         .collect::<Vec<_>>();
 
-    if !git_available {
+    if coverage == Coverage::Incomplete {
+        push_unique_reason(&mut warning_reasons, "inspection_incomplete");
+        push_unique_action(
+            &mut actions,
+            "review remaining Git status and tracked paths before closeout",
+        );
+    }
+    if coverage == Coverage::NonGit {
         push_unique_reason(&mut warning_reasons, "git_unavailable");
         push_unique_action(
             &mut actions,
@@ -549,15 +566,13 @@ fn push_unique_action(actions: &mut Vec<String>, action: &str) {
 // Fixed read-only diagnostic commands
 // =========================================================================
 
-pub(crate) fn hygiene_diagnostic_command() -> String {
-    format!(
-        "git status --porcelain=v1 2>/dev/null; \
-         status=$?; \
-         printf '\\n{sentinel}%s\\n' \"$status\"; \
-         if [ \"$status\" -eq 0 ]; then git ls-files 2>/dev/null; fi; \
-         exit 0",
-        sentinel = HYGIENE_DIAGNOSTIC_SENTINEL,
-    )
+// Keep status and inventory on separate bounded captures. File names cannot
+// displace or impersonate the Runner's structured exit status.
+pub(crate) const HYGIENE_STATUS: &str = "LC_ALL=C git status --porcelain=v1";
+const HYGIENE_TRACKED: &str = "git ls-files";
+
+fn completed(output: &ProjectCommandOutput) -> bool {
+    output.execution_state == ShellCommandExecutionState::Completed && output.error.is_none()
 }
 
 fn decode_hygiene_porcelain_path(path: &str) -> String {
@@ -579,72 +594,79 @@ fn hygiene_path_is_metadata_safe(path: &str) -> bool {
         && !trimmed.split('/').any(|part| part.is_empty())
 }
 
-fn parse_hygiene_diagnostic_stdout(stdout: &str) -> (bool, Vec<Value>) {
-    let Some((status_stdout, rest)) = stdout.split_once(HYGIENE_DIAGNOSTIC_SENTINEL) else {
-        return (false, Vec::new());
-    };
-    let mut rest_lines = rest.lines();
-    let git_available = rest_lines
-        .next()
-        .and_then(|line| line.trim().parse::<i32>().ok())
-        == Some(0);
-    if !git_available {
-        return (false, Vec::new());
-    }
+// Runner retains a tail, whose first line may begin inside a filename.
+fn captured_lines(output: &ProjectCommandOutput) -> impl Iterator<Item = &str> {
+    output
+        .stdout
+        .lines()
+        .skip(usize::from(output.stdout_truncated))
+}
 
+struct HygieneEntry {
+    path: String,
+    tracked: bool,
+    changed: bool,
+}
+
+fn parse_hygiene_entries(
+    status: &ProjectCommandOutput,
+    inventory: Option<&ProjectCommandOutput>,
+) -> (Vec<HygieneEntry>, Coverage) {
+    let mut incomplete = status.stdout_truncated;
     let mut entries = Vec::new();
-    let mut seen_paths: HashSet<String> = HashSet::new();
-    for line in status_stdout.lines() {
-        if entries.len() >= HYGIENE_MAX_SCRIPT_ENTRIES {
+    let mut seen_paths = HashSet::new();
+    for line in captured_lines(status) {
+        if entries.len() == HYGIENE_MAX_SCRIPT_ENTRIES {
+            incomplete = true;
             break;
         }
-        if line.len() < 4 {
+        let [x, y, b' ', _, ..] = line.as_bytes() else {
+            incomplete = true;
             continue;
-        }
-        let x = &line[0..1];
-        let y = &line[1..2];
-        let path_part = line[3..]
-            .split_once(" -> ")
-            .map(|(_, dst)| dst)
-            .unwrap_or(&line[3..]);
-        let path = decode_hygiene_porcelain_path(path_part);
-        if path.is_empty() {
-            continue;
-        }
-        let tracked_status = if x == "?" && y == "?" {
-            "untracked"
-        } else {
-            "tracked"
         };
-        entries.push(json!({
-            "path": path,
-            "x": x,
-            "y": y,
-            "tracked_status": tracked_status,
-            "size_bytes": null,
-        }));
-        seen_paths.insert(path);
-    }
-
-    for line in rest_lines {
-        if entries.len() >= HYGIENE_MAX_SCRIPT_ENTRIES.saturating_mul(2) {
-            break;
-        }
-        let path = line.trim();
-        if path.is_empty() || seen_paths.contains(path) {
+        let path_part = &line[3..];
+        let path = decode_hygiene_porcelain_path(
+            path_part
+                .split_once(" -> ")
+                .map_or(path_part, |(_, dst)| dst),
+        );
+        if path.is_empty() {
+            incomplete = true;
             continue;
         }
-        entries.push(json!({
-            "path": path,
-            "x": " ",
-            "y": " ",
-            "tracked_status": "tracked",
-            "size_bytes": null,
-        }));
-        seen_paths.insert(path.to_string());
+        seen_paths.insert(path.clone());
+        entries.push(HygieneEntry {
+            path,
+            tracked: (*x, *y) != (b'?', b'?'),
+            changed: true,
+        });
     }
-
-    (true, entries)
+    if let Some(output) = inventory {
+        incomplete |= output.stdout_truncated;
+        for line in captured_lines(output) {
+            let path = decode_hygiene_porcelain_path(line);
+            if path.is_empty() || !seen_paths.insert(path.clone()) {
+                continue;
+            }
+            if entries.len() == HYGIENE_MAX_SCRIPT_ENTRIES {
+                incomplete = true;
+                break;
+            }
+            entries.push(HygieneEntry {
+                path,
+                tracked: true,
+                changed: false,
+            });
+        }
+    }
+    (
+        entries,
+        if incomplete {
+            Coverage::Incomplete
+        } else {
+            Coverage::Complete
+        },
+    )
 }
 
 fn hygiene_size_probe_command(paths: &[String]) -> String {
@@ -662,9 +684,9 @@ fn hygiene_size_probe_command(paths: &[String]) -> String {
     command
 }
 
-fn parse_hygiene_size_probe_stdout(stdout: &str) -> HashMap<String, u64> {
+fn parse_hygiene_size_probe_stdout(output: &ProjectCommandOutput) -> HashMap<String, u64> {
     let mut sizes = HashMap::new();
-    for line in stdout.lines() {
+    for line in captured_lines(output) {
         let Some((size, path)) = line.split_once('\t') else {
             continue;
         };
@@ -678,17 +700,15 @@ fn parse_hygiene_size_probe_stdout(stdout: &str) -> HashMap<String, u64> {
     sizes
 }
 
-fn hygiene_size_probe_batches(entries: &[Value]) -> Vec<Vec<String>> {
+fn hygiene_size_probe_batches(entries: &[HygieneEntry]) -> Vec<Vec<String>> {
     let mut batches: Vec<Vec<String>> = Vec::new();
     let mut current: Vec<String> = Vec::new();
     let mut current_len = 0usize;
-    for entry in entries.iter().take(HYGIENE_MAX_SCRIPT_ENTRIES) {
-        if entry.get("tracked_status").and_then(Value::as_str) != Some("untracked") {
+    for entry in entries {
+        if entry.tracked {
             continue;
         }
-        let Some(path) = entry.get("path").and_then(Value::as_str) else {
-            continue;
-        };
+        let path = entry.path.as_str();
         if !hygiene_path_is_metadata_safe(path) {
             continue;
         }
@@ -735,134 +755,122 @@ impl ToolRuntime {
         };
         let resolved_project = resolved.resolved_id.clone();
 
-        // Run fixed read-only git diagnostics. The command always exits 0 and
-        // carries the git status code in-band so non-git projects degrade to a
-        // structured hygiene response.
-        let command = hygiene_diagnostic_command();
-        let output = match self
-            .run_project_internal_posix_script_capture(
-                &project,
-                command,
+        let capture = |script| {
+            self.run_resolved_project_command_capture(
+                &resolved.config,
+                script,
                 HYGIENE_SCRIPT_TIMEOUT_SECS,
                 None,
+                true,
             )
-            .await
-        {
-            Ok(output) => output,
+        };
+        let status = match capture(HYGIENE_STATUS.to_owned()).await {
+            Ok(output) if completed(&output) && output.exit_code == Some(0) => output,
+            Ok(output)
+                if completed(&output)
+                    && output.exit_code == Some(128)
+                    && !output.stderr_truncated
+                    && output.stderr.contains("not a git repository") =>
+            {
+                return ToolResult::ok(build_hygiene_summary(
+                    &project,
+                    Some(&resolved_project),
+                    Coverage::NonGit,
+                    &[],
+                    false,
+                ));
+            }
+            Ok(_) => return ToolResult::err("Git status could not be verified"),
             Err(e) => return ToolResult::err(e),
         };
-
-        let (git_available, entries) = parse_hygiene_diagnostic_stdout(&output.stdout);
-        let size_bytes_by_path = if git_available {
-            let mut sizes = HashMap::new();
-            for batch in hygiene_size_probe_batches(&entries) {
-                let command = hygiene_size_probe_command(&batch);
-                if let Ok(output) = self
-                    .run_project_internal_posix_script_capture(
-                        &project,
-                        command,
-                        HYGIENE_SCRIPT_TIMEOUT_SECS,
-                        None,
-                    )
-                    .await
-                {
-                    sizes.extend(parse_hygiene_size_probe_stdout(&output.stdout));
-                }
-            }
-            sizes
+        let inventory = if include_tracked {
+            capture(HYGIENE_TRACKED.to_owned())
+                .await
+                .ok()
+                .filter(|output| completed(output) && output.exit_code == Some(0))
         } else {
-            HashMap::new()
+            None
         };
-
-        // Build findings from the entries.
-        let mut findings: Vec<HygieneFinding> = Vec::new();
-        let mut has_tracked_changes = false;
-
-        for entry in entries.iter().take(HYGIENE_MAX_SCRIPT_ENTRIES) {
-            let path = entry.get("path").and_then(Value::as_str).unwrap_or("");
-            let tracked_status = entry
-                .get("tracked_status")
-                .and_then(Value::as_str)
-                .unwrap_or("untracked");
-            let size_bytes = entry
-                .get("size_bytes")
-                .and_then(Value::as_u64)
-                .or_else(|| size_bytes_by_path.get(path).copied());
-            let x = entry.get("x").and_then(Value::as_str).unwrap_or(" ");
-            let y = entry.get("y").and_then(Value::as_str).unwrap_or(" ");
-
-            if path.is_empty() {
-                continue;
-            }
-
-            // Only entries from `git status` with non-space codes are actual
-            // tracked changes (modified/staged/deleted/renamed). Clean tracked
-            // files from `git ls-files` have space codes and do NOT count.
-            if tracked_status == "tracked" && (x != " " || y != " ") {
-                has_tracked_changes = true;
-            }
-
-            if tracked_status == "untracked" {
-                if let Some(kind) =
-                    classify_hygiene_path(path, tracked_status, size_bytes, LARGE_UNTRACKED_BYTES)
-                {
-                    let severity = severity_for_hygiene_kind(kind, tracked_status);
-                    findings.push(HygieneFinding {
-                        path: path.to_string(),
-                        kind,
-                        severity,
-                        tracked_status: tracked_status.to_string(),
-                        reason: hygiene_reason(kind, path),
-                        recommendation: hygiene_recommendation(kind),
-                    });
+        let (entries, mut coverage) = parse_hygiene_entries(&status, inventory.as_ref());
+        if include_tracked && inventory.is_none() {
+            coverage = Coverage::Incomplete;
+        }
+        let mut size_bytes_by_path = HashMap::new();
+        for batch in hygiene_size_probe_batches(&entries) {
+            match capture(hygiene_size_probe_command(&batch)).await {
+                Ok(output) if completed(&output) && output.exit_code == Some(0) => {
+                    if output.stdout_truncated {
+                        coverage = Coverage::Incomplete;
+                    }
+                    size_bytes_by_path.extend(parse_hygiene_size_probe_stdout(&output));
                 }
-            } else if include_tracked && is_strong_tracked_secret_path(path) {
-                // Tracked source names are weak evidence. Escalate only exact
-                // secret files/directories or secret-named data/config files.
-                // Never read contents.
-                let kind = HygieneKind::SecretLikePath;
-                let severity = severity_for_hygiene_kind(kind, tracked_status);
-                findings.push(HygieneFinding {
-                    path: path.to_string(),
-                    kind,
-                    severity,
-                    tracked_status: tracked_status.to_string(),
-                    reason: hygiene_reason(kind, path),
-                    recommendation: hygiene_recommendation(kind),
-                });
+                _ => coverage = Coverage::Incomplete,
             }
         }
 
-        // Add a single dirty_worktree summary finding if there are tracked
-        // changes (modified/staged/deleted/renamed).
-        if has_tracked_changes {
+        // Build findings from the entries.
+        let mut findings: Vec<HygieneFinding> = Vec::new();
+        for entry in &entries {
+            let path = entry.path.as_str();
+            let (kind, tracked_status) = if entry.tracked {
+                if !include_tracked || !is_strong_tracked_secret_path(path) {
+                    continue;
+                }
+                (HygieneKind::SecretLikePath, "tracked")
+            } else {
+                let Some(kind) = classify_hygiene_path(
+                    path,
+                    "untracked",
+                    size_bytes_by_path.get(path).copied(),
+                    LARGE_UNTRACKED_BYTES,
+                ) else {
+                    continue;
+                };
+                (kind, "untracked")
+            };
+            findings.push(HygieneFinding {
+                path: path.to_string(),
+                kind,
+                severity: severity_for_hygiene_kind(kind, tracked_status),
+                tracked_status: tracked_status.to_string(),
+                reason: hygiene_reason(kind, path),
+                recommendation: hygiene_recommendation(kind),
+            });
+        }
+
+        // Ordinary untracked files also prove a dirty worktree, even if none
+        // of their names or sizes warrant an individual hygiene finding.
+        let tracked_changes = entries.iter().any(|entry| entry.tracked && entry.changed);
+        if tracked_changes || (findings.is_empty() && entries.iter().any(|entry| !entry.tracked)) {
+            let kind = HygieneKind::DirtyWorktree;
+            let tracked_status = if tracked_changes {
+                "tracked"
+            } else {
+                "untracked"
+            };
             findings.push(HygieneFinding {
                 path: "(worktree)".to_string(),
-                kind: HygieneKind::DirtyWorktree,
-                severity: severity_for_hygiene_kind(HygieneKind::DirtyWorktree, "tracked"),
-                tracked_status: "tracked".to_string(),
-                reason: hygiene_reason(HygieneKind::DirtyWorktree, ""),
-                recommendation: hygiene_recommendation(HygieneKind::DirtyWorktree),
+                kind,
+                severity: severity_for_hygiene_kind(kind, tracked_status),
+                tracked_status: tracked_status.to_string(),
+                reason: if tracked_changes {
+                    hygiene_reason(kind, "")
+                } else {
+                    "git worktree has untracked files".into()
+                },
+                recommendation: hygiene_recommendation(kind),
             });
         }
 
         // Bound the findings.
         let (findings, truncated) = bound_hygiene_findings(findings, max_findings);
 
-        // Build warnings.
-        let warnings: Vec<String> = if git_available {
-            Vec::new()
-        } else {
-            vec!["non_git_project".to_string()]
-        };
-
         let summary = build_hygiene_summary(
             &project,
             Some(&resolved_project),
-            git_available,
+            coverage,
             &findings,
             truncated,
-            &warnings,
         );
 
         ToolResult::ok(summary)
@@ -1055,10 +1063,9 @@ mod tests {
         let summary = build_hygiene_summary(
             "agent:oe:demo",
             Some("agent:oe:demo"),
-            true,
+            Coverage::Complete,
             &[],
             false,
-            &[],
         );
         assert_eq!(summary["git_available"], true);
         assert_eq!(summary["clean"], true);
@@ -1087,10 +1094,9 @@ mod tests {
         let summary = build_hygiene_summary(
             "agent:oe:demo",
             Some("agent:oe:demo"),
-            false,
+            Coverage::NonGit,
             &[],
             false,
-            &["non_git_project".to_string()],
         );
         assert_eq!(summary["git_available"], false);
         assert!(summary["clean"].is_null());
@@ -1126,10 +1132,9 @@ mod tests {
         let summary = build_hygiene_summary(
             "agent:oe:demo",
             Some("agent:oe:demo"),
-            true,
+            Coverage::Complete,
             &findings,
             false,
-            &[],
         );
         assert_eq!(summary["clean"], false);
         assert_eq!(summary["counts"]["findings"], 2);

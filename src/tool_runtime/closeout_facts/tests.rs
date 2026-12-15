@@ -82,6 +82,7 @@ fn omitted_hygiene_is_not_a_failed_or_unrequested_assessment() {
         .advisories
         .contains(&"hygiene_not_checked"));
     facts.hygiene = Some(Observation::Failed);
+    assert!(!facts.hygiene_clean());
     let failed = evaluate_closeout(&facts, &[]);
     assert!(failed.advisories.contains(&"hygiene_observation_failed"));
     assert_eq!(failed.task_status, TaskStatus::Warn);
@@ -229,4 +230,18 @@ fn guidance_deduplicates_against_captured_initial_actions() {
     let initial = vec!["stop or await blocking active jobs".to_string()];
     let result = evaluate_closeout(&facts, &initial);
     assert_eq!(result.actions, initial);
+}
+
+#[test]
+fn incomplete_hygiene_without_findings_is_not_a_clean_closeout() {
+    let mut facts = clean_facts();
+    facts.hygiene = Some(Observation::Observed(HygieneFacts {
+        clean: None,
+        secret_like_paths: 0,
+        truncated: true,
+    }));
+    assert!(!facts.hygiene_clean());
+    assert!(evaluate_closeout(&facts, &[])
+        .advisories
+        .contains(&"workspace_hygiene_truncated"));
 }

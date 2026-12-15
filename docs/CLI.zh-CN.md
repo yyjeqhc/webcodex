@@ -155,6 +155,21 @@ detached-process 行为。
 | `webcodex server logs` | 读取 Server service journal |
 | `webcodex server uninstall` | stop/disable/remove 受管 socket/service pair |
 
+#### 离线清理状态审计摘要
+
+如果历史运行状态快照占用大量空间，请先停止本机 Server（包括套接字激活或自动重启），关闭数据库查看器。以数据库所有者身份运行对应版本的 Server 程序。确认现有数据库的绝对路径，所在目录应为私有且可写。Desktop 的**设置 → 配置与数据**中可以查看配置的数据库路径。
+
+```sh
+webcodex-server clean-status-audit "/absolute/path/webcodex.db"
+webcodex-server clean-status-audit "/absolute/path/webcodex.db" --apply
+```
+
+第一条命令预览匹配事件数和可减少的摘要字节数。确认后再执行第二条命令。每次运行都会重新扫描当前文件。只处理能识别出 WebCodex 旧版输出的成功 HTTP 状态查询，跳过无效 JSON、重复的 output 字段及超过 1 MiB 的摘要。只移除摘要顶层的 `output`，保留事件、关联、其他摘要字段、MCP 记录和失败记录。
+
+请为同目录完整备份和 SQLite 临时文件预留空间。修改记录前，工具会创建并校验 `webcodex-before-audit-*.db` 私有备份，其中含凭据，请按原库同等保护。不要使用未完成的 `.partial` 文件。每批最多提交 128 条事件。若中断，请保留首次校验通过的备份，重新预览后再继续。后续备份可能已包含先前批次的变更。
+
+SQLite 会复用释放的页。若要缩小文件，可在本次或后续的 `--apply` 命令末尾加上 `--vacuum`。存在空闲页时会重建数据库，可能需要大量额外空间。重建失败时，已提交的清理仍然生效。再次预览确认匹配数为零，再启动 Server 并核对审计历史。备份在移至其他私有存储或按需处置前仍占用空间。恢复备份会回退整个数据库，包括之后的更改。恢复前请保持 Server 停止，并另行保留当前数据库及其 WAL 相关文件。
+
 ## Controller（CLI 管理工具）
 
 webcodex controller 是 WSL/Linux/Unix 场景下的 CLI 管理工具，提供命令行和只读 TUI 概览入口，沿用 Server、Runner 和 OpenAI Tunnel 的现有运行契约。Server 可配置为本地托管或远程观察；Runner 仍在本机由 Controller 托管；OpenAI Tunnel 只适用于本地 Server。

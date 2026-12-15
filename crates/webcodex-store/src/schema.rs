@@ -988,7 +988,7 @@ impl Database {
 
 // These columns are present after normal v0.4.6 initialization. Entirely absent
 // domains can still be created; existing older tables must use that bridge first.
-fn validate_supported_domain_schemas(conn: &Connection) -> anyhow::Result<()> {
+pub(super) fn validate_supported_domain_schemas(conn: &Connection) -> anyhow::Result<()> {
     const REQUIRED_COLUMNS: &[(&str, &[&str])] = &[
         ("wc_agent_waits", &["mode", "goal_id"]),
         (

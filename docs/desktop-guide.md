@@ -35,6 +35,10 @@ credential, database, log or project files and cannot restore an Environment.
 Incomplete inventories cannot be exported. Full secret backup and restore require
 a separate design. See the [schema and validation report](implementation/configuration-inventory-backup-manifest.md).
 
+If old runtime status snapshots occupy substantial space, copy the local Server
+database path here and follow the [offline audit cleanup guide](CLI.md#offline-status-audit-cleanup).
+Stopping the Server is required even when Desktop is closed.
+
 ## Runner job capacity
 
 **Projects → Devices** shows each Runner's reported durable Job usage:

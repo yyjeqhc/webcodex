@@ -78,6 +78,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     match server_binary_action(args) {
+        ServerBinaryAction::CleanStatusAudit { database, mode } => {
+            let report = webcodex_store::clean_runtime_status_audit(&database, mode)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
+        }
         ServerBinaryAction::Run {
             stop_on_stdin_eof,
             env_file,

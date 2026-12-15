@@ -14,7 +14,7 @@ pub mod run_fence;
 pub mod wire;
 
 pub use error::Error;
-pub use health::{Health, HealthSnapshot};
+pub use health::{Health, HealthSnapshot, PollFailureKind, StartupPollFailure};
 use policy::{DeadlinePolicy, Limits};
 pub use proxy::ControlPlaneProxy;
 use reqwest::{

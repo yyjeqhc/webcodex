@@ -1,6 +1,6 @@
 use crate::{
     wire::{Command, Envelope},
-    Error, TunnelClient,
+    Error, PollFailureKind, TunnelClient,
 };
 use reqwest::{header::HeaderMap, Response};
 use std::time::{Duration, SystemTime};
@@ -41,12 +41,47 @@ pub(crate) fn backoff(attempt: u32) -> Duration {
 pub(crate) struct PollFailure {
     pub error: Error,
     pub delay: Duration,
+    pub cause: PollFailureKind,
 }
-impl From<Error> for PollFailure {
-    fn from(error: Error) -> Self {
+impl PollFailure {
+    fn send(error: reqwest::Error) -> Self {
+        let cause = if error.is_timeout() {
+            PollFailureKind::Timeout
+        } else if error.is_connect() {
+            // Only classify a refusal if the underlying socket reports it.
+            // A failed connect alone doesn't identify DNS, TLS or a proxy.
+            let mut source = std::error::Error::source(&error);
+            let mut kind = PollFailureKind::Connect;
+            while let Some(err) = source {
+                if err
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::ConnectionRefused)
+                {
+                    kind = PollFailureKind::ConnectionRefused;
+                    break;
+                }
+                source = err.source();
+            }
+            kind
+        } else {
+            PollFailureKind::Transport
+        };
+        Self {
+            error: Error::Transport,
+            delay: Duration::ZERO,
+            cause,
+        }
+    }
+
+    fn body(error: Error) -> Self {
         Self {
             error,
             delay: Duration::ZERO,
+            cause: match error {
+                Error::Capacity => PollFailureKind::Capacity,
+                Error::Protocol => PollFailureKind::InvalidEnvelope,
+                _ => PollFailureKind::BodyRead,
+            },
         }
     }
 }
@@ -75,28 +110,36 @@ impl TunnelClient {
             .timeout(self.limits.poll_timeout)
             .send()
             .await
-            .map_err(|_| Error::Transport)?;
+            .map_err(PollFailure::send)?;
         // Capture headers receipt before decoding, including all time spent reading the body.
         let received = Instant::now();
         let status = response.status().as_u16();
         match status {
             204 => Ok((received, vec![])),
             200 => {
-                let body = bounded_body(response, self.limits.body_bytes).await?;
-                let envelope: Envelope =
-                    serde_json::from_slice(&body).map_err(|_| Error::Protocol)?;
+                let body = bounded_body(response, self.limits.body_bytes)
+                    .await
+                    .map_err(PollFailure::body)?;
+                let envelope: Envelope = serde_json::from_slice(&body)
+                    .map_err(|_| PollFailure::body(Error::Protocol))?;
                 if envelope.commands.len() > self.limits.ingress_commands {
-                    return Err(Error::Capacity.into());
+                    return Err(PollFailure::body(Error::Capacity));
                 }
                 Ok((received, envelope.commands))
             }
-            401 | 403 => Err(Error::Authentication.into()),
-            300..=399 => Err(Error::Redirect.into()),
-            408 | 429 | 500..=599 => Err(PollFailure {
-                error: Error::Transport,
-                delay: retry_after(response.headers()),
-            }),
-            _ => Err(Error::Protocol.into()),
+            _ => {
+                let (error, delay) = match status {
+                    401 | 403 => (Error::Authentication, Duration::ZERO),
+                    300..=399 => (Error::Redirect, Duration::ZERO),
+                    408 | 429 | 500..=599 => (Error::Transport, retry_after(response.headers())),
+                    _ => (Error::Protocol, Duration::ZERO),
+                };
+                Err(PollFailure {
+                    error,
+                    delay,
+                    cause: PollFailureKind::Http { status },
+                })
+            }
         }
     }
 }

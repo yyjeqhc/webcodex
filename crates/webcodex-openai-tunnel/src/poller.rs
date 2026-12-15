@@ -1,4 +1,4 @@
-use crate::{command::validate, control_plane::backoff, Error, TunnelClient};
+use crate::{command::validate, control_plane::backoff, Error, StartupPollFailure, TunnelClient};
 use futures_util::{stream::FuturesUnordered, StreamExt};
 use std::{
     collections::{HashSet, VecDeque},
@@ -84,8 +84,17 @@ impl TunnelClient {
                                 }
                                 Err(failure) => {
                                     self.health.ready(false);
-                                    if failure.error != Error::Transport { break 'run Err(failure.error); }
-                                    next_poll = Instant::now() + backoff(failures).max(failure.delay);
+                                    let retry = (failure.error == Error::Transport)
+                                        .then(|| backoff(failures).max(failure.delay));
+                                    if startup {
+                                        self.health.set_startup_poll_failure(Some(StartupPollFailure {
+                                            attempt: startup_attempts,
+                                            cause: failure.cause,
+                                            retry_delay_ms: retry.map(|d| d.as_millis() as u64),
+                                        }));
+                                    }
+                                    let Some(delay) = retry else { break 'run Err(failure.error); };
+                                    next_poll = Instant::now() + delay;
                                     failures = failures.saturating_add(1);
                                 }
                             }

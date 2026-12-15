@@ -1,7 +1,30 @@
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-    Arc,
+    Arc, Mutex,
 };
+
+/// Closed, payload-free observations. Never retain a request, URL or error text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PollFailureKind {
+    ConnectionRefused,
+    Connect,
+    Timeout,
+    Transport,
+    Http { status: u16 },
+    BodyRead,
+    InvalidEnvelope,
+    Capacity,
+}
+
+/// Last completed failure before initial readiness, not a promise to retry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct StartupPollFailure {
+    pub attempt: u64,
+    pub cause: PollFailureKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_delay_ms: Option<u64>,
+}
 
 /// Safe, payload-free process-local observations. Readiness requires a successful poll.
 #[derive(Clone, Default)]
@@ -14,6 +37,7 @@ pub(crate) struct State {
     /// Total requests and HTTP time before the first successful poll.
     pub first_poll_attempts: AtomicU64,
     pub first_poll_request_ms: AtomicU64,
+    startup_failure: Mutex<Option<StartupPollFailure>>,
     pub unsettled: AtomicUsize,
     pub rejected: AtomicUsize,
     enqueue_timestamp_valid: AtomicU64,
@@ -88,12 +112,28 @@ impl Health {
             self.0.first_poll_request_ms.load(Ordering::SeqCst),
         ))
     }
+    /// A cancelled request is not a failure. Keep the last completed one on stop.
+    pub fn startup_poll_failure(&self) -> Option<StartupPollFailure> {
+        *self
+            .0
+            .startup_failure
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+    pub(crate) fn set_startup_poll_failure(&self, failure: Option<StartupPollFailure>) {
+        *self
+            .0
+            .startup_failure
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = failure;
+    }
     pub(crate) fn record_initial_poll(
         &self,
         elapsed: std::time::Duration,
         attempts: u64,
         request_time: std::time::Duration,
     ) {
+        self.set_startup_poll_failure(None);
         let millis = elapsed.as_millis().min(u64::MAX as u128 - 1) as u64;
         let request_ms = request_time.as_millis().min(millis as u128) as u64;
         self.0.first_poll_attempts.store(attempts, Ordering::SeqCst);

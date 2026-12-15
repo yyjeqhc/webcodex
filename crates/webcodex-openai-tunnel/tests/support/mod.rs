@@ -200,6 +200,20 @@ pub async fn finish(
         .unwrap()
         .unwrap()
 }
+pub async fn wait_for_failure(
+    health: &webcodex_openai_tunnel::Health,
+) -> webcodex_openai_tunnel::StartupPollFailure {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(failure) = health.startup_poll_failure() {
+                return failure;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
 pub async fn settled(health: &webcodex_openai_tunnel::Health) {
     tokio::time::timeout(Duration::from_secs(5), async {
         while health.has_uncertain_work() {

@@ -217,6 +217,42 @@ keep their detached-process behavior when `--scope` is omitted.
 | `webcodex server logs` | Read the Server service journal |
 | `webcodex server uninstall` | Stop, disable, and remove the managed socket/service pair |
 
+#### Offline status audit cleanup
+
+For installations with large historical runtime snapshots, stop the local Server
+(including socket activation or automatic restart) and close database viewers.
+Use the matching Server executable as the database owner. Confirm the absolute
+path to the existing database in a private, writable directory. Desktop lists
+the configured path under **Settings → Configuration and data**.
+
+```sh
+webcodex-server clean-status-audit "/absolute/path/webcodex.db"
+webcodex-server clean-status-audit "/absolute/path/webcodex.db" --apply
+```
+
+The first command previews the match count and logical summary bytes saved.
+Review these before running the second command. Each invocation scans the
+current file. Only successful legacy HTTP status snapshots with a recognizable
+WebCodex output are eligible. Invalid JSON, duplicate output fields and summaries
+over 1 MiB are skipped. Only the top-level `output` is removed. Events, links,
+other summary fields, MCP records and failures remain.
+
+Allow space for a full backup beside the database and temporary SQLite files.
+Before changing records, the tool creates and checks a private
+`webcodex-before-audit-*.db` copy. Protect it like the original, including
+its credentials. Ignore unfinished `.partial` files. Updates commit in batches
+of up to 128 events. If interrupted, keep the first verified backup and preview
+again before resuming. A later backup may already include earlier batches.
+
+SQLite reuses freed pages. To shrink the file, append `--vacuum` to the
+`--apply` command, either immediately or later. This rebuilds the database
+when free pages exist and may need substantial additional disk space. A rebuild
+failure leaves committed batches in place. Preview again to verify zero remaining
+matches, then restart the Server and check audit history. The backup still
+occupies disk space until moved to private storage or retired. Restoring it
+reverts the entire database, including later changes. Keep the Server offline
+and preserve the current database and its WAL files separately before recovery.
+
 ## Controller (CLI management tool)
 
 webcodex controller is a CLI management tool for WSL/Linux/Unix, with command-line operations and a read-only TUI overview using the existing Server, Runner, and OpenAI Tunnel process contracts. The Server may be locally managed or remotely observed; the Runner remains local and Controller-managed; the OpenAI Tunnel is available only for a local Server.

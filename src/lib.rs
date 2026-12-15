@@ -126,6 +126,10 @@ async fn healthz(res: &mut Response) {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServerBinaryAction {
+    CleanStatusAudit {
+        database: std::path::PathBuf,
+        mode: webcodex_store::AuditCleanupMode,
+    },
     Run {
         stop_on_stdin_eof: bool,
         env_file: Option<std::path::PathBuf>,
@@ -135,6 +139,17 @@ pub enum ServerBinaryAction {
         stdout: String,
         stderr: String,
     },
+}
+
+const CLEAN_STATUS_USAGE: &str =
+    "webcodex-server clean-status-audit ABSOLUTE_DB_PATH [--apply [--vacuum]]";
+
+fn cleanup_usage_error() -> ServerBinaryAction {
+    ServerBinaryAction::Exit {
+        code: 2,
+        stdout: String::new(),
+        stderr: format!("Usage: {CLEAN_STATUS_USAGE}\n"),
+    }
 }
 
 pub fn server_binary_action<I, S>(args: I) -> ServerBinaryAction
@@ -147,6 +162,19 @@ where
         .map(|arg| arg.as_ref().to_string())
         .collect();
     match args.as_slice() {
+        [command, rest @ ..] if command == "clean-status-audit" => {
+            use webcodex_store::AuditCleanupMode;
+            let (path, mode) = match rest {
+                [path] => (path, AuditCleanupMode::Preview),
+                [path, apply] if apply == "--apply" => (path, AuditCleanupMode::Apply { vacuum: false }),
+                [path, apply, vacuum] if apply == "--apply" && vacuum == "--vacuum" => (path, AuditCleanupMode::Apply { vacuum: true }),
+                _ => return cleanup_usage_error(),
+            };
+            if !std::path::Path::new(path).is_absolute() {
+                return cleanup_usage_error();
+            }
+            ServerBinaryAction::CleanStatusAudit { database: path.into(), mode }
+        }
         [] => ServerBinaryAction::Run {
             stop_on_stdin_eof: false,
             env_file: None,
@@ -167,7 +195,7 @@ where
         },
         [arg] if matches!(arg.as_str(), "--help" | "-h") => ServerBinaryAction::Exit {
             code: 0,
-            stdout: "Usage: webcodex-server [OPTIONS]\n\nRun the WebCodex server runtime.\n\nOptions:\n      --env-file PATH     Load the selected private Server environment\n      --stop-on-stdin-eof  Stop when the invoking parent closes stdin\n  -h, --help               Print help and exit\n  -V, --version            Print version and exit\n".to_string(),
+            stdout: format!("Usage: webcodex-server [OPTIONS]\n\nRun the WebCodex server runtime.\n\nOffline maintenance (stop Server first):\n  {CLEAN_STATUS_USAGE}\n  Preview historical status summaries. --apply backs up beside the database before removing old snapshots. --vacuum also rebuilds the file.\n\nOptions:\n      --env-file PATH     Load the selected private Server environment\n      --stop-on-stdin-eof  Stop when the invoking parent closes stdin\n  -h, --help               Print help and exit\n  -V, --version            Print version and exit\n"),
             stderr: String::new(),
         },
         [arg] if arg == "--build-info-json" => ServerBinaryAction::Exit {
@@ -890,6 +918,40 @@ explicitly allow remote shared-key auth."
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn server_status_audit_cleanup_requires_explicit_offline_options() {
+        use webcodex_store::AuditCleanupMode;
+        let path = std::env::current_dir().unwrap().join("webcodex.db");
+        let db = path.to_str().unwrap();
+        for (options, mode) in [
+            (vec![], AuditCleanupMode::Preview),
+            (vec!["--apply"], AuditCleanupMode::Apply { vacuum: false }),
+            (
+                vec!["--apply", "--vacuum"],
+                AuditCleanupMode::Apply { vacuum: true },
+            ),
+        ] {
+            assert_eq!(
+                server_binary_action(["clean-status-audit", db].into_iter().chain(options)),
+                ServerBinaryAction::CleanStatusAudit {
+                    database: path.clone(),
+                    mode
+                }
+            );
+        }
+        for args in [
+            vec!["clean-status-audit", db, "--vacuum"],
+            vec!["clean-status-audit", db, "--apply", "--apply"],
+            vec!["clean-status-audit", "relative.db", "--apply"],
+            vec!["clean-status-audit", db, "--stop-on-stdin-eof"],
+        ] {
+            assert!(matches!(
+                server_binary_action(args),
+                ServerBinaryAction::Exit { code: 2, .. }
+            ));
+        }
+    }
 
     #[test]
     fn server_parent_liveness_is_explicit_opt_in() {

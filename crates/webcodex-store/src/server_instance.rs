@@ -18,7 +18,10 @@ pub struct ServerInstanceGuard {
 
 impl ServerInstanceGuard {
     pub fn acquire(db: &Database) -> anyhow::Result<Self> {
-        let database_path = db.state_path().to_path_buf();
+        Self::acquire_path(db.state_path().to_path_buf())
+    }
+
+    pub(crate) fn acquire_path(database_path: PathBuf) -> anyhow::Result<Self> {
         let lock_path = lock_path_for_database(&database_path);
         let mut options = OpenOptions::new();
         options.create(true).read(true).write(true);

@@ -63,16 +63,16 @@ function AuthorizationFlow({ target, capability, disabled, refreshKey, onAuthori
     } finally { inFlight.current = false; if (mounted.current) setBusy(false); }
   };
   if (!failed && status?.[capability]) return null;
-  return <div className="workspace-notice runner-capability-authorization" aria-label="Runner Capability Authorization">
+  return <div className="workspace-notice runner-capability-authorization">
     {(unavailable || failed) && <p role="alert">{r(failed ? "authorizeFailed" : "authorizationUnavailable")}</p>}
     {status && !status[capability] && <>
       <p>{r(status.can_authorize ? "authorizationNeeded" : "operatorPairingNeeded")}</p>
-      {status.can_authorize && <button type="button" className="secondary-button" aria-label="Authorize Runner Capabilities" disabled={disabled || busy} onClick={() => setConfirming(true)}>{r("authorize")}</button>}
+      {status.can_authorize && <button type="button" className="secondary-button" disabled={disabled || busy} onClick={() => setConfirming(true)}>{r("authorize")}</button>}
     </>}
-    {(unavailable || failed || status) && <button type="button" className="text-button" aria-label="Refresh Runner Authorization" disabled={disabled || busy} onClick={() => { setFailed(false); setRevision(value => value + 1); }}>{p("refresh")}</button>}
+    {(unavailable || failed || status) && <button type="button" className="text-button" aria-label={r("refreshAuthorization")} disabled={disabled || busy} onClick={() => { setFailed(false); setRevision(value => value + 1); }}>{p("refresh")}</button>}
     {confirming && <WorkspaceDialog title={r("authorize")} onClose={() => setConfirming(false)} busy={busy}>
       <p>{r("authorizeHelp")}</p><div className="connection-actions">
-        <button type="button" className="primary-button" aria-label="Confirm Authorize Runner Capabilities" disabled={disabled || busy} onClick={() => void authorize()}>{r("authorize")}</button>
+        <button type="button" className="primary-button" aria-label={r("confirmAuthorization")} disabled={disabled || busy} onClick={() => void authorize()}>{r("authorize")}</button>
         <button type="button" className="secondary-button" disabled={busy} onClick={() => setConfirming(false)}>{p("cancel")}</button>
       </div>
     </WorkspaceDialog>}

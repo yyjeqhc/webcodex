@@ -1,3 +1,4 @@
+import { NamedRoute } from "./NamedRoute";
 import { useEffect, useRef, useState } from "react";
 import { PasswordInput, TextInput } from "@mantine/core";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
@@ -64,6 +65,7 @@ function OAuthHandoff({ profile, status, onClose }: { profile: TunnelConnection;
 }
 
 interface CardProps {
+  ingressPort?: number;
   profile: TunnelConnection;
   canStart: boolean;
   busy: boolean;
@@ -79,7 +81,7 @@ export function CloudflareConnectionCard(props: CardProps) {
   return <CloudflareProfile key={JSON.stringify([profile.id, profile.configuration_id, profile.revision, canStart])} {...props} />;
 }
 
-function CloudflareProfile({ profile, canStart, busy, onEdit, onDelete, onRepair, onRestartServer, onEnableRegistration }: CardProps) {
+function CloudflareProfile({ ingressPort, profile, canStart, busy, onEdit, onDelete, onRepair, onRestartServer, onEnableRegistration }: CardProps) {
   const c = useConnectionsTools(); const p = useProduct();
   const { t } = useLocale();
   const { status, failure, failureCode, actionPending, run, refresh } = useCloudflareControl(profile, canStart);
@@ -160,21 +162,21 @@ function CloudflareProfile({ profile, canStart, busy, onEdit, onDelete, onRepair
     {onEnableRegistration && !dcr && <div><button type="button" className="primary-button" disabled={disabled} onClick={onEnableRegistration}>{c("connectGemini")}</button></div>}
     {onEnableRegistration && dcr && !active && !ingressNotApplied && !identityRepair && <button className="primary-button"
       disabled={disabled || unselectedService || (canStart && !status)} onClick={onEnableRegistration}>{c("connectGemini")}</button>}
+    {!quick && !origin && <NamedRoute port={ingressPort} />}
     {(!onEnableRegistration || dcr) && address}
     {awaitingGeminiUrl && <div className="gemini-endpoint-pending" role="status">
       <strong>{c("publicUrlMissing")}</strong>
       <p>{missingUrlReason}</p>
     </div>}
-    {origin && dcr && !status?.observed_authorization && <p>{c("addInGemini")}</p>}
+    {origin && dcr && !status?.observed_authorization && !status?.observed_tool_call && <p>{c("addInGemini")}</p>}
     {feedback && feedback !== "copied" && <p role="alert">{c(feedback)}</p>}
     {quick && <p className="workspace-notice">{c("quickReauthorize")}</p>}
     {unselectedService && <p className="workspace-notice">{c("cloudflareSelectService")}</p>}
     {!advanced && <p>{status?.oauth_configured ? c("oauthConfigured") : c("oauthNotConfigured")}</p>}
-    {((origin && dcr) || !advanced) && <p>{status?.observed_authorization ? c("oauthObserved") : c(dcr ? "awaitAuthorization" : "oauthNotObserved")}</p>}
+    {!(origin && status?.observed_tool_call) && ((origin && dcr) || !advanced) && <p>{status?.observed_authorization ? c("oauthObserved") : c(dcr ? "awaitAuthorization" : "oauthNotObserved")}</p>}
     {origin && status?.observed_tool_call && <p>{c("toolObserved")}</p>}
     {registrationUnavailable && <p role="status">{c(discoveryRetry ? "discoveryRetry" : "registrationUnavailable")}</p>}
     {!awaitingGeminiUrl && reason === "cloudflare_binary_unavailable" && <p role="alert">{c("installCloudflared")}</p>}
-    {routeMismatch && !quick && <p role="alert">{c("namedRouteHelp")}</p>}
     {reason === "cloudflare_already_active" && <p role="alert">{c("otherCloudflareActive")}</p>}
     {profile.server_restart_required && <p role="status">{c("profileRestartHelp")}</p>}
     {ingressNotApplied && <div className="server-owned-apply shell-notice warning" role="status"><strong>{c("serverRestartRequired")}</strong><p>{c("serverRestartHelp")}</p>{onRestartServer && <button type="button" className="primary-button" disabled={disabled} onClick={onRestartServer}>{c("restartServer")}</button>}</div>}
@@ -194,7 +196,9 @@ function CloudflareProfile({ profile, canStart, busy, onEdit, onDelete, onRepair
     </div>
     <details className="connection-details"><summary>{c("profileDetails")}</summary>
       <p>{profile.host_mode === "embedded" ? c("serverOwned") : c("separateService")}</p>
-      {status && <p>{c("localForwardingTarget")} <code>{status.local_target}</code></p>}
+      {!quick && origin && <NamedRoute port={ingressPort} />}
+      {origin && status?.observed_tool_call && status.observed_authorization && <p>{c("oauthObserved")}</p>}
+      {quick && status && <p>{c("localForwardingTarget")} <code>{status.local_target}</code></p>}
       {advanced && <>{!dcr && address}
         <details className="connection-details"><summary>{c("manualOauthOnly")}</summary>
           <p>{status?.oauth_configured ? c("oauthConfigured") : c("oauthNotConfigured")}</p>

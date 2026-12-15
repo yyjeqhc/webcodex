@@ -25,6 +25,17 @@ export function sameProject(row: WorkspaceProject, saved: { runtime_project_id?:
     ? row.id === saved.runtime_project_id
     : sameProjectPath(row.path, saved.path);
 }
+// Projects supplies the full inventory. Only the bounded overview scan includes
+// session aggregates. Never use a path or name to infer a project identity.
+function withSessionSummaries(inventory: WorkspaceProject[], scanned: WorkspaceProject[]) {
+  const byId = new Map(scanned.filter(row => row.id && row.sessions).map(row => [row.id, row]));
+  return inventory.map(row => {
+    const match = byId.get(row.id);
+    if (row.sessions || !match || match.client_id !== row.client_id || match.path !== row.path) return row;
+    return { ...row, sessions: match.sessions };
+  });
+}
+
 export function mergeProjects(runner: WorkspaceProject[], saved: { runtime_project_id?: string | null; path: string }[], complete = false, localRunner?: string): WorkspaceProject[] {
   const rows = [...runner];
   for (const project of complete ? [] : saved) {
@@ -145,10 +156,14 @@ export function WorkspaceProvider({ state, suspended = false, preservePollDeadli
       let fleetObservedAt: number | null = null;
       const [overview, projectInventory, windows] = await Promise.allSettled([
         workspaceQuery<ServerOverview>({ kind: "overview" }).then(value => {
+          if (!Array.isArray(value.projects)) throw new Error("Invalid overview inventory");
           fleetObservedAt = Date.now();
           return value;
         }),
-        workspaceQuery<ServerProjects>({ kind: "projects" }),
+        workspaceQuery<ServerProjects>({ kind: "projects" }).then(value => {
+          if (!Array.isArray(value.projects)) throw new Error("Invalid project inventory");
+          return value;
+        }),
         workspaceQuery<{ windows: WindowSummary[] }>({ kind: "windows" }),
       ]);
       const mine = pollRunRef.current?.id === id;
@@ -173,7 +188,7 @@ export function WorkspaceProvider({ state, suspended = false, preservePollDeadli
             visible_project_count: projectInventory.status === "fulfilled"
               ? projectInventory.value.total : overview.value.visible_projects,
             projects: projectInventory.status === "fulfilled"
-              ? projectInventory.value.projects : overview.value.projects,
+              ? withSessionSummaries(projectInventory.value.projects, overview.value.projects) : overview.value.projects,
             projects_truncated: projectInventory.status === "fulfilled"
               ? projectInventory.value.truncated : overview.value.projects_truncated,
             recent_sessions: overview.value.recent_sessions,

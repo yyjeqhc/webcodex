@@ -285,6 +285,7 @@ impl AppState {
                 core.snapshot.connections = connections::observed_connections(
                     &core.tunnel_config,
                     profiles.map_err(environment::desktop_error),
+                    connections::configured_ingress(&store, Some(&environment_id)),
                 );
                 operation_completion::reconcile_runtime_errors_after_observation(
                     &mut core.snapshot,

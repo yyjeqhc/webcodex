@@ -205,7 +205,7 @@ function SettingsView({
         <h2 id="settings-general-title">{p("general")}</h2>
         <div className="setting-row"><label htmlFor="desktop-settings-locale">{t("locale.label")}</label><Select id="desktop-settings-locale" value={locale} onChange={value => { if (value) setLocale(value as typeof locale); }} data-webcodex-control="locale" data={LANGUAGES.map(language => ({ ...language }))} allowDeselect={false} /></div>
         <div className="setting-row"><label htmlFor="desktop-settings-appearance">{t("appearance.label")}</label><Select id="desktop-settings-appearance" value={appearance} onChange={value => { if (value) setAppearance(value as typeof appearance); }} data-webcodex-control="appearance" data={APPEARANCES.map(value => ({ value, label: t(`appearance.${value}`) }))} allowDeselect={false} /></div>
-        <div className="setting-row"><label htmlFor="desktop-settings-selection">{t("selection.label")}</label><Select id="desktop-settings-selection" value={selectionColor} onChange={value => { if (value === "accent" || value === "monochrome") setSelectionColor(value); }} data={[{ value: "accent", label: t("selection.accent") }, { value: "monochrome", label: t("selection.monochrome") }]} allowDeselect={false} /></div>
+        <div className="setting-row"><label htmlFor="desktop-settings-selection"><span className="selection-preview" aria-hidden="true" />{t("selection.label")}</label><Select id="desktop-settings-selection" value={selectionColor} onChange={value => { if (value === "accent" || value === "monochrome") setSelectionColor(value); }} data={[{ value: "accent", label: t("selection.accent") }, { value: "monochrome", label: t("selection.monochrome") }]} allowDeselect={false} /></div>
         <div className="setting-row"><span>{t("accent.label")}</span><AccentPicker color={accent} onChange={setAccent} /></div>
         <div className="setting-row"><label htmlFor="desktop-launch-at-login">{t("settings.launchAtLogin")}</label><input id="desktop-launch-at-login" className="desktop-switch" type="checkbox" checked={launchAtLogin ?? false} onChange={event => void updateLaunchAtLogin(event.target.checked)} disabled={launchAtLogin === null || savingLaunchAtLogin} data-webcodex-control="launch-at-login" /></div>
         {launchAtLoginError && <SettingsError error={launchAtLoginError} />}
@@ -218,19 +218,17 @@ function SettingsView({
       {visited.includes("access") && <ComputerPermissions />}
       </div>
       <div id="desktop-settings-diagnostics" hidden={section !== "diagnostics"}>
-        {section === "diagnostics" && <><WorkspaceStatus state={state} /><BrowserRuntimeStatus state={state} /></>}
-        {visited.includes("diagnostics") && <DiagnosticsPanel state={state} onState={onState} onActivity={onActivity} onRuntime={() => selectSection("runtime")} onConnection={onConnection} />}
+        {visited.includes("diagnostics") && <DiagnosticsPanel status={section === "diagnostics" && <><WorkspaceStatus state={state} /><BrowserRuntimeStatus state={state} /></>} state={state} onState={onState} onActivity={onActivity} onRuntime={() => selectSection("runtime")} onConnection={onConnection} />}
       </div>
       <div id="desktop-settings-network" hidden={section !== "network"} className="settings-network">
-        <h2>{t("settings.tunnelProxy")}</h2>
+        <dl className="detail-list" data-webcodex-tunnel-routing>
+          <div><dt>{p("tunnelStatus")}</dt><dd>{p(exposureStatusKey(state.readiness.exposure))}</dd></div>
+          <div><dt>{p("effectiveConnectionPath")}</dt><dd>{effectiveProxyPath}</dd></div>
+          <div><dt>{p("detectedProxy")}</dt><dd>{detectedProxy}</dd></div>
+          <div><dt>{p("configuredMode")}</dt><dd>{configuredProxyMode}</dd></div>
+        </dl>
         <div className="field-group"><label htmlFor="desktop-tunnel-proxy-mode">{t("settings.tunnelProxy")}</label><Select id="desktop-tunnel-proxy-mode" value={proxyMode} onChange={value => { if (value) setProxyMode(value as TunnelProxyMode); }} disabled={savingProxy || operationBusy} data-webcodex-control="tunnel-proxy-mode" data={[{ value: "auto", label: t("settings.tunnelProxyAuto") }, { value: "direct", label: t("settings.tunnelProxyDirect") }, { value: "custom", label: t("settings.tunnelProxyCustom") }]} allowDeselect={false} /></div>
         {proxyMode === "custom" && <div className="field-group"><label htmlFor="desktop-tunnel-proxy-url">{t("settings.tunnelProxyCustomUrl")}</label><input id="desktop-tunnel-proxy-url" value={customProxy} onChange={event => setCustomProxy(event.target.value)} placeholder="http://127.0.0.1:7890" disabled={savingProxy || operationBusy} spellCheck={false} data-webcodex-control="tunnel-proxy-url" /></div>}
-        <dl className="detail-list" data-webcodex-tunnel-routing>
-          <div><dt>{p("configuredMode")}</dt><dd>{configuredProxyMode}</dd></div>
-          <div><dt>{p("detectedProxy")}</dt><dd>{detectedProxy}</dd></div>
-          <div><dt>{p("effectiveConnectionPath")}</dt><dd>{effectiveProxyPath}</dd></div>
-          <div><dt>{p("tunnelStatus")}</dt><dd>{p(exposureStatusKey(state.readiness.exposure))}</dd></div>
-        </dl>
         <button type="button" className="secondary-button" onClick={() => void saveProxy()} disabled={savingProxy || operationBusy || (proxyMode === "custom" && !customProxy.trim())} data-webcodex-action="save-tunnel-proxy">{savingProxy ? p("loading") : p("saveApply")}</button>
         {proxyError && <SettingsError error={proxyError} />}
       </div>

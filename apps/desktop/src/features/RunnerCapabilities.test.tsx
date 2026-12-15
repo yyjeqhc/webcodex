@@ -52,6 +52,27 @@ beforeEach(() => {
 });
 
 describe("Desktop Coding Agents", () => {
+  it("uses Chinese control names in the agent editor", async () => {
+    localStorage.setItem("webcodex.desktop.locale", "zh-CN");
+    render(<Harness />);
+    fireEvent.click(await screen.findByRole("button", { name: "添加编程代理" }));
+    const dialog = within(screen.getByRole("dialog"));
+    expect(dialog.getByRole("textbox", {name: "名称"})).toBeVisible();
+    expect(dialog.getByRole("button", {name: "添加缺少的 PATH/HOME 映射"})).toBeVisible();
+  });
+
+  it("distinguishes unconfirmed startup settings from a new save even for an empty list", async () => {
+    const initial = state();
+    initial.coding_agents = { ...EMPTY_CODING_AGENTS, revision: 2, restart_required: true };
+    render(<Harness initial={initial} />);
+    const summary = await screen.findByText("Configuration status");
+    expect(summary.closest("details")).not.toHaveAttribute("open");
+    fireEvent.click(summary);
+    expect(screen.getByText(/Could not confirm whether Runner/)).toBeVisible();
+    expect(screen.queryByText("Saved · Restart Runner to apply")).toBeNull();
+    expect(api.restartOwnedRunner).not.toHaveBeenCalled();
+  });
+
   it("saves desired configuration with names-only environment then explicitly restarts and observes Active", async () => {
     const captured: CodingAgentRequest[] = [];
     const saved = state(); saved.coding_agents = { ...EMPTY_CODING_AGENTS, revision: 1, profiles: [profile], restart_required: true };
@@ -61,16 +82,16 @@ describe("Desktop Coding Agents", () => {
       return { ...saved, coding_agents: { ...saved.coding_agents, restart_required: false } };
     });
     render(<Harness />);
-    fireEvent.click(screen.getByRole("button", { name: "Add Coding Agent" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add coding agent" }));
     const dialog = screen.getByRole("dialog", { name: "Add coding agent" });
     fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "Pi Agent" } });
     fireEvent.change(within(dialog).getByLabelText("Provider ID"), { target: { value: "pi" } });
     fireEvent.change(within(dialog).getByLabelText("Executable"), { target: { value: "/fixture/pi-acp" } });
     fireEvent.change(within(dialog).getByLabelText("Arguments"), { target: { value: '["--acp"]' } });
     fireEvent.click(within(dialog).getByText("Advanced"));
-    fireEvent.click(within(dialog).getByRole("button", { name: "Add Environment Mapping" }));
-    fireEvent.change(within(dialog).getByLabelText("Child Environment Variable 1"), { target: { value: "OPENAI_API_KEY" } });
-    fireEvent.change(within(dialog).getByLabelText("Runner Environment Variable 1"), { target: { value: "SUB2API_API_KEY" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Add environment mapping" }));
+    fireEvent.change(within(dialog).getByLabelText("Child variable 1"), { target: { value: "OPENAI_API_KEY" } });
+    fireEvent.change(within(dialog).getByLabelText("Runner variable 1"), { target: { value: "SUB2API_API_KEY" } });
     expect(within(dialog).queryByLabelText(/secret value|private value|api key/i)).not.toBeInTheDocument();
     fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
@@ -93,13 +114,13 @@ describe("Desktop Coding Agents", () => {
     fireEvent.click(screen.getByRole("button", { name: "Edit Pi Agent" }));
     const dialog = screen.getByRole("dialog");
     expect(within(dialog).getByText(/ACP agents start with a cleared environment/)).toBeVisible();
-    expect(within(dialog).queryByLabelText("Child Environment Variable 1")).not.toBeInTheDocument();
+    expect(within(dialog).queryByLabelText("Child variable 1")).not.toBeInTheDocument();
     expect(api.saveCodingAgent).not.toHaveBeenCalled();
-    fireEvent.click(within(dialog).getByRole("button", { name: "Add Missing PATH/HOME Mappings" }));
-    expect(within(dialog).getByLabelText("Child Environment Variable 1")).toBeVisible();
-    expect(within(dialog).getByLabelText("Child Environment Variable 1")).toHaveValue("PATH");
-    expect(within(dialog).getByLabelText("Runner Environment Variable 2")).toHaveValue("HOME");
-    expect(within(dialog).getByRole("button", { name: "Add Missing PATH/HOME Mappings" })).toBeDisabled();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Add missing PATH/HOME mappings" }));
+    expect(within(dialog).getByLabelText("Child variable 1")).toBeVisible();
+    expect(within(dialog).getByLabelText("Child variable 1")).toHaveValue("PATH");
+    expect(within(dialog).getByLabelText("Runner variable 2")).toHaveValue("HOME");
+    expect(within(dialog).getByRole("button", { name: "Add missing PATH/HOME mappings" })).toBeDisabled();
     fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
     await waitFor(() => expect(api.saveCodingAgent).toHaveBeenCalledWith(expect.objectContaining({ profile: { ...profile, env_from_env: { PATH: "PATH", HOME: "HOME" } } })));
     expect(api.restartOwnedRunner).not.toHaveBeenCalled();
@@ -120,12 +141,12 @@ describe("Desktop Coding Agents", () => {
     render(<Harness initial={initial} />);
     fireEvent.click(screen.getByRole("button", { name: "Edit Pi Agent" }));
     fireEvent.click(screen.getByText("Advanced"));
-    fireEvent.change(screen.getByLabelText("Runner Environment Variable 1"), { target: { value: "MY_NODE_PATH" } });
-    fireEvent.click(screen.getByRole("button", { name: "Add Missing PATH/HOME Mappings" }));
-    expect(screen.getByLabelText("Child Environment Variable 1")).toHaveValue("path");
-    expect(screen.getByLabelText("Runner Environment Variable 1")).toHaveValue("MY_NODE_PATH");
-    expect(screen.getByLabelText("Child Environment Variable 2")).toHaveValue("HOME");
-    expect(screen.queryByLabelText("Child Environment Variable 3")).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Runner variable 1"), { target: { value: "MY_NODE_PATH" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add missing PATH/HOME mappings" }));
+    expect(screen.getByLabelText("Child variable 1")).toHaveValue("path");
+    expect(screen.getByLabelText("Runner variable 1")).toHaveValue("MY_NODE_PATH");
+    expect(screen.getByLabelText("Child variable 2")).toHaveValue("HOME");
+    expect(screen.queryByLabelText("Child variable 3")).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() => expect(api.saveCodingAgent).toHaveBeenCalledWith(expect.objectContaining({ profile: { ...profile, env_from_env: { path: "MY_NODE_PATH", HOME: "HOME" } } })));
   });
@@ -145,16 +166,16 @@ describe("Desktop Coding Agents", () => {
       if (!element) throw queryHelpers.getElementError(`Missing control: ${label}`, dialog);
       return element;
     };
-    fireEvent.click(control("Add Missing PATH/HOME Mappings"));
-    expect(control("Child Environment Variable 64")).toHaveValue("PATH");
-    expect(queryControl("Child Environment Variable 65")).not.toBeInTheDocument();
-    expect(control("Add Missing PATH/HOME Mappings")).toBeDisabled();
-    expect(control("Add Environment Mapping")).toBeDisabled();
-    fireEvent.click(control("Remove Environment Mapping 1"));
-    fireEvent.click(control("Add Missing PATH/HOME Mappings"));
-    expect(control("Child Environment Variable 65")).toHaveValue("HOME");
-    expect(control("Add Missing PATH/HOME Mappings")).toBeDisabled();
-    fireEvent.click(control("Save"));
+    fireEvent.click(control("Add missing PATH/HOME mappings"));
+    expect(control("Child variable 64")).toHaveValue("PATH");
+    expect(queryControl("Child variable 65")).not.toBeInTheDocument();
+    expect(control("Add missing PATH/HOME mappings")).toBeDisabled();
+    expect(control("Add environment mapping")).toBeDisabled();
+    fireEvent.click(control("Remove Environment name mapping 1"));
+    fireEvent.click(control("Add missing PATH/HOME mappings"));
+    expect(control("Child variable 65")).toHaveValue("HOME");
+    expect(control("Add missing PATH/HOME mappings")).toBeDisabled();
+    fireEvent.click(within(dialog).getByRole("button", {name: "Save"}));
     const { VAR_0: _removed, ...remaining } = env;
     await waitFor(() => expect(api.saveCodingAgent).toHaveBeenCalledWith(expect.objectContaining({ profile: { ...profile, env_from_env: { ...remaining, PATH: "PATH", HOME: "HOME" } } })));
   });
@@ -221,12 +242,12 @@ describe("Desktop SSH Resources", () => {
     api.registerSshResource.mockImplementation(async () => { rows = [resource("temporary")]; return { success: true, error_kind: null, restart_required: false, inventory: inventory(rows, "after-register") }; });
     api.removeSshResource.mockResolvedValue({ success: true, error_kind: null, restart_required: false, inventory: inventory([], "after-remove") });
     render(<Harness mode="ssh" />);
-    await waitFor(() => expect(screen.getByRole("button", { name: "Add SSH Resource" })).toBeEnabled());
-    fireEvent.click(screen.getByRole("button", { name: "Add SSH Resource" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Add SSH resource" })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "Add SSH resource" }));
     await screen.findByRole("dialog", { name: "Add SSH resource" });
-    fireEvent.change(screen.getByLabelText("Resource Name"), { target: { value: "temporary" } });
+    fireEvent.change(screen.getByLabelText("Resource name"), { target: { value: "temporary" } });
     fireEvent.change(screen.getByLabelText("Target"), { target: { value: "fixture-user@fixture-private-host" } });
-    fireEvent.change(screen.getByLabelText("Default Working Directory"), { target: { value: "/fixture-private/cwd" } });
+    fireEvent.change(screen.getByLabelText("Default working directory"), { target: { value: "/fixture-private/cwd" } });
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     await screen.findByRole("article", { name: "temporary" });
     expect(api.registerSshResource).toHaveBeenCalledExactlyOnceWith({ expected: target, observation_id: "obs-2", name: "temporary", target: "fixture-user@fixture-private-host", default_cwd: "/fixture-private/cwd" });
@@ -270,24 +291,24 @@ describe("Desktop SSH Resources", () => {
       return { target, can_authorize: true, coding_agents: true, ssh_resources: true };
     });
     render(<Harness mode={mode} />);
-    fireEvent.click(await screen.findByRole("button", { name: "Authorize Runner Capabilities" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Authorize Runner capabilities" }));
     expect(api.authorizeRunnerCapabilities).not.toHaveBeenCalled();
     const dialog = screen.getByRole("dialog", { name: "Authorize Runner capabilities" });
     expect(within(dialog).getByText(/Existing tokens, expiry/)).toBeInTheDocument();
-    fireEvent.click(within(dialog).getByRole("button", { name: "Confirm Authorize Runner Capabilities" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Confirm Runner authorization" }));
     await waitFor(() => expect(api.authorizeRunnerCapabilities).toHaveBeenCalledExactlyOnceWith(target));
-    await waitFor(() => expect(screen.queryByRole("button", { name: "Authorize Runner Capabilities" })).not.toBeInTheDocument());
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Authorize Runner capabilities" })).not.toBeInTheDocument());
     expect(api.registerSshResource).not.toHaveBeenCalled(); expect(api.restartOwnedRunner).not.toHaveBeenCalled();
     if (mode === "acp") expect(api.sshResources).not.toHaveBeenCalled();
-    else await waitFor(() => expect(screen.getByRole("button", { name: "Add SSH Resource" })).toBeEnabled());
+    else await waitFor(() => expect(screen.getByRole("button", { name: "Add SSH resource" })).toBeEnabled());
   });
 
   it("Coding Agents grant failures only reobserve scopes and require an explicit retry", async () => {
     api.runnerCapabilityAuthorization.mockResolvedValue({ target, can_authorize: true, coding_agents: false, ssh_resources: true });
     api.authorizeRunnerCapabilities.mockRejectedValue({ message: "private-grant-sentinel" });
     render(<Harness />);
-    fireEvent.click(await screen.findByRole("button", { name: "Authorize Runner Capabilities" }));
-    fireEvent.click(screen.getByRole("button", { name: "Confirm Authorize Runner Capabilities" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Authorize Runner capabilities" }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm Runner authorization" }));
     await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("Authorization was not confirmed"));
     expect(api.authorizeRunnerCapabilities).toHaveBeenCalledTimes(1);
     expect(api.runnerCapabilityAuthorization).toHaveBeenCalledTimes(2);
@@ -305,9 +326,9 @@ describe("Desktop SSH Resources", () => {
     api.sshResources.mockResolvedValue(denied);
     render(<Harness mode="ssh" />);
     await screen.findByRole("alert");
-    expect(screen.queryByRole("button", { name: "Authorize Runner Capabilities" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Authorize Runner capabilities" })).not.toBeInTheDocument();
     expect(api.authorizeRunnerCapabilities).not.toHaveBeenCalled();
-    expect(screen.getByRole("button", { name: "Add SSH Resource" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Add SSH resource" })).toBeDisabled();
   });
 });
 
@@ -315,7 +336,7 @@ it("connection replacement discards an open shared authorization confirmation", 
   api.runnerCapabilityAuthorization.mockResolvedValue({ target, can_authorize:true, coding_agents:false, ssh_resources:false });
   const renderFlow=(value: RunnerSettings) => <LocaleProvider><DesktopMantineProvider><RunnerCapabilityAuthorization settings={value} capability="coding_agents" disabled={false} onAuthorized={() => undefined} /></DesktopMantineProvider></LocaleProvider>;
   const view=render(renderFlow(settings));
-  fireEvent.click(await screen.findByRole("button", {name:"Authorize Runner Capabilities"}));
+  fireEvent.click(await screen.findByRole("button", {name:"Authorize Runner capabilities"}));
   expect(screen.getByRole("dialog")).toBeInTheDocument();
   const replaced={...settings,target:{...target,client_id:"replacement"}};
   api.runnerCapabilityAuthorization.mockResolvedValue({target:replaced.target,can_authorize:true,coding_agents:false,ssh_resources:false});

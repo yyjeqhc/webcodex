@@ -4,7 +4,7 @@ import { PRODUCT_LOCALES } from "./product";
 // English, Simplified Chinese, German, French, Japanese, Korean, Traditional Chinese.
 export const CONFIGURATION_DATA_MESSAGES = {
   title: ["Configuration & data", "配置与数据", "Konfiguration und Daten", "Configuration et données", "設定とデータ", "구성 및 데이터", "設定與資料"],
-  summary: ["View observed storage locations and export metadata for backup planning.", "查看已确认的存储位置并导出备份规划元数据。", "Speicherorte anzeigen und Metadaten für die Sicherungsplanung exportieren.", "Consultez les emplacements et exportez les métadonnées pour préparer une sauvegarde.", "確認した保存場所を表示し、バックアップ計画用のメタデータを出力します。", "확인된 저장 위치를 보고 백업 계획용 메타데이터를 내보냅니다.", "查看已確認的儲存位置並匯出備份規劃中繼資料。"],
+  summary: ["View observed storage locations and export metadata for backup planning.", "查看数据存放位置并导出清单。清单不包含数据备份。", "Speicherorte anzeigen und Metadaten für die Sicherungsplanung exportieren.", "Consultez les emplacements et exportez les métadonnées pour préparer une sauvegarde.", "確認した保存場所を表示し、バックアップ計画用のメタデータを出力します。", "확인된 저장 위치를 보고 백업 계획용 메타데이터를 내보냅니다.", "查看已確認的儲存位置並匯出備份規劃中繼資料。"],
   environment_component: ["Environment", "环境", "Umgebung", "Environnement", "環境", "환경", "環境"],
   roots: ["Storage roots", "存储根目录", "Speicherwurzeln", "Racines de stockage", "保存先のルート", "저장 루트", "儲存根目錄"],
   entries: ["Component locations", "组件位置", "Komponentenorte", "Emplacements des composants", "コンポーネントの場所", "구성 요소 위치", "元件位置"],

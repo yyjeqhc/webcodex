@@ -89,7 +89,7 @@ Choose **View devices and projects** to refresh the existing authorized inventor
 
 ## Start each day on Home
 
-Home shows Server, Runner, and connection status, a short ChatGPT handoff, and shortcuts to Projects, Activity, and Extensions. Project and activity lists live on their respective pages. Healthy state avoids duplicate readiness information; problems still expose recovery actions. A local Full Runtime is healthy with no default Project; Project readiness is not a prerequisite for starting Desktop.
+Home shows ChatGPT and Gemini connection status, Projects and Service events. Recent activity links up to three projects with the latest observed session updates. Choose **Needs attention** to inspect loaded sessions with open tasks, questions, risks or failed checks. You can start Desktop without a default project.
 
 - **Projects** shows observed Runtime Projects and an optional **Add local folder** shortcut. Model/runtime path resolution remains the normal workflow.
 - **Activity** and **Extensions** operate on the Runtime Project associated with the selected Session or observed context.
@@ -104,7 +104,7 @@ Projects lists working folders before **Devices**. Runner reads files and runs c
 
 Activity separates **Tool calls**, **Workflow Sessions**, and **Service events**. Call sources show their latest call and open the full history. **Call completed** describes execution, not ChatGPT receipt. Sessions show progress, running jobs, and outstanding items; **Open** does not imply running. Check results use readable states, without duplicate job counts or empty attention items. HTTP delivery evidence and internal identifiers remain in details.
 
-Home and the sidebar show the **Local Runner** status and count locally ready Tunnels without claiming current ChatGPT presence. Project session counts describe open sessions. On platforms without native permission probing, desktop access settings explain the missing probe and point to desktop sign-in and the Projects session status; missing permission evidence does not imply unavailable desktop tools.
+Select a project name to open its Workflow Sessions. Use **Copy path** beside the folder path to copy it, including for a remote device. Counts show open sessions from the current overview scan. An unavailable summary does not imply zero sessions. On platforms without native permission probing, desktop access settings explain the missing probe and point to desktop sign-in and the Projects session status; missing permission evidence does not imply unavailable desktop tools.
 
 ## Connect ChatGPT
 
@@ -121,10 +121,16 @@ Desktop must first establish and verify a Cloudflare HTTPS tunnel. The exact **p
 Open **Connections → Connect Gemini**. ChatGPT (OpenAI Secure Tunnel) and Gemini (Cloudflare + OAuth) can stay connected to the same local WebCodex Server simultaneously. If Desktop detects an existing local setup, click **Check existing setup**. Desktop checks ownership, project inventory, legacy bindings and active work before recording a migration. Review the service interruption before choosing **Save and switch services**. An interrupted migration uses its saved recovery record; if an earlier attempt left no installed background services, Desktop offers **Clear unfinished record and recheck**. On a new computer, choose **Prepare this computer → Get started**. Both paths return to Gemini. For a remote Server, configure Gemini on its host or obtain the MCP address from its owner.
 
 1. Click **Connect Gemini**. Desktop reuses the selected Cloudflare profile or creates a Quick connection, enables app registration and starts it. An interactive start can install the pinned, SHA-256-verified component. Wait for the verified address. Older Servers may need one explicit restart to load the private ingress listener.
-2. Click **Copy MCP address** and **Open Gemini**. In Gemini on the web, go to **Settings → Connected Apps → Custom apps**, add the address and click **Next**. Some accounts show Connected Apps under Personal Intelligence. Follow the redirect to WebCodex, check the address, use **Copy WebCodex sign-in credential** in Desktop, confirm the clipboard action and paste it only into that WebCodex sign-in page. This is the connection owner’s user credential. Approve the requested access. Gemini's form needs only the MCP address.
+2. Click **Copy MCP address** and **Open Gemini**. In Gemini on the web, go to **Settings → Connected Apps → Custom apps**, add the address and click **Next**. Some accounts show Connected Apps under Personal Intelligence. Follow the redirect to WebCodex, check the address, expand **Connection steps** in Desktop, click **Copy WebCodex sign-in credential**, confirm the clipboard action and paste it only into that WebCodex sign-in page. This is the connection owner’s user credential. Approve the requested access. Gemini's form needs only the MCP address.
 3. Type `@` in Gemini, select the app and ask “Show my WebCodex Runtime status.” Desktop shows observed OAuth use and successful MCP tool calls on this run separately. Continue using the tools in chat. Gemini may ask you to confirm write actions. [Google’s custom app guide](https://support.google.com/gemini/answer/17209137)
 
-For a **long-term connection**, open **Other Cloudflare connections → Use a fixed address**. Select an existing Named connection to reuse its credentials. For a new one, enter the Cloudflare Tunnel ID, fixed HTTPS origin and Tunnel token, choose the Server or a separate service as owner, and select the startup preference. In Cloudflare, route the hostname to the local forwarding target under **Advanced connection settings**. One Cloudflare connection can be active per Server. When switching, stop the active connection and explicitly select which one starts automatically in its editor.
+For a **long-term connection**, choose **Use a fixed address**. You can reuse a saved Named connection and its credentials. To set up a new one, follow these steps.
+
+1. In WebCodex enter the Cloudflare Tunnel ID, planned HTTPS origin and Tunnel token. Choose the Server or a separate service as owner, select the startup preference and save. You can set up the Cloudflare route afterwards.
+2. Click **Copy Service URL** in the editor or on the saved connection card. In Cloudflare, route the fixed hostname to this local HTTP address and save the route. If the address is unavailable, refresh Desktop and check the local Server settings.
+3. Connect or reconnect in WebCodex. After verification, copy the public HTTPS MCP address into Gemini. Once connected, you can find the local Service URL under **Advanced connection settings**.
+
+One Cloudflare connection can be active per Server. When switching, stop the active connection and explicitly select which one starts automatically in its editor.
 
 | What you see | How to continue |
 | --- | --- |

@@ -5,6 +5,7 @@ import { desktopIdentity, refreshOrObserveDesktopState, type ChatgptActivityQuer
 import { isErrorStaleForState, reconcileDesktopStateErrors } from "../lib/desktop-errors";
 import type { ActivityEntry, DesktopError, DesktopState } from "../models/topology";
 import { normalizeDesktopError } from "../i18n/presentation";
+import type { ActivityTarget } from "../models/workspace";
 import { NAVIGATION, type Navigation } from "../components/Sidebar";
 
 const DESKTOP_OBSERVATION_INTERVAL_MS = 1_500;
@@ -14,9 +15,9 @@ const ACTIVE_OPERATION_OBSERVATION_INTERVAL_MS = 1_000;
 export function useDesktopWorkspace() {
   const [state, setState] = useState<DesktopState | null>(null);
   const [activity, setActivity] = useState<ActivityEntry[]>([]);
-  const [{navigation, previousPage}, setPage] = useState<{navigation: Navigation; previousPage?: Navigation}>({navigation: "home"});
-  const selectPage = useCallback((page: Navigation) => {
-    setPage(current => current.navigation === page ? current : { navigation: page, previousPage: current.navigation });
+  const [{navigation, previousPage, activityTarget}, setPage] = useState<{navigation: Navigation; previousPage?: Navigation; activityTarget?: ActivityTarget}>({navigation: "home"});
+  const selectPage = useCallback((page: Navigation, activityTarget?: ActivityTarget) => {
+    setPage(current => current.navigation === page ? current : { navigation: page, previousPage: current.navigation, activityTarget });
   }, []);
   const [refreshing, setRefreshing] = useState(false);
   const [runtimeObservations, setRuntimeObservations] = useState(0);
@@ -24,9 +25,9 @@ export function useDesktopWorkspace() {
   const [cancelSubmittingId, setCancelSubmittingId] = useState<string | null>(null);
   const [setupOrigin, setSetupOrigin] = useState<"home" | "settings" | "connection" | null>(null);
   const showSetup = setupOrigin !== null;
-  const setNavigation = useCallback((page: Navigation) => {
+  const setNavigation = useCallback((page: Navigation, activityTarget?: ActivityTarget) => {
     setSetupOrigin(null);
-    selectPage(page);
+    selectPage(page, activityTarget);
   }, [selectPage]);
   const [startupAttempt, setStartupAttempt] = useState(0);
   const [windowFocused, setWindowFocused] = useState(true);
@@ -374,5 +375,5 @@ export function useDesktopWorkspace() {
     }
   };
 
-  return { state, activity, chatgptActivityQueryStatus, navigation, previousPage, setNavigation, refreshing: refreshing || runtimeObservations > 0, preserveWorkspacePollDeadline: runtimeObservations > 0 && !refreshing, error, setError, cancelSubmittingId, showSetup, setupOrigin, closeSetup, setStartupAttempt, mainRef, commitState, openSetup, refresh, resumeRuntime, cancelCurrentOperation, runStateOperation };
+  return { state, activity, chatgptActivityQueryStatus, navigation, previousPage, activityTarget, setNavigation, refreshing: refreshing || runtimeObservations > 0, preserveWorkspacePollDeadline: runtimeObservations > 0 && !refreshing, error, setError, cancelSubmittingId, showSetup, setupOrigin, closeSetup, setStartupAttempt, mainRef, commitState, openSetup, refresh, resumeRuntime, cancelCurrentOperation, runStateOperation };
 }

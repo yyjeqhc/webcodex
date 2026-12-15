@@ -31,7 +31,7 @@ export function formatUpdateBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-export function UpdateWorkflow({ updates, banner = false }: { updates: RuntimeUpdates; banner?: boolean }) {
+export function UpdateWorkflow({ updates, banner = false, compact = false }: { updates: RuntimeUpdates; banner?: boolean; compact?: boolean }) {
   const u = useUpdateText(); const s = u; const status = updates.status; const update = updates.local?.view.download ?? status?.download;
   const [reviewedOperation, setReviewedOperation] = useState<string | null>(null);
   const [openError, setOpenError] = useState(false); const [confirmation, setConfirmation] = useState<UpdateConfirmation | null>(null);
@@ -107,7 +107,7 @@ export function UpdateWorkflow({ updates, banner = false }: { updates: RuntimeUp
       {status?.latest && <button type="button" className="secondary-button" onClick={() => {
         setOpenError(false); void desktopApi.openLatestRelease().catch(() => setOpenError(true));
       }}>{s(status.latest.compatibility === "desktop_required" ? "View Desktop release" : "View release")}</button>}
-      {!pending && !recovery && !installing && !durable && <button type="button" className="text-button" disabled={updates.actionBusy} onClick={() => { close(); void updates.remindLater(); }}>{s(ready ? "Later" : "Remind me later")}</button>}
+      {!compact && !pending && !recovery && !installing && !durable && <button type="button" className="text-button" disabled={updates.actionBusy} onClick={() => { close(); void updates.remindLater(); }}>{s(ready ? "Later" : "Remind me later")}</button>}
     </div>
     {openError && <p role="status">{s("Unable to open this location.")}</p>}
     {confirmation && <section ref={dialog} className="update-confirmation" role="alertdialog" aria-modal="true" aria-labelledby={title} onKeyDown={event => {

@@ -59,10 +59,10 @@ export function RuntimeConsolePanel({ state, onSettings }: { state: DesktopState
     {!data && !error && <p role="status">{p("loading")}</p>}
     {data && !available && <p className="workspace-notice">{p("consoleRemoteHelp")}</p>}
     {data && available && state.readiness.server !== "ready" && <div className="shell-notice warning"><p>{p("consoleServerHelp")}</p><button type="button" className="secondary-button" onClick={onSettings}>{p("runtimeAndServices")}</button></div>}
-    {data && available && <div className="console-account">
-      <h2>{p("consoleAccount")}</h2><p className="field-help">{p(canCopy ? "consoleAccountHelp" : "consoleCredentialUnavailable")}</p>
+    {data && available && <details className="console-account">
+      <summary>{p("consoleAccount")}</summary><p className="field-help">{p(canCopy ? "consoleAccountHelp" : "consoleCredentialUnavailable")}</p>
       {canCopy && <RuntimeCredentialCopy state={state} snapshot={data} disabled={disabled} />}
-    </div>}
+    </details>}
     {errorCard}
   </section>;
 }

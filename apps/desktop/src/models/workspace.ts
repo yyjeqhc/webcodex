@@ -11,6 +11,9 @@ export interface WorkflowSession {
   overview: { attention: Attention; reported_progress?: { text: string; reported_at: number }; validation?: { state: string; unresolved_failure_count?: number; history_complete?: boolean } };
   activity?: SessionActivity[]; activity_truncated?: boolean;
 }
+export type ProjectSessionTarget = { contextKey: string; projectId: string };
+export type ActivityTarget = "system" | "sessions" | "attention" | ProjectSessionTarget;
+
 export interface WorkspaceProject {
   client_id?: string; agent_status?: string;
   id: string; name?: string; path?: string; connected: boolean;

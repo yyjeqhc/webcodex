@@ -43,7 +43,7 @@ try {
   await page.setViewportSize({width,height:900});
   await page.goto(fixture.url+'/desktop/');
   await page.locator('[data-webcodex-action="navigate-extensions"]').click();
-  await page.getByRole('button',{name:'Add Coding Agent',exact:true}).click();
+  await page.getByRole('button',{name:'Add coding agent',exact:true}).click();
   const dialog=page.getByRole('dialog');await dialog.waitFor();
   const bounds=await dialog.evaluate(element=>{
    const rect=element.getBoundingClientRect();const header=element.querySelector('.mantine-Modal-header').getBoundingClientRect();

@@ -50,6 +50,7 @@ export interface TunnelConnection {
   logs: { timestamp_ms: number; event: string }[];
 }
 export interface ConnectionsSnapshot {
+  cloudflare_ingress_port?: number;
   profiles: TunnelConnection[];
   running: number;
   needs_attention: number;

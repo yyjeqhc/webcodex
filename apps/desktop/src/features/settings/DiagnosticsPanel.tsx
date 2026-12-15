@@ -14,13 +14,13 @@ import { WorkspaceDialog } from "../workspace/WorkspaceDialog";
 import { ContinuationFacts } from "../activity/ContinuationFacts";
 import { DesktopErrorAlert } from "../../components/DesktopErrorAlert";
 
-type DiagnosticsProps = { state: DesktopState; onState: (state: DesktopState) => void; onActivity?: () => void; onRuntime?: () => void; onConnection?: () => void };
+type DiagnosticsProps = { status?: React.ReactNode; state: DesktopState; onState: (state: DesktopState) => void; onActivity?: () => void; onRuntime?: () => void; onConnection?: () => void };
 
 export function DiagnosticsPanel(props: DiagnosticsProps) {
   return <DiagnosticsContents key={desktopIdentity(props.state)} {...props} />;
 }
 
-function DiagnosticsContents({ state, onState, onActivity, onRuntime, onConnection }: DiagnosticsProps) {
+function DiagnosticsContents({ status, state, onState, onActivity, onRuntime, onConnection }: DiagnosticsProps) {
   const s = useShellText(); const p = useProduct(); const c = useConnectionsTools();
   const [data, setData] = useState<DiagnosticSnapshot | null>(null);
   const [mode, setMode] = useState<TraceMode>("off");
@@ -150,6 +150,7 @@ function DiagnosticsContents({ state, onState, onActivity, onRuntime, onConnecti
       {onActivity && <div><p>{p("activityTroubleshootingHelp")}</p><button type="button" className="secondary-button" onClick={onActivity}>{p("activity")}</button></div>}
       {onRuntime && <div><p>{p("serviceRecoveryHelp")}</p><button type="button" className="secondary-button" onClick={onRuntime}>{p("runtimeAndServices")}</button></div>}
     </div>
+    {status}
     {!data && !error && <p role="status">{s("Loading…")}</p>}
     {data && <>
       {data.configuration.reason_code && <section className="shell-notice warning" role="alert">

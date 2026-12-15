@@ -14,8 +14,8 @@ import { Languages } from "lucide-react";
 export type Navigation = "home" | "projects" | "connection" | "extensions" | "activity" | "settings" | "console";
 export const NAVIGATION: Navigation[] = ["home", "projects", "activity", "connection", "extensions", "settings", "console"];
 const NAVIGATION_GROUPS: Array<{ label: "nav.work" | "nav.configure"; items: Navigation[] }> = [
-  { label: "nav.work", items: ["home", "projects", "activity", "console"] },
-  { label: "nav.configure", items: ["connection", "extensions", "settings"] },
+  { label: "nav.work", items: ["home", "projects", "activity"] },
+  { label: "nav.configure", items: ["connection", "extensions", "settings", "console"] },
 ];
 export function Sidebar({ state, navigation, setNavigation }: { state: DesktopState; navigation: Navigation; setNavigation: (page: Navigation) => void }) {
   const selectionRef = useRef<HTMLElement | null>(null);

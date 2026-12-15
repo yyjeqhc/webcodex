@@ -41,5 +41,6 @@
 .gemini-endpoint-pending p { margin: 0; font-size: 14px; color: var(--ui-text-secondary); overflow-wrap: anywhere; line-height: 1.55; }
 .gemini-endpoint-pending code { overflow-wrap: anywhere; }
 .gemini-mcp-address { display: flex; flex-wrap: wrap; align-items: center; gap: var(--ui-space-2); padding: var(--ui-space-3); border: 1px solid var(--ui-border); border-radius: var(--ui-radius-sm); }
+.gemini-mcp-address p { margin: 0; }
 .gemini-mcp-address strong { width: 100%; font-size: 14px; }
-.gemini-mcp-address code { min-width: 0; overflow-wrap: anywhere; }
+.gemini-mcp-address code { user-select: all; min-width: 0; overflow-wrap: anywhere; }

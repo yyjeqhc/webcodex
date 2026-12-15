@@ -44,6 +44,7 @@ beforeEach(() => {
   vi.clearAllMocks(); localStorage.clear(); localStorage.setItem("webcodex.desktop.locale", "en-US");
   native.invoke.mockImplementation(async (_name, args) => {
     if (args.request.kind === "overview") return { client_id: "fixture-runner", projects: [], recent_sessions: { sessions: [] } };
+    if (args.request.kind === "projects") return { projects: [], total: 0, truncated: false };
     if (args.request.kind === "windows") return { windows: [] };
     return { instructions: { files: [], scan_complete: true }, skills: { available: true, catalog: { skills: [] } }, plugins: { available: true, catalog: { plugins: [] } }, can_reload_plugins: true };
   });
@@ -92,6 +93,8 @@ describe("workspace configuration boundaries", () => {
     fireEvent.click(screen.getByRole("button", { name: "Authorize folder" }));
     await waitFor(() => expect(api.updateRunnerAllowedRoots).toHaveBeenCalledWith(target, [], ["/Users/fixture", "/Volumes/Work"]));
     await waitFor(() => expect(screen.getAllByText("/Volumes/Work").length).toBeGreaterThanOrEqual(1));
+    expect(screen.getByText("Effective access")).toBeVisible();
+    fireEvent.click(screen.getByText("Runner allowed folders"));
     fireEvent.click(screen.getByRole("button", { name: "Remove access: /Volumes/Work" }));
     await waitFor(() => expect(api.updateRunnerAllowedRoots).toHaveBeenLastCalledWith(target, ["/Users/fixture", "/Volumes/Work"], ["/Users/fixture"]));
     expect(screen.queryByRole("button", { name: "Remove access: /Users/fixture" })).not.toBeInTheDocument();
@@ -108,7 +111,8 @@ describe("workspace configuration boundaries", () => {
       allow_cwd_anywhere: false,
     };
     render(wrap(<FileAccessHarness />));
-    expect(screen.getByText("Current default access")).toBeInTheDocument();
+    fireEvent.click(screen.getByText("Runner allowed folders"));
+    expect(screen.getByText("Current default access")).toBeVisible();
     expect(screen.getByText("Additional authorized folders")).toBeInTheDocument();
     expect(screen.getAllByText("E:\\")).toHaveLength(2);
     expect(screen.queryByText("\\\\?\\E:\\")).not.toBeInTheDocument();
@@ -353,9 +357,9 @@ it("preserves capability-first tabs and Coding-only authorization after the shar
   expect(screen.getAllByRole("tab").map(tab => tab.textContent)).toEqual(["Coding agents", "SSH resources", "MCP servers", "Native Plugins", "Skills", "Instructions"]);
   expect(screen.getByRole("tab", { name: "Coding agents" })).toHaveAttribute("aria-selected", "true");
   expect(screen.queryByRole("button", { name: /^Projects:/ })).not.toBeInTheDocument();
-  fireEvent.click(await screen.findByRole("button", { name: "Authorize Runner Capabilities" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Authorize Runner capabilities" }));
   expect(api.authorizeRunnerCapabilities).not.toHaveBeenCalled();
-  fireEvent.click(screen.getByRole("button", { name: "Confirm Authorize Runner Capabilities" }));
+  fireEvent.click(screen.getByRole("button", { name: "Confirm Runner authorization" }));
   await waitFor(() => expect(api.authorizeRunnerCapabilities).toHaveBeenCalledExactlyOnceWith(target));
   expect(api.sshResources).not.toHaveBeenCalled();
   await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());

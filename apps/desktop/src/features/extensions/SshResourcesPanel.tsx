@@ -93,19 +93,19 @@ export function SshResourcesPanel({ state, onState, settings, onRestarted }: {
   const needsRestart = restartRequired || Boolean(inventory?.resources.some(resource => resource.pending_restart));
   const visibleError = error ?? inventory?.error_kind;
   return <div role="presentation" aria-busy={busy}>
-    <div className="extension-toolbar"><button type="button" className="primary-button" aria-label="Add SSH Resource" disabled={disabled || !settings || !inventory?.available} onClick={() => void observe("add")}>{r("addSshResource")}</button><button type="button" className="secondary-button" aria-label="Refresh SSH Resources" disabled={disabled} onClick={() => void observe()}>{p("refresh")}</button></div>
-    <p className="workspace-notice">{r("sshPrivacy")}</p>
+    <div className="extension-toolbar"><button type="button" className="primary-button" disabled={disabled || !settings || !inventory?.available} onClick={() => void observe("add")}>{r("addSshResource")}</button><button type="button" className="secondary-button" aria-label={r("refreshSsh")} disabled={disabled} onClick={() => void observe()}>{p("refresh")}</button></div>
+    {inventory?.available && inventory.resources.length > 0 && <p className="workspace-notice">{r("sshPrivacy")}</p>}
     {visibleError && <p role="alert" className="workspace-notice">{r(errorText(visibleError))}</p>}
     <RunnerCapabilityAuthorization settings={settings} capability="ssh_resources" disabled={disabled} onAuthorized={() => void observe()} />
     {!inventory && !visibleError && <p role="status">{p("loading")}</p>}
-    {needsRestart && <div className="extension-apply-bar" role="status"><span>{r("restartRequired")}</span><button type="button" className="secondary-button" aria-label="Restart Runner" disabled={disabled || !settings?.can_restart} onClick={() => void restart()}>{p("restartRunner")}</button></div>}
+    {needsRestart && <div className="extension-apply-bar" role="status"><span>{r("restartRequired")}</span><button type="button" className="secondary-button" disabled={disabled || !settings?.can_restart} onClick={() => void restart()}>{p("restartRunner")}</button></div>}
     {inventory?.available && inventory.resources.map(resource => <article className="extension-row" key={resource.name} aria-labelledby={`ssh-resource-${resource.name}`} data-ssh-resource-name={resource.name}>
       <div><h3 id={`ssh-resource-${resource.name}`}>{resource.name}</h3><p>{r(resource.source)} · {resource.active ? r("active") : c("configured")}{resource.pending_restart ? ` · ${r("restartRequired")}` : ""}{resource.source === "static" ? ` · ${r("readOnly")}` : ""}</p></div>
-      {resource.source === "managed" && <button type="button" className="text-button" aria-label={`Remove ${resource.name}`} disabled={disabled || !inventory.observation_id} onClick={() => void observe(resource)}>{c("remove")}</button>}
+      {resource.source === "managed" && <button type="button" className="text-button" aria-label={`${c("remove")} ${resource.name}`} disabled={disabled || !inventory.observation_id} onClick={() => void observe(resource)}>{c("remove")}</button>}
     </article>)}
     {inventory?.available && !inventory.resources.length && <p className="workspace-empty">{r("noResources")}</p>}
     {editor && <SshResourceEditor observed={editor} busy={disabled} onClose={() => setEditor(null)} onSubmit={request => void mutate(() => desktopApi.registerSshResource(request))} />}
-    {deleting && <WorkspaceDialog title={`${c("remove")} ${deleting.resource.name}`} onClose={() => setDeleting(null)} busy={busy}><p>{r("removeResourceHelp")}</p><div className="connection-actions"><button type="button" className="danger-button" aria-label={`Confirm Remove ${deleting.resource.name}`} disabled={disabled} onClick={() => void mutate(() => desktopApi.removeSshResource(deleting.expected, deleting.observationId, deleting.resource.name))}>{c("remove")}</button><button type="button" className="secondary-button" disabled={disabled} onClick={() => setDeleting(null)}>{p("cancel")}</button></div></WorkspaceDialog>}
+    {deleting && <WorkspaceDialog title={`${c("remove")} ${deleting.resource.name}`} onClose={() => setDeleting(null)} busy={busy}><p>{r("removeResourceHelp")}</p><div className="connection-actions"><button type="button" className="danger-button" aria-label={`${r("confirmRemoval")} ${deleting.resource.name}`} disabled={disabled} onClick={() => void mutate(() => desktopApi.removeSshResource(deleting.expected, deleting.observationId, deleting.resource.name))}>{c("remove")}</button><button type="button" className="secondary-button" disabled={disabled} onClick={() => setDeleting(null)}>{p("cancel")}</button></div></WorkspaceDialog>}
   </div>;
 }
 
@@ -120,10 +120,10 @@ function SshResourceEditor({ observed, busy, onSubmit, onClose }: {
   };
   return <WorkspaceDialog title={r("addSshResource")} onClose={onClose} busy={busy}>
     <form className="profile-editor" onSubmit={submit}>
-      <div className="field-group"><label htmlFor="ssh-resource-name">{r("resourceName")}</label><input id="ssh-resource-name" aria-label="Resource Name" value={name} onChange={event => setName(event.target.value)} required maxLength={80} disabled={busy} autoFocus spellCheck={false} /></div>
-      <div className="field-group"><label htmlFor="ssh-resource-target">{r("target")}</label><input id="ssh-resource-target" aria-label="Target" value={target} onChange={event => setTarget(event.target.value)} required maxLength={512} disabled={busy} autoComplete="off" spellCheck={false} placeholder="special" aria-describedby="ssh-target-help" /><small id="ssh-target-help">{r("targetHelp")}</small></div>
-      <div className="field-group"><label htmlFor="ssh-resource-cwd">{r("defaultCwd")}</label><input id="ssh-resource-cwd" aria-label="Default Working Directory" value={cwd} onChange={event => setCwd(event.target.value)} maxLength={4096} disabled={busy} autoComplete="off" spellCheck={false} /></div>
-      <div className="connection-actions"><button type="submit" className="primary-button" aria-label="Save" disabled={busy}>{p("save")}</button><button type="button" className="secondary-button" disabled={busy} onClick={onClose}>{p("cancel")}</button></div>
+      <div className="field-group"><label htmlFor="ssh-resource-name">{r("resourceName")}</label><input id="ssh-resource-name" value={name} onChange={event => setName(event.target.value)} required maxLength={80} disabled={busy} autoFocus spellCheck={false} /></div>
+      <div className="field-group"><label htmlFor="ssh-resource-target">{r("target")}</label><input id="ssh-resource-target" value={target} onChange={event => setTarget(event.target.value)} required maxLength={512} disabled={busy} autoComplete="off" spellCheck={false} placeholder="special" aria-describedby="ssh-target-help" /><small id="ssh-target-help">{r("targetHelp")}</small></div>
+      <div className="field-group"><label htmlFor="ssh-resource-cwd">{r("defaultCwd")}</label><input id="ssh-resource-cwd" value={cwd} onChange={event => setCwd(event.target.value)} maxLength={4096} disabled={busy} autoComplete="off" spellCheck={false} /></div>
+      <div className="connection-actions"><button type="submit" className="primary-button" disabled={busy}>{p("save")}</button><button type="button" className="secondary-button" disabled={busy} onClick={onClose}>{p("cancel")}</button></div>
     </form>
   </WorkspaceDialog>;
 }

@@ -96,6 +96,17 @@ export function UpdateBanner({ updates }: { updates: RuntimeUpdates }) {
   const durable = updates.local?.view.upgrade || updates.local?.view.restart_required;
   if ((!notice || !updates.status?.show_banner) && !pending && !recovery && !durable) return null;
   const version = pending ? updates.status?.download.version : notice?.version ?? updates.local?.view.upgrade?.version;
+  const download = updates.local?.view.download ?? updates.status?.download;
+  const simple = notice && !durable && !pending && !recovery && !updates.actionError && !updates.localError
+    && !download?.pending_install && !updates.local?.view.blockers.length && !download?.error_kind && !download?.cancelled && (!download || download.phase === "idle" || download.phase === "available");
+  if (simple) return <aside className="runtime-update-banner">
+    <details key={version}>
+      <summary>{s("Stable update")} · WebCodex {version}</summary>
+      {notice.compatibility === "desktop_required" && <p>{s("This release requires a Desktop update.")}</p>}
+      <UpdateWorkflow updates={updates} banner compact />
+    </details>
+    <button type="button" className="text-button" disabled={updates.actionBusy} onClick={() => void updates.remindLater()}>{s("Remind me later")}</button>
+  </aside>;
   return <aside className="runtime-update-banner" aria-label={version ? `WebCodex ${version}` : s("Stable update")}>
     <div><strong>{version ? `WebCodex ${version}` : s("Stable update")}</strong>{notice && !recovery && <p>{s(notice.compatibility === "runtime_compatible" ? "Your current Desktop can use this Runtime update." : notice.compatibility === "desktop_required" ? "This release requires a Desktop update." : "A new stable WebCodex release is available.")}</p>}</div>
     <UpdateWorkflow updates={updates} banner />

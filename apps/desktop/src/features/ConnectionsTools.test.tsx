@@ -99,6 +99,7 @@ describe("Connections + Tools control surfaces", () => {
     expect(api.diagnostics).not.toHaveBeenCalled();
     api.diagnostics.mockResolvedValue({resources: ["runtime_console"], can_copy_console_credential: true, credential_copy_fence: "gemini-owner-fence"});
     api.copyRuntimeConsoleCredential.mockResolvedValue(undefined);
+    fireEvent.click(screen.getByText("Connection steps"));
     fireEvent.click(screen.getByRole("button", {name: "Copy WebCodex sign-in credential"}));
     const confirmCopy = await screen.findByRole("button", {name: "Copy sensitive credential"});
     await waitFor(() => expect(confirmCopy).toBeEnabled());
@@ -145,8 +146,10 @@ describe("Connections + Tools control surfaces", () => {
   });
 
   it("opens the existing Named editor with app registration and Server ownership selected", () => {
-    render(<Harness mode="connections" initial={{ ...state(), persistent_environment:"local", connections:connectionSnapshot() }} />);
+    render(<Harness mode="connections" initial={{ ...state(), persistent_environment:"local", connections:{...connectionSnapshot(), cloudflare_ingress_port: 37168} }} />);
     fireEvent.click(screen.getByRole("button", {name:"Use a fixed address"}));
+    expect(screen.getByText("http://127.0.0.1:37168")).toBeVisible();
+    expect(screen.queryByRole("button", {name: "Copy MCP address"})).toBeNull();
     expect(screen.getByLabelText("Fixed HTTPS origin")).toBeInTheDocument();
     expect(screen.getByRole("checkbox", {name:"Allow automatic OAuth client registration"})).toBeChecked();
     expect(screen.getByDisplayValue("embedded")).toBeChecked();

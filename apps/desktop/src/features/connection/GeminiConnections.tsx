@@ -48,23 +48,25 @@ export function GeminiConnections({ state, profiles, preparation, busy, preparin
         <button type="button" className="primary-button" disabled={busy} onClick={() => onPrepare(null)}>{c("connectGemini")}</button>
       </>}
       {selected && <CloudflareConnectionCard
+        ingressPort={state.topology?.server.kind === "local" ? state.connections?.cloudflare_ingress_port : undefined}
         profile={selected} canStart={canStart} busy={busy} onEdit={() => onEdit(selected)} onDelete={() => onDelete(selected)}
         onRepair={onRepair} onRestartServer={onRestartServer} onEnableRegistration={() => onPrepare(selected)} />}
-      <details className="connection-details"><summary>{c("profileOptions")}</summary>
+      {!named && <button type="button" className="secondary-button" disabled={busy} onClick={chooseAlternative}>{c("fixedAddress")}</button>}
+      {(profiles.length > 1 || named) && <details className="connection-details"><summary>{c("profileOptions")}</summary>
         {profiles.length > 1 && <label>{c("chooseProfile")} <select disabled={busy} value={selected?.id} onChange={event => setSelection({id: event.currentTarget.value})}>
           {profiles.map(profile => <option key={profile.id} value={profile.id}>{profile.name}</option>)}
         </select></label>}
-        <button type="button" className="secondary-button" disabled={busy} onClick={chooseAlternative}>{c(named ? "quickTrial" : "fixedAddress")}</button>
-      </details>
+        {named && <button type="button" className="secondary-button" disabled={busy} onClick={chooseAlternative}>{c("quickTrial")}</button>}
+      </details>}
     </>}
-    <div className="connection-guide" aria-label={c("geminiSteps")}>
-      <h3>{c("geminiSteps")}</h3>
+    <details className="connection-guide connection-details">
+      <summary>{c("geminiSteps")}</summary>
       <p>{c("geminiInstructions")}</p>
       {canStart && selected && state.topology?.server.kind === "local" && <div className="gemini-sign-in">
         <p className="field-help">{c("geminiCredentialHelp")}</p>
         <RuntimeCredentialCopy state={state} disabled={busy} label={c("copyWebcodexCredential")} copiedLabel={c("geminiCredentialCopied")} />
       </div>}
       <details className="connection-details"><summary>{c("geminiRequirements")}</summary><p>{c("geminiEligibility")}</p></details>
-    </div>
+    </details>
   </section>;
 }

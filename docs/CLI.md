@@ -49,6 +49,7 @@ services. [Lifecycle and compatibility details](implementation/personal-environm
 | `status --json` / `doctor --json` | Inspect saved configuration, Server reachability, Runner/project readiness, and structured diagnostics. |
 | `start COMPONENT` / `stop COMPONENT` / `restart COMPONENT` | Explicitly manage an environment-owned `server`, `runner`, or standalone `tunnel`; use `--profile NAME` for a named standalone Tunnel. |
 | `configure-tunnel [PROFILE] --host embedded\|standalone [--credentials-file PATH]` | Create a named profile directly under the Server lifecycle or as a separate service. Credentials come only from hidden input or a protected file. |
+| `configure-tunnel PROFILE --expected-revision N --protocol auto\|http2\|quic` | Select the Cloudflare Named transport for the next launch. Omitting this option preserves the saved choice and defaults to auto for new profiles. |
 | `tunnel-status [PROFILE]` | Inspect the exact profile identity, owner, readiness and whether an explicit Server restart is required. |
 | `tunnel-host PROFILE --host embedded\|standalone` | Transfer an existing profile only after the previous owner is cleanly stopped and, for standalone, uninstalled. |
 | `repair-user-credential [--token-file PATH]` | Verify and replace the saved user credential without pairing or changing service state. |

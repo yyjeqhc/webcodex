@@ -7,6 +7,22 @@ use crate::*;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+/// Desired cloudflared edge transport. The connector negotiates Auto.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum CloudflareProtocol {
+    #[default]
+    Auto,
+    Http2,
+    Quic,
+}
+
+impl CloudflareProtocol {
+    fn is_auto(&self) -> bool {
+        *self == Self::Auto
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TunnelProvider {
@@ -15,6 +31,8 @@ pub enum TunnelProvider {
     CloudflareNamed {
         public_origin: String,
         tunnel_id: String,
+        #[serde(default, skip_serializing_if = "CloudflareProtocol::is_auto")]
+        protocol: CloudflareProtocol,
     },
     CloudflareQuick,
 }
@@ -349,6 +367,7 @@ pub(crate) fn validate_provider(provider: &TunnelProvider) -> SetupResultValue<(
     if let TunnelProvider::CloudflareNamed {
         public_origin,
         tunnel_id,
+        ..
     } = provider
     {
         let parsed = url::Url::parse(public_origin)

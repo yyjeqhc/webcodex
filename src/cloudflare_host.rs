@@ -90,11 +90,16 @@ pub async fn run_cloudflare_tunnel_with_stop(
             .map_err(|error| error.code.to_owned())?;
         let deadline = Instant::now() + Duration::from_secs(60);
         let (origin, mut transport) = match &profile.provider {
-            TunnelProvider::CloudflareNamed { public_origin, .. } => (
+            TunnelProvider::CloudflareNamed {
+                public_origin,
+                protocol,
+                ..
+            } => (
                 public_origin.clone(),
                 CloudflareTransport::start_named(
                     &binary,
                     public_origin,
+                    *protocol,
                     profile
                         .token_file
                         .as_deref()

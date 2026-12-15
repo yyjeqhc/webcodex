@@ -171,7 +171,7 @@ mod real_process {
         // start_quick and version verification have separate end-to-end coverage;
         // their process startup must not consume this phase's short deadline.
         let transport =
-            CloudflareTransport::spawn(binary, Some("http://localhost:2345"), None).unwrap();
+            CloudflareTransport::spawn(binary, Launch::Quick("http://localhost:2345")).unwrap();
         let pid = descendant(pid_file).await;
         (transport, pid)
     }
@@ -311,23 +311,40 @@ mod real_process {
     #[tokio::test]
     #[ignore = "real process lifecycle evidence; run cloudflare_transport::tests::real_process with --ignored --test-threads=1"]
     async fn cloudflare_real_process_named_uses_only_private_token_file_and_empty_config() {
-        let (_directory,binary) = fixture("case \"$*\" in *'--no-autoupdate run --token-file '*) ;; *) exit 90;; esac\n[ \"$1\" = tunnel ] && [ \"$2\" = --config ] || exit 91\n[ \"$(cat \"$3\")\" = '{}' ] || exit 92\nfor arg; do last=\"$arg\"; done\n[ \"$(cat \"$last\")\" = 'private-fixture-token' ] || exit 93\necho 'Registered tunnel connection' >&2\nwhile :; do sleep 1; done");
-        let token_dir = tempfile::tempdir().unwrap();
-        let token_file = token_dir.path().join("token");
-        write_new_private(&token_file, b"private-fixture-token").unwrap();
-        let mut transport = CloudflareTransport::start_named(
-            &binary,
-            "https://mcp.example.test",
-            &token_file,
-            Instant::now() + Duration::from_secs(3),
-        )
-        .await
-        .unwrap();
-        let owned_dir = transport._directory.path().to_path_buf();
-        assert!(owned_dir.join("tunnel-token").is_file());
-        transport.stop().await.unwrap();
-        drop(transport);
-        assert!(!owned_dir.exists());
+        for (protocol, flags) in [
+            (CloudflareProtocol::Auto, ""),
+            (CloudflareProtocol::Http2, "--protocol http2 "),
+            (CloudflareProtocol::Quic, "--protocol quic "),
+        ] {
+            let (_directory, binary) = fixture(&format!(
+                r#"
+[ "$1" = tunnel ] && [ "$2" = --config ] || exit 91
+[ "$(cat "$3")" = '{{}}' ] || exit 92
+shift 3
+for arg; do last="$arg"; done
+[ "$*" = "--no-autoupdate {flags}run --token-file $last" ] || exit 90
+[ "$(cat "$last")" = 'private-fixture-token' ] || exit 93
+echo 'Registered tunnel connection' >&2
+while :; do sleep 1; done"#
+            ));
+            let token_dir = tempfile::tempdir().unwrap();
+            let token_file = token_dir.path().join("token");
+            write_new_private(&token_file, b"private-fixture-token").unwrap();
+            let mut transport = CloudflareTransport::start_named(
+                &binary,
+                "https://mcp.example.test",
+                protocol,
+                &token_file,
+                Instant::now() + Duration::from_secs(3),
+            )
+            .await
+            .unwrap();
+            let owned_dir = transport._directory.path().to_path_buf();
+            assert!(owned_dir.join("tunnel-token").is_file());
+            transport.stop().await.unwrap();
+            drop(transport);
+            assert!(!owned_dir.exists());
+        }
     }
 
     #[tokio::test]

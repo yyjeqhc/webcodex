@@ -41,6 +41,7 @@ pub mod service;
 pub mod session_service;
 mod storage;
 mod tunnel;
+pub mod tunnel_process;
 mod tunnel_recovery;
 pub use tunnel_recovery::{TunnelRecoveryObservation, TunnelRecoveryRequest};
 mod types;

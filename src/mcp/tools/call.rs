@@ -236,6 +236,24 @@ impl ParsedCall {
                 )));
             }
         };
+        // ChatGPT may retain the pre-rename discovery snapshot. Normalize only
+        // these direct calls before ordinary surface, scope and schema checks.
+        if !cli {
+            match params.name.as_str() {
+                "runtime_status" => params.name = "get_runtime_status".into(),
+                "tool_manifest" => params.name = "read_tool_manifest".into(),
+                _ => {}
+            }
+            if params.name == "read_tool_manifest" {
+                if let Some(name) = params.arguments.get_mut("tool_name") {
+                    match name.as_str() {
+                        Some("runtime_status") => *name = json!("get_runtime_status"),
+                        Some("tool_manifest") => *name = json!("read_tool_manifest"),
+                        _ => {}
+                    }
+                }
+            }
+        }
         // OpenAI's search contract is a host-only adapter. It composes the ordinary
         // authorized resource service and never becomes a generic runtime gateway.
         if params.name == "search_mentions" {

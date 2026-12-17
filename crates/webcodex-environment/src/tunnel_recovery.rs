@@ -38,21 +38,14 @@ fn error(code: &str) -> SetupDiagnostic {
         _ => "Re-run read-only recovery diagnosis for this Environment and Profile; retain the fence/archive and do not replay uncertain writes",
     })
 }
-fn owner_absent(pid: u32) -> bool {
+fn owner_absent(pid: u32, started: Option<u64>) -> bool {
     #[cfg(unix)]
     {
-        let Ok(pid) = i32::try_from(pid) else {
-            return false;
-        };
-        // EPERM, a reused PID, or any unknown result must remain occupied.
-        unsafe {
-            libc::kill(pid, 0) == -1
-                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-        }
+        crate::tunnel_process::unix_owner_absent(pid, started)
     }
     #[cfg(not(unix))]
     {
-        let _ = pid;
+        let _ = (pid, started);
         false
     }
 }
@@ -72,7 +65,7 @@ trait RecoveryServices {
         &self,
         spec: &service::ServiceSpec,
     ) -> Result<Option<u32>, service::ServiceError>;
-    fn owner_absent(&self, pid: u32) -> bool;
+    fn owner_absent(&self, pid: u32, started: Option<u64>) -> bool;
 }
 struct NativeRecoveryServices;
 impl RecoveryServices for NativeRecoveryServices {
@@ -94,8 +87,8 @@ impl RecoveryServices for NativeRecoveryServices {
     ) -> Result<Option<u32>, service::ServiceError> {
         ServiceManager::running_pid(spec)
     }
-    fn owner_absent(&self, pid: u32) -> bool {
-        owner_absent(pid)
+    fn owner_absent(&self, pid: u32, started: Option<u64>) -> bool {
+        owner_absent(pid, started)
     }
 }
 
@@ -144,12 +137,13 @@ async fn recover(
         Ok(Some(identity)) => {
             observation.run_id = Some(identity.run_id.clone());
             observation.owner_pid = Some(identity.owner_pid);
-            observation.status = if services.owner_absent(identity.owner_pid) {
-                "tunnel_restart_uncertain"
-            } else {
-                "tunnel_owner_active"
-            }
-            .into();
+            observation.status =
+                if services.owner_absent(identity.owner_pid, identity.owner_started) {
+                    "tunnel_restart_uncertain"
+                } else {
+                    "tunnel_owner_active"
+                }
+                .into();
             observation.next_action = "Reconcile prior effects, stop the exact owner using the existing service lifecycle, then apply with the observed Environment ID, revision, run ID and --accept-uncertain-effects".into();
         }
         Err(code) => {
@@ -220,7 +214,8 @@ async fn recover(
         binding.tunnel_id.expose(),
         &identity.run_id,
         |pid| {
-            services.owner_absent(pid)
+            pid == identity.owner_pid
+                && services.owner_absent(pid, identity.owner_started)
                 && services.inspect(&owner).is_ok_and(|s| stopped_owned(&s))
                 && (profile.host_mode != TunnelHostMode::Embedded
                     || services

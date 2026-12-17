@@ -248,6 +248,7 @@ impl ErrorDiagnostic {
             "cloudflare_proxy_invalid" => (Tunnel, UserAction, OpenNetworkSettings, false),
             "cloudflare_storage_unavailable"
             | "cloudflare_verification_failed"
+            | "cloudflare_version_check_failed"
             | "cloudflare_version_unsupported"
             | "cloudflare_platform_unsupported"
             | "cloudflare_extraction_failed" => (Tunnel, UserAction, OpenDiagnostics, false),
@@ -256,6 +257,14 @@ impl ErrorDiagnostic {
             | "cloudflare_start_failed"
             | "cloudflare_binary_unavailable"
             | "cloudflare_discovery_unavailable"
+            | "cloudflare_probe_unavailable"
+            | "cloudflare_probe_redirect"
+            | "cloudflare_probe_denied"
+            | "cloudflare_probe_http_404"
+            | "cloudflare_probe_http_502"
+            | "cloudflare_probe_http_503"
+            | "cloudflare_probe_http_530"
+            | "cloudflare_probe_http_error"
             | "cloudflare_forwarding_timeout"
             | "cloudflare_forwarding_mismatch" => (Tunnel, UserAction, CheckConnection, true),
             "cloudflare_environment_required" => (Tunnel, UserAction, OpenSetup, false),

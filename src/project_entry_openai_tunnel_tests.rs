@@ -235,6 +235,15 @@ fn automatic_recovery_never_treats_the_live_host_or_zero_pid_as_absent() {
     assert!(!owner_absent(&identity));
     identity.owner_pid = std::process::id();
     assert!(!owner_absent(&identity));
+    #[cfg(target_os = "macos")]
+    {
+        let started = identity.owner_started.take().expect("Darwin birth time");
+        assert!(!owner_absent(&identity), "legacy marker without birth time");
+        identity.owner_started = Some(started - 1);
+        assert!(owner_absent(&identity), "reused PID");
+        identity.owner_pid = u32::MAX;
+        assert!(!owner_absent(&identity), "invalid PID");
+    }
     #[cfg(windows)]
     {
         let started = identity
@@ -461,4 +470,35 @@ async fn dropping_owner_retains_restart_marker() {
             .code,
         "tunnel_restart_uncertain"
     );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn durable_restart_archives_reused_pid_only_after_lock_release() {
+    use webcodex_openai_tunnel::run_fence::RunIdentity;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let start = || prepared_client(&root, "fixture-local", OpenAiTunnelRecovery::Durable);
+    let (client, guard) = start().unwrap();
+    let marker = guard.path().to_owned();
+    let read = || serde_json::from_slice::<RunIdentity>(&std::fs::read(&marker).unwrap()).unwrap();
+    let mut prior = read();
+    let birth = prior.owner_started.unwrap();
+    assert_eq!(Some(birth), current_owner_started());
+    drop(client);
+    drop(guard);
+    assert!(start().is_err(), "same live process still owns the marker");
+    prior.owner_started = Some(birth - 1);
+    let stale = serde_json::to_vec(&prior).unwrap();
+    std::fs::write(&marker, &stale).unwrap();
+    let (client, guard) = start().unwrap();
+    assert_ne!(read().run_id, prior.run_id);
+    assert_eq!(read().owner_started, Some(birth));
+    assert_eq!(
+        std::fs::read(marker.with_extension("active.recovered").join(prior.run_id)).unwrap(),
+        stale
+    );
+    assert!(start().is_err(), "another owner cannot acquire the lock");
+    drop(client);
+    guard.finish().unwrap();
 }

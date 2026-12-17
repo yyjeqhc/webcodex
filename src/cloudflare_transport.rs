@@ -463,9 +463,26 @@ async fn cloudflared_binary_version_until(
         })
 }
 
+pub(crate) fn start_failure_code(error: ProductError) -> &'static str {
+    match error.code {
+        "tunnel_unavailable" => "cloudflare_start_failed",
+        code => code,
+    }
+}
+
 async fn verify_supported_binary(binary: &Path, deadline: Instant) -> Result<(), ProductError> {
     let deadline = deadline.min(Instant::now() + VERSION_TIMEOUT);
-    if cloudflared_binary_version_until(binary, deadline).await? < MIN_VERSION {
+    let version = match cloudflared_binary_version_until(binary, deadline).await {
+        Err(error) if error.code == "tunnel_unavailable" => {
+            return Err(ProductError::new(
+                "cloudflare_version_check_failed",
+                error.message,
+                Some("Check executable permissions and WEBCODEX_CLOUDFLARED_BIN, then retry."),
+            ));
+        }
+        result => result?,
+    };
+    if version < MIN_VERSION {
         return Err(ProductError::new(
             "cloudflare_version_unsupported",
             "Cloudflare requires cloudflared 2025.4.0 or later",

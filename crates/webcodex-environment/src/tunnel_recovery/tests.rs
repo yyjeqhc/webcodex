@@ -52,7 +52,7 @@ impl RecoveryServices for FixtureServices {
             .get()
             .then(|| std::process::id() + u32::from(self.change_pid && calls > 0)))
     }
-    fn owner_absent(&self, _: u32) -> bool {
+    fn owner_absent(&self, _: u32, _: Option<u64>) -> bool {
         true
     }
 }
@@ -214,5 +214,5 @@ async fn changed_pid_during_readiness_verification_cannot_report_success() {
     assert_eq!(error.code, "tunnel_recovery_owner_changed");
     assert_eq!(services.starts.get(), 1);
     assert!(!marker_present(&root)); // Original evidence remains in the archive.
-    assert!(!owner_absent(std::process::id()));
+    assert!(!owner_absent(std::process::id(), None));
 }

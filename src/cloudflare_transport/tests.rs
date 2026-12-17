@@ -348,6 +348,25 @@ while :; do sleep 1; done"#
     }
 
     #[tokio::test]
+    #[ignore = "spawns a local cloudflared fixture"]
+    async fn cloudflare_failed_version_command_never_starts_the_connector() {
+        let (dir, binary) = fixture("exit 1");
+        let marker = dir.path().join("launched");
+        std::fs::write(&binary, "#!/bin/sh\nif [ \"$1\" = --version ]; then echo untrusted >&2; exit 1; fi\ntouch \"$(dirname \"$0\")/launched\"\n").unwrap();
+        let error = CloudflareTransport::start_quick(
+            &binary,
+            "http://127.0.0.1:2345",
+            Instant::now() + VERSION_TIMEOUT,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(!error.message.contains("untrusted"));
+        assert_eq!(start_failure_code(error), "cloudflare_version_check_failed");
+        assert!(!marker.exists());
+    }
+
+    #[tokio::test]
     #[ignore = "real process lifecycle evidence; run cloudflare_transport::tests::real_process with --ignored --test-threads=1"]
     async fn cloudflare_real_process_version_drains_both_streams_and_cancellation_owns_tree() {
         let (_directory, binary) = fixture("");
@@ -373,4 +392,20 @@ while :; do sleep 1; done"#
         assert!(matches!(task.await, Err(error) if error.is_cancelled()));
         assert_dead(pid).await;
     }
+}
+
+#[tokio::test]
+async fn cloudflare_version_check_failure_is_distinct_from_connector_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let error = verify_supported_binary(
+        &dir.path().join("missing"),
+        Instant::now() + VERSION_TIMEOUT,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(start_failure_code(error), "cloudflare_version_check_failed");
+    assert_eq!(
+        start_failure_code(transport_error("fixture")),
+        "cloudflare_start_failed"
+    );
 }

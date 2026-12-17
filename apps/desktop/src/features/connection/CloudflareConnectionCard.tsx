@@ -121,7 +121,13 @@ function CloudflareProfile({ ingressPort, profile, canStart, busy, onEdit, onDel
   const reason = status?.reason_code ?? failureCode;
   const safeReason = safeIdentifier(reason);
   const identityRepair = reason === "cloudflare_identity_repair_required" || reason === "cloudflare_owner_repair_required" || reason === "cloudflare_runner_unavailable";
-  const routeMismatch = reason === "cloudflare_forwarding_mismatch" || reason === "cloudflare_forwarding_timeout";
+  const probeStatus = /^cloudflare_probe_http_(404|502|503|530)$/.exec(reason ?? "")?.[1];
+  const diagnostic = probeStatus ? c("probeHttp").replace("{status}", probeStatus)
+    : reason === "cloudflare_probe_denied" || reason === "cloudflare_probe_redirect" ? c("probeAccess")
+    : reason === "cloudflare_version_check_failed" ? c("versionCheckFailed")
+    : reason === "cloudflare_probe_unavailable" || reason === "cloudflare_probe_http_error"
+      || reason === "cloudflare_forwarding_mismatch" || reason === "cloudflare_forwarding_timeout" ? t("gemini.forwardFailure")
+    : null;
   const discoveryRetry = reason === "cloudflare_discovery_unavailable";
   const verifying = reason === "cloudflare_discovery_pending";
   const registrationUnavailable = dcr && running && !verifying && !status.registration_available;
@@ -134,12 +140,11 @@ function CloudflareProfile({ ingressPort, profile, canStart, busy, onEdit, onDel
     </div>;
   const advanced = dcr || Boolean(onEnableRegistration);
   const awaitingGeminiUrl = Boolean(onEnableRegistration || dcr) && !origin;
-  const missingUrlReason = reason && cloudflarePreparationMessages[reason] ? t(cloudflarePreparationMessages[reason])
+  const missingUrlReason = diagnostic ?? (reason && cloudflarePreparationMessages[reason] ? t(cloudflarePreparationMessages[reason])
     : reason === "cloudflare_revision_conflict" ? t("gemini.applyConnection")
     : onEnableRegistration && !dcr ? c("publicUrlRegistration")
     : !canStart ? c("publicUrlServer")
     : ingressNotApplied || profile.server_restart_required ? c("serverRestartHelp")
-    : routeMismatch ? t("gemini.forwardFailure")
     : reason === "cloudflare_runner_unavailable" ? t("gemini.runnerOffline")
     : identityRepair ? c("cloudflareIdentityRepair")
     : reason === "cloudflare_binary_unavailable" ? c("installCloudflared")
@@ -147,7 +152,7 @@ function CloudflareProfile({ ingressPort, profile, canStart, busy, onEdit, onDel
     : registrationUnavailable ? c("registrationUnavailable")
     : status?.lifecycle === "disconnected" ? c("publicUrlDisconnected")
     : status?.lifecycle === "stopped" ? c("publicUrlStopped")
-    : c("publicUrlWaiting");
+    : c("publicUrlWaiting"));
   const stateText = actionPending === "stop" ? c("stopping")
     : actionPending || verifying || status?.lifecycle === "starting" ? p("starting")
     : profile.server_restart_required || ingressNotApplied ? c("pendingServerRestart")
@@ -176,6 +181,7 @@ function CloudflareProfile({ ingressPort, profile, canStart, busy, onEdit, onDel
     {!(origin && status?.observed_tool_call) && ((origin && dcr) || !advanced) && <p>{status?.observed_authorization ? c("oauthObserved") : c(dcr ? "awaitAuthorization" : "oauthNotObserved")}</p>}
     {origin && status?.observed_tool_call && <p>{c("toolObserved")}</p>}
     {registrationUnavailable && <p role="status">{c(discoveryRetry ? "discoveryRetry" : "registrationUnavailable")}</p>}
+    {!awaitingGeminiUrl && diagnostic && <p role="alert">{diagnostic}</p>}
     {!awaitingGeminiUrl && reason === "cloudflare_binary_unavailable" && <p role="alert">{c("installCloudflared")}</p>}
     {reason === "cloudflare_already_active" && <p role="alert">{c("otherCloudflareActive")}</p>}
     {profile.server_restart_required && <p role="status">{c("profileRestartHelp")}</p>}

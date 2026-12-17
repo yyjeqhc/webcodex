@@ -458,7 +458,11 @@ async fn oauth_configuration_rejects_recreated_profile_before_old_lease_expires(
     assert_stale_oauth_configuration_preserves_current_grants(true).await;
 }
 
-async fn probe_response(body: Vec<u8>, prepared: &PreparedIngress) -> Result<bool, &'static str> {
+async fn probe_response(
+    status: u16,
+    body: Vec<u8>,
+    prepared: &PreparedIngress,
+) -> Result<(), &'static str> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let task = tokio::spawn(async move {
@@ -466,7 +470,7 @@ async fn probe_response(body: Vec<u8>, prepared: &PreparedIngress) -> Result<boo
         let mut request = [0u8; 2048];
         let _ = stream.read(&mut request).await.unwrap();
         let header = format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
         );
         stream.write_all(header.as_bytes()).await.unwrap();
@@ -492,9 +496,23 @@ async fn probe_requires_exact_server_profile_generation_and_nonce_and_bounds_bod
         probe_nonce: "random-nonce".into(),
     };
     assert_eq!(
-        probe_response(serde_json::to_vec(&prepared).unwrap(), &prepared).await,
-        Ok(true)
+        probe_response(200, serde_json::to_vec(&prepared).unwrap(), &prepared).await,
+        Ok(())
     );
+    for (status, reason) in [
+        (302, "cloudflare_probe_redirect"),
+        (403, "cloudflare_probe_denied"),
+        (404, "cloudflare_probe_http_404"),
+        (502, "cloudflare_probe_http_502"),
+        (503, "cloudflare_probe_http_503"),
+        (530, "cloudflare_probe_http_530"),
+        (599, "cloudflare_probe_http_error"),
+    ] {
+        assert_eq!(
+            probe_response(status, b"untrusted".to_vec(), &prepared).await,
+            Err(reason)
+        );
+    }
     for field in [
         "profile_id",
         "server_instance_id",
@@ -508,12 +526,12 @@ async fn probe_requires_exact_server_profile_generation_and_nonce_and_bounds_bod
             json!("stale")
         };
         assert_eq!(
-            probe_response(serde_json::to_vec(&value).unwrap(), &prepared).await,
+            probe_response(200, serde_json::to_vec(&value).unwrap(), &prepared).await,
             Err("cloudflare_forwarding_mismatch")
         );
     }
     assert_eq!(
-        probe_response(vec![b'x'; 4097], &prepared).await,
+        probe_response(200, vec![b'x'; 4097], &prepared).await,
         Err("cloudflare_forwarding_mismatch")
     );
 }
@@ -535,19 +553,19 @@ async fn embedded_quick_forwarding_waits_for_resolution_without_extending_other_
         (
             named.clone(),
             TunnelHostMode::Embedded,
-            Err("cloudflare_forwarding_timeout"),
+            Err("cloudflare_probe_unavailable"),
             60,
         ),
         (
             TunnelProvider::CloudflareQuick,
             TunnelHostMode::Standalone,
-            Err("cloudflare_forwarding_timeout"),
+            Err("cloudflare_probe_unavailable"),
             60,
         ),
         (
             named,
             TunnelHostMode::Standalone,
-            Err("cloudflare_forwarding_timeout"),
+            Err("cloudflare_probe_unavailable"),
             60,
         ),
     ] {
@@ -555,7 +573,7 @@ async fn embedded_quick_forwarding_waits_for_resolution_without_extending_other_
         let ready_at = started + Duration::from_secs(75);
         let result = wait_for_forwarding(forwarding_timeout(&provider, &host_mode), || {
             std::future::ready(if tokio::time::Instant::now() >= ready_at {
-                Ok(true)
+                Ok(())
             } else {
                 Err("cloudflare_probe_unavailable")
             })
@@ -581,7 +599,7 @@ async fn quick_forwarding_deadline_cancels_a_pending_probe() {
             forwarding_timeout(&TunnelProvider::CloudflareQuick, &TunnelHostMode::Embedded),
             || async {
                 let _drop = ProbeDrop(&dropped);
-                std::future::pending::<Result<bool, &'static str>>().await
+                std::future::pending::<Result<(), &'static str>>().await
             }
         )
         .await,
@@ -958,3 +976,68 @@ async fn configured_listener_port_conflict_is_explicit_and_never_reallocated() {
 }
 
 mod registration;
+
+#[tokio::test]
+async fn starting_exposes_only_the_current_probe_before_admission() {
+    use salvo::test::{ResponseExt, TestClient};
+    let fixture = Fixture::new();
+    let control = &fixture.control;
+    let service = Service::new(CloudflareOwner::router(
+        control.clone(),
+        Arc::new(crate::tool_runtime::ToolRuntime::new_for_tests()),
+        Arc::new(crate::oauth_http::AuthorizeSessionStore::new()),
+        Arc::new(crate::server_shutdown::ShutdownCoordinator::default()),
+    ));
+    let url = "https://fixture.trycloudflare.com/.well-known/webcodex-connection";
+    assert_eq!(
+        TestClient::get(url).send(&service).await.status_code,
+        Some(StatusCode::SERVICE_UNAVAILABLE)
+    );
+    let prepared = control.prepare("quick", 1, false, None, None).unwrap();
+    let mut response = TestClient::get(url).send(&service).await;
+    assert_eq!(response.status_code, Some(StatusCode::OK));
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let observed: PreparedIngress = response.take_json().await.unwrap();
+    assert_eq!(observed.probe_nonce, prepared.probe_nonce);
+    assert_eq!(observed.server_instance_id, prepared.server_instance_id);
+    assert_eq!(observed.process_generation, prepared.process_generation);
+    assert_eq!(observed.profile_id, prepared.profile_id);
+    assert!(observed.local_target.is_empty());
+    for path in [
+        "/mcp",
+        "/.well-known/oauth-protected-resource",
+        "/.well-known/oauth-authorization-server",
+    ] {
+        assert_eq!(
+            TestClient::get(format!("https://fixture.trycloudflare.com{path}"))
+                .send(&service)
+                .await
+                .status_code,
+            Some(StatusCode::SERVICE_UNAVAILABLE)
+        );
+    }
+    assert!(control
+        .db
+        .get_active_public_ingress_entry()
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn forwarding_keeps_last_completed_failure_when_final_probe_stalls() {
+    let mut calls = 0;
+    let result = wait_for_forwarding(Duration::from_secs(1), || {
+        calls += 1;
+        let n = calls;
+        async move {
+            match n {
+                1 => Err("cloudflare_probe_unavailable"),
+                2 => Err("cloudflare_probe_http_503"),
+                _ => std::future::pending().await,
+            }
+        }
+    })
+    .await;
+    assert_eq!(result, Err("cloudflare_probe_http_503"));
+    assert_eq!(calls, 3);
+}

@@ -203,6 +203,16 @@ pub(in crate::mcp) async fn handle_call(
     prepared.run(&context, &mut diagnostics).await
 }
 
+// Some ChatGPT sessions retain diagnostic names after discovery changes.
+// Only direct Adaptive calls and their exact manifest lookups use this map.
+fn cached_diagnostic_name(name: &str) -> Option<&'static str> {
+    match name {
+        "runtime_status" => Some("get_runtime_status"),
+        "tool_manifest" => Some("read_tool_manifest"),
+        _ => None,
+    }
+}
+
 impl ParsedCall {
     async fn prepare(
         context: &CallContext<'_>,
@@ -236,24 +246,6 @@ impl ParsedCall {
                 )));
             }
         };
-        // ChatGPT may retain the pre-rename discovery snapshot. Normalize only
-        // these direct calls before ordinary surface, scope and schema checks.
-        if !cli {
-            match params.name.as_str() {
-                "runtime_status" => params.name = "get_runtime_status".into(),
-                "tool_manifest" => params.name = "read_tool_manifest".into(),
-                _ => {}
-            }
-            if params.name == "read_tool_manifest" {
-                if let Some(name) = params.arguments.get_mut("tool_name") {
-                    match name.as_str() {
-                        Some("runtime_status") => *name = json!("get_runtime_status"),
-                        Some("tool_manifest") => *name = json!("read_tool_manifest"),
-                        _ => {}
-                    }
-                }
-            }
-        }
         // OpenAI's search contract is a host-only adapter. It composes the ordinary
         // authorized resource service and never becomes a generic runtime gateway.
         if params.name == "search_mentions" {
@@ -280,6 +272,18 @@ impl ParsedCall {
         // adapter-owned invocation metadata is removed. Specialized gateways keep
         // their existing bounded audit projections below.
         let raw_mcp_arguments = params.arguments.clone();
+        if context.surface == crate::mcp::request_policy::McpSurface::Adaptive {
+            if let Some(name) = cached_diagnostic_name(&params.name) {
+                params.name = name.into();
+            }
+            if params.name == "read_tool_manifest" {
+                if let Some(Value::String(target)) = params.arguments.get_mut("tool_name") {
+                    if let Some(name) = cached_diagnostic_name(target) {
+                        *target = name.into();
+                    }
+                }
+            }
+        }
         let via_adaptive_runtime_gateway = params.name == ADAPTIVE_RUNTIME_GATEWAY_TOOL_NAME;
         if cli && params.arguments.get("_wc").is_some() {
             return Err(McpOutcome::BadRequest(rpc_error(

@@ -626,6 +626,12 @@ async fn chatgpt_cached_diagnostic_names_use_canonical_tools() {
             body["result"]["structuredContent"]["success"], true,
             "{name}: {body}"
         );
+        if name == "tool_manifest" {
+            assert_eq!(
+                body["result"]["structuredContent"]["output"]["name"],
+                "get_runtime_status"
+            );
+        }
     }
 }
 

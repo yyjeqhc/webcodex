@@ -6,9 +6,10 @@
 
 This is a breaking model/API contract change, not a published release. Existing
 package versions and the separate v0.4.4 release branch are not changed here.
-There is no production old-name map, alias registry, redirect, downgrade mode or
-compatibility Cargo feature. Clients must refresh the advertised MCP schema and
-use the new canonical names. Cached old tool invocations fail closed.
+Clients must refresh the advertised MCP schema and use the new canonical names.
+The [compatibility policy](../compatibility-policy.md#rule-and-support-boundary)
+documents the two cached diagnostic names accepted by direct Adaptive MCP calls
+and exact manifest lookups. Other cached old tool invocations fail closed.
 
 ## Removed integration
 
@@ -50,11 +51,11 @@ argument/result field names are separate contracts and are not globally renamed.
 For example `ssh_resource` remains an argument field; `manage_ssh_resource` is
 its tool. Native wire `job_write_input` remains distinct from the model tool
 `write_job_input`, which keeps its existing **Direct** policy and effect hints.
-This preserves transport semantics without accepting old model tool names.
+This preserves transport semantics independently of MCP naming.
 
 Historical audit/measurement reports describe their original versions and are
 not silently rewritten as observations of v0.5. Retained old recipe text is not
-an executable alias; current parser/admission still rejects retired tool names.
+an executable alias. The runtime parser still requires canonical names.
 No migration of saved Jobs, request intent, context, or input replay IDs occurs.
 
 ## Rename table
@@ -214,7 +215,7 @@ Two disposable real MCP/WebSocket smoke scripts passed:
 - `e2e_job_input_ws.py`: new Direct input and exact gateway replay, short Project
   and Session references, batch read/edit and revision rejection, compound search,
   native PNG delivery, keyed input/EOF, cancellation/timeout, Server-only recovery,
-  and Runner replacement. Old names are absent/rejected; the three retired HTTP
+  and Runner replacement. Discovery omits old names, the gateway rejects them, and the three retired HTTP
   routes return 404. No production process or configuration is involved.
 - `e2e_session_continuity_ws.py`: saved notes survive a temporary Server restart,
   exact authorized Session recovery works, both model API modes run through the

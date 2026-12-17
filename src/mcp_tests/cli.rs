@@ -499,6 +499,8 @@ async fn cli_rejects_apps_hidden_tools_and_sidecars_through_both_routes() {
         Arc::new(test_runtime()),
     ));
     for name in [
+        "runtime_status",
+        "tool_manifest",
         "present_work_result",
         "present_agent_continuation",
         "open_webcodex_workbench",

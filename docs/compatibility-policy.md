@@ -20,7 +20,18 @@ coverage. State intentional surface changes in upgrade notes; MCP clients refres
 
 This rule does not preserve every old model tool name. v0.5 intentionally changes
 the model/API surface: clients refresh the advertised MCP schema and use the new
-canonical tools. Retired tool names and App resource versions fail closed.
+canonical tools. Retired tool names and App resource versions fail closed
+except for the following narrow MCP input compatibility case.
+
+[ChatGPT sessions with cached diagnostic names](https://github.com/yyjeqhc/webcodex/pull/1506)
+can send `runtime_status` or `tool_manifest` after a schema refresh becomes
+unavailable within a session. Adaptive MCP accepts these two spellings for
+direct calls and exact manifest lookups from any client on that surface.
+It resolves them to `get_runtime_status` and `read_tool_manifest` before
+the usual admission and validation checks. Discovery, CLI and gateway targets
+remain canonical. Revisit this exception when affected clients refresh their
+tool inventory within the session.
+
 Persisted installation identity, credentials, saved history, Runner wire
 contracts, and negotiated Desktop management contracts are separate concerns.
 See [the API transition](implementation/v05-tool-surface.md) and

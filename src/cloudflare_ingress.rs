@@ -15,6 +15,8 @@ use webcodex_environment::EnvironmentStore;
 use webcodex_environment::{CloudflareTunnelRuntimeProfile, TunnelHostMode, TunnelProvider};
 use webcodex_store::{PublicIngressEntry, PublicIngressEntrySpec, PublicIngressMode};
 
+const FORWARDING_PROBE_ROUTE: crate::route_metadata::RouteId =
+    crate::route_metadata::RouteId::CloudflareForwardingProbe;
 const START_TIMEOUT: Duration = Duration::from_secs(60);
 // A fresh Quick hostname may remain unavailable to the local resolver after
 // the connector registers. Keep its exact forwarding proof pending long enough
@@ -832,8 +834,7 @@ async fn forwarding_matches(
     origin: &str,
     prepared: &PreparedIngress,
 ) -> Result<(), &'static str> {
-    let path =
-        crate::route_metadata::spec(crate::route_metadata::RouteId::CloudflareForwardingProbe).path;
+    let path = crate::route_metadata::spec(FORWARDING_PROBE_ROUTE).path;
     let observed = probe_json::<PreparedIngress>(client, origin, path, 4096).await?;
     if observed.profile_id != prepared.profile_id
         || observed.server_instance_id != prepared.server_instance_id
@@ -1544,10 +1545,8 @@ impl CloudflareOwner {
             .hoop(affix_state::inject(sessions))
             .hoop(salvo::timeout::Timeout::new(Duration::from_secs(180)))
             .push(
-                Router::with_path(crate::route_metadata::root_path(
-                    crate::route_metadata::RouteId::CloudflareForwardingProbe,
-                ))
-                .get(forwarding_probe),
+                Router::with_path(crate::route_metadata::root_path(FORWARDING_PROBE_ROUTE))
+                    .get(forwarding_probe),
             )
             .push(
                 Router::new()

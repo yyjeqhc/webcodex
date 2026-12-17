@@ -606,6 +606,36 @@ async fn stateless_full_trace_correlates_only_hashed_openai_window_body() {
 }
 
 #[tokio::test]
+async fn chatgpt_cached_diagnostic_names_use_canonical_tools() {
+    let (_tmp, db) = test_db();
+    let service = Service::new(build_test_router(
+        test_config(Some("secret")),
+        db,
+        Arc::new(test_runtime()),
+    ));
+    for (name, args) in [
+        ("runtime_status", json!({"compact":true})),
+        ("tool_manifest", json!({"tool_name":"runtime_status"})),
+    ] {
+        let mut resp = TestClient::post("http://localhost/mcp")
+            .bearer_auth("secret")
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}}))
+            .send(&service).await;
+        let body: Value = resp.take_json().await.unwrap();
+        assert_eq!(
+            body["result"]["structuredContent"]["success"], true,
+            "{name}: {body}"
+        );
+        if name == "tool_manifest" {
+            assert_eq!(
+                body["result"]["structuredContent"]["output"]["name"],
+                "get_runtime_status"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn mcp_tools_call_writes_a_summary_action_audit_row() {
     // Use a canonical Adaptive direct tool so this test isolates ActionAudit behavior.
     let config = test_config(Some("secret"));

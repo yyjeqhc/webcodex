@@ -6036,6 +6036,26 @@ fn job_manager_stop_all_clears_queue_and_requests_running_stop() {
         "queued job started during shutdown"
     );
 
+    // Delivery uses the current sink asynchronously. Observe the queued
+    // job's terminal update before enqueue replaces that sink.
+    let assert_shutdown = |rx: &mut tokio::sync::mpsc::Receiver<RunnerEnvelope>,
+                           expected_id: &str| {
+        let rejected = (0..2)
+            .find_map(
+                |_| match wait_for_job_envelope(rx, "shutdown update was sent") {
+                    RunnerEnvelope::JobUpdate { payload } if payload.finished => Some(payload),
+                    RunnerEnvelope::JobUpdate { .. } => None,
+                    other => panic!("expected job_update, got {:?}", other.kind()),
+                },
+            )
+            .expect("shutdown rejection terminal update was sent");
+        assert_eq!(rejected.job_id, expected_id);
+        assert_eq!(rejected.status, "failed");
+        assert!(rejected.finished);
+        assert_eq!(rejected.error.as_deref(), Some("runner is shutting down"));
+    };
+    assert_shutdown(&mut rx, "queued-job");
+
     let (rejected_sink, mut rejected_rx) = ws_sink("ws-client");
     jobs.enqueue(
         rejected_sink,
@@ -6049,19 +6069,7 @@ fn job_manager_stop_all_clears_queue_and_requests_running_stop() {
         ),
     );
     assert!(jobs.queued.lock().unwrap().is_empty());
-    let rejected = (0..2)
-        .find_map(
-            |_| match wait_for_job_envelope(&mut rejected_rx, "shutdown update was sent") {
-                RunnerEnvelope::JobUpdate { payload } if payload.finished => Some(payload),
-                RunnerEnvelope::JobUpdate { .. } => None,
-                other => panic!("expected job_update, got {:?}", other.kind()),
-            },
-        )
-        .expect("shutdown rejection terminal update was sent");
-    assert_eq!(rejected.job_id, "job-after-shutdown");
-    assert_eq!(rejected.status, "failed");
-    assert!(rejected.finished);
-    assert_eq!(rejected.error.as_deref(), Some("runner is shutting down"));
+    assert_shutdown(&mut rejected_rx, "job-after-shutdown");
 }
 
 fn decoded_job_operation(request: RunnerRequest) -> RunnerJobOperation {

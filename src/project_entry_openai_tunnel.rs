@@ -351,7 +351,11 @@ fn current_owner_started() -> Option<u64> {
     {
         process_instance(std::process::id()).ok().flatten()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        webcodex_environment::tunnel_process::macos_process_start(std::process::id())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         None
     }
@@ -374,13 +378,7 @@ fn owner_absent(identity: &webcodex_openai_tunnel::run_fence::RunIdentity) -> bo
     }
     #[cfg(unix)]
     {
-        let Ok(pid) = i32::try_from(pid) else {
-            return false;
-        };
-        unsafe {
-            libc::kill(pid, 0) == -1
-                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-        }
+        webcodex_environment::tunnel_process::unix_owner_absent(pid, identity.owner_started)
     }
     #[cfg(not(any(windows, unix)))]
     {

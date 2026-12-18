@@ -567,14 +567,25 @@ impl CloudflareControl {
         &self,
         profile: &CloudflareTunnelRuntimeProfile,
     ) -> Result<(), &'static str> {
+        self.wait_for_owner(profile, Duration::from_secs(10)).await
+    }
+
+    async fn wait_for_owner(
+        &self,
+        profile: &CloudflareTunnelRuntimeProfile,
+        budget: Duration,
+    ) -> Result<(), &'static str> {
         let client_id = profile
             .runner_client_id
             .as_deref()
             .ok_or("cloudflare_identity_repair_required")?;
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = tokio::time::Instant::now() + budget;
         loop {
-            let runners = self.registry.list_runners_for_auth(None).await;
-            if let Some(runner) = runners.iter().find(|runner| runner.client_id == client_id) {
+            if let Some(runner) = self
+                .registry
+                .get_runner_view_for_auth(client_id, None)
+                .await
+            {
                 if runner.owner.as_deref() != Some(profile.owner_username.as_str()) {
                     return Err("cloudflare_owner_repair_required");
                 }
@@ -582,10 +593,33 @@ impl CloudflareControl {
                     break;
                 }
             }
-            if Instant::now() >= deadline {
+            if tokio::time::Instant::now() >= deadline {
                 return Err("cloudflare_runner_unavailable");
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Ok(())
+    }
+
+    // Upgrade restoration starts Server before Runner. Keep one cancellable
+    // attempt pending through that handoff, before launching any transport.
+    async fn verify_autostart_owner(
+        &self,
+        profile: &CloudflareTunnelRuntimeProfile,
+        generation: i64,
+    ) -> Result<(), &'static str> {
+        self.wait_for_owner(profile, START_TIMEOUT).await?;
+        let current = self.profile(&profile.profile_id)?;
+        if !current.autostart
+            || current.host_mode != TunnelHostMode::Embedded
+            || current.configuration_id != profile.configuration_id
+            || current.revision != profile.revision
+            || current.runtime_revision != profile.runtime_revision
+            || current.runner_client_id != profile.runner_client_id
+            || current.owner_username != profile.owner_username
+            || !self.current(&profile.profile_id, &self.instance_id, generation)
+        {
+            return Err("cloudflare_stale_attempt");
         }
         Ok(())
     }
@@ -635,7 +669,7 @@ impl CloudflareControl {
         self: &Arc<Self>,
         id: &str,
         revision: u64,
-        allow_install: bool,
+        interactive: bool,
         expected_generation: Option<i64>,
         expected_configuration_id: Option<&str>,
     ) -> Result<(), &'static str> {
@@ -646,7 +680,14 @@ impl CloudflareControl {
             expected_generation,
             expected_configuration_id,
         )?;
-        let profile = match self.profile(id) {
+        let profile = match self.profile(id).and_then(|profile| {
+            if profile.revision != revision
+                || expected_configuration_id.is_some_and(|id| id != profile.configuration_id)
+            {
+                return Err("cloudflare_revision_conflict");
+            }
+            Ok(profile)
+        }) {
             Ok(profile) => profile,
             Err(reason) => {
                 let _ = self.stop(
@@ -663,7 +704,11 @@ impl CloudflareControl {
         let task = tokio::spawn(async move {
             let result: Result<(), &'static str> = async {
                 let control = weak.upgrade().ok_or("cloudflare_stopped")?;
-                control.verify_owner(&profile).await?;
+                if interactive {
+                    control.verify_owner(&profile).await?;
+                } else {
+                    control.verify_autostart_owner(&profile, generation).await?;
+                }
                 drop(control);
                 let progress = |stage: &'static str| {
                     if let Some(control) = weak.upgrade() {
@@ -677,7 +722,7 @@ impl CloudflareControl {
                         };
                     }
                 };
-                let binary = if allow_install {
+                let binary = if interactive {
                     prepare_cloudflared_interactive(progress).await
                 } else {
                     prepare_cloudflared().await
@@ -1634,9 +1679,13 @@ impl CloudflareOwner {
             for profile in profiles.into_iter().filter(|profile| {
                 profile.autostart && profile.host_mode == TunnelHostMode::Embedded
             }) {
-                let _ =
-                    self.control
-                        .start(&profile.profile_id, profile.revision, false, None, None);
+                let _ = self.control.start(
+                    &profile.profile_id,
+                    profile.revision,
+                    false,
+                    Some(0),
+                    Some(&profile.configuration_id),
+                );
             }
         }
         loop {

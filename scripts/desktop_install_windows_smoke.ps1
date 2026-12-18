@@ -222,6 +222,16 @@ try {
         }
     }
 
+    # Simulate a background task holding the Desktop host without starting
+    # a real service. The silent update must fail before replacing any file.
+    $lockedHost = [IO.File]::Open($desktopExe, 'Open', 'Read', 'Read')
+    try {
+        $update = Start-Process -FilePath $Installer -ArgumentList @("/S", "/UPDATE", "/D=$installedDir") -Wait -PassThru
+        if ($update.ExitCode -eq 0) { throw "Desktop update reported success with the host locked" }
+    } finally {
+        $lockedHost.Dispose()
+    }
+
     Write-Output "Desktop install smoke passed: $installedDir"
     Write-Output "Bundled runtime: $runtimeDir"
 } finally {

@@ -376,6 +376,8 @@ The installer is under:
 target\desktop-local-tauri\release\bundle\nsis\
 ```
 
+Before installing over an existing Desktop, finish active work, stop the local Runtime through its service manager and quit Desktop. The standalone Desktop installer aborts if it cannot open an existing executable for replacement. After installation, resume the saved Runtime and check that its Runner reconnects.
+
 Use the native host that matches the package:
 
 | Host | Package value used by smoke/release evidence |

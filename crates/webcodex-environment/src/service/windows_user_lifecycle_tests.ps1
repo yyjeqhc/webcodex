@@ -34,6 +34,7 @@ function Reset-Fixture {
     $script:replaceDuringStop=$false
     $script:delayInstanceRetirement=$false
     $script:failDuringStart=$false
+    $script:unknownDuringStart=$false
     $script:replaceDuringStart=$false
     $script:reuseInstance=$false
     $script:task=[pscustomobject]@{Owned=$true;Enabled=$true;State=4}
@@ -82,6 +83,9 @@ function Read-ActionProcess($value) {
         instance_guid=$script:currentInstance.InstanceGuid;instance=$script:currentInstance
     }
     if ($script:phase -eq 'starting') {
+        if ($script:unknownDuringStart -and $script:startPolls -eq 2) {
+            throw [Microsoft.Management.Infrastructure.CimException]::new("transient observation")
+        }
         $observation.process_id=202
         $observation.action_process_id=201
     }
@@ -116,7 +120,9 @@ function Start-Sleep {
         if ($script:replaceDuringStop) { $script:task.Owned=$false }
     } elseif ($script:phase -eq 'starting') {
         $script:startPolls+=1
-        if ($script:failDuringStart) {
+        if ($script:unknownDuringStart -and $script:startPolls -eq 1) {
+            $script:task.State=0
+        } elseif ($script:failDuringStart) {
             $script:task.State=3
             $script:instances.Count=0
         } else { $script:task.State=4 }
@@ -137,6 +143,15 @@ Reset-Fixture
 $result=Restart-OwnedTask $script:task ([DateTime]::UtcNow.AddSeconds(10))
 if ($result.State -ne 4 -or $script:stopCalls -ne 1 -or $script:runCalls -ne 1 -or $script:stopPolls -ne 3 -or $script:startPolls -ne 1) {
     throw 'restart did not wait for both exact old processes and observe the new worker'
+}
+Assert-HandlesClosed
+$cases+=1
+
+Reset-Fixture
+$script:unknownDuringStart=$true
+$result=Restart-OwnedTask $script:task ([DateTime]::UtcNow.AddSeconds(10))
+if ($result.State -ne 4 -or $script:runCalls -ne 1 -or $script:startPolls -ne 3) {
+    throw 'transient unknown status did not converge on the accepted task instance'
 }
 Assert-HandlesClosed
 $cases+=1

@@ -341,6 +341,8 @@ installer 位于：
 target\desktop-local-tauri\release\bundle\nsis\
 ```
 
+覆盖安装前，先完成正在运行的任务，通过原有服务管理器停止本机 Runtime，再退出 Desktop。独立 Desktop 安装包无法打开待替换的可执行文件时会中止安装。安装完成后，恢复已保存的 Runtime 并检查 Runner 是否重新连接。
+
 native host 与 smoke/release platform 对应关系：
 
 | 主机 | platform |

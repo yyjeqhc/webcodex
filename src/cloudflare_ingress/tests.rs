@@ -828,6 +828,63 @@ async fn cancelled_admission_wait_never_commits_in_the_background() {
     assert!(store.lock().is_ok());
 }
 
+#[tokio::test(start_paused = true)]
+async fn embedded_autostart_waits_for_late_runner_and_rechecks_the_attempt() {
+    let fixture = Fixture::new();
+    let control = &fixture.control;
+    let path = control.root.join("tunnel.json");
+    let mut profiles: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    profiles[0]["autostart"] = json!(true);
+    private_file(&path, &serde_json::to_vec(&profiles).unwrap());
+    let profile = control.profile("quick").unwrap();
+    let prepared = control
+        .prepare("quick", 1, false, Some(0), Some(&profile.configuration_id))
+        .unwrap();
+    let generation = prepared.process_generation;
+    let register = async {
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        assert_admission_closed(control);
+        let registration = serde_json::from_value(json!({"client_id":"runner","agent_instance_id":"instance","agent_protocol_generation":2,"owner":"owner","capabilities":{"shell":true}})).unwrap();
+        let access = webcodex_runner_registry::RunnerAccess {
+            global_visibility: false,
+            owner_bypass: false,
+            username: Some("owner".into()),
+            group: None,
+        };
+        control
+            .registry
+            .register_with_auth(
+                crate::test_support::current_runner_registration(registration),
+                Some(&access),
+            )
+            .await
+            .unwrap();
+    };
+    let (result, (), manual) = tokio::join!(
+        control.verify_autostart_owner(&profile, generation),
+        register,
+        control.verify_owner(&profile)
+    );
+    assert_eq!(manual, Err("cloudflare_runner_unavailable"));
+    assert_eq!(result, Ok(()));
+    profiles[0]["autostart"] = json!(false);
+    private_file(&path, &serde_json::to_vec(&profiles).unwrap());
+    assert_eq!(
+        control.verify_autostart_owner(&profile, generation).await,
+        Err("cloudflare_stale_attempt")
+    );
+    profiles[0]["autostart"] = json!(true);
+    private_file(&path, &serde_json::to_vec(&profiles).unwrap());
+    control
+        .stop("quick", &control.instance_id, generation, None)
+        .unwrap();
+    assert_eq!(
+        control.verify_autostart_owner(&profile, generation).await,
+        Err("cloudflare_stale_attempt")
+    );
+}
+
 #[tokio::test]
 async fn missing_runner_identity_requires_explicit_repair() {
     let fixture = Fixture::new();

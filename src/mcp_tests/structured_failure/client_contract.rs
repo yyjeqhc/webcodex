@@ -146,6 +146,7 @@ async fn http_json_text_compat_is_selected_per_call_after_initialize() {
             for ua in [
                 Some("openai-mcp/1.0.0"),
                 Some("Google"),
+                Some("Claude-User"),
                 None,
                 Some("other-client"),
                 Some("Google"),
@@ -153,7 +154,10 @@ async fn http_json_text_compat_is_selected_per_call_after_initialize() {
                 let (status, body) =
                     http_request(&service, "tools/call", params.clone(), ua, false).await;
                 assert_eq!(status, StatusCode::OK, "{body}");
-                assert_success_text(&body["result"], force_json || ua == Some("Google"));
+                assert_success_text(
+                    &body["result"],
+                    force_json || matches!(ua, Some("Google" | "Claude-User")),
+                );
                 crate::tool_runtime::startup_brief::validate_schema_instance_for_test(
                     &body["result"]["structuredContent"],
                     &crate::tool_runtime::registry::output_schema_for_tool(tool),
@@ -169,6 +173,7 @@ async fn http_json_text_compat_is_selected_per_call_after_initialize() {
         let mut expected = None;
         for (ua, openai_meta) in [
             ("Google", false),
+            ("Claude-User", false),
             ("openai-mcp/1.0.0", true),
             ("openai-mcp/1.0.0", false),
         ] {
@@ -186,7 +191,7 @@ async fn http_json_text_compat_is_selected_per_call_after_initialize() {
             let result = &body["result"];
             let structured = &result["structuredContent"];
             let text = result["content"][0]["text"].as_str().unwrap();
-            if force_json || ua == "Google" {
+            if force_json || matches!(ua, "Google" | "Claude-User") {
                 assert_eq!(serde_json::from_str::<Value>(text).unwrap(), *structured);
             } else {
                 assert_eq!(text, structured["error"].as_str().unwrap());

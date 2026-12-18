@@ -801,6 +801,68 @@ for (const invalid of ["old Endpoint", "old generation", "new generation", "proj
   });
 }
 
+test("persisted page suspension preserves exact carrier and resumes polling without duplicate dispatch", async () => {
+  const view = await boundView();
+  const heartbeat = view.calls("get_agent_continuation_state")[0];
+  await view.lifecycle("beforeunload");
+  assert.equal(view.calls("unbind_agent_continuation").length, 0, "cancelled navigation is not teardown");
+  await view.lifecycle("pagehide", true);
+  await view.reply(heartbeat, toolResult({ agent_continuation: projection }));
+  await view.fireTimers(15000);
+  assert.equal(view.calls("unbind_agent_continuation").length, 0);
+  assert.equal(view.calls("acquire_agent_continuation_wake").length, 0);
+  await view.lifecycle("pageshow", true);
+  const resumed = view.calls("get_agent_continuation_state")[1];
+  assert.ok(resumed);
+  assert.deepEqual(businessArgs(resumed), businessArgs(heartbeat));
+  await view.reply(resumed, toolResult({ agent_continuation: { ...projection, wake: null } }));
+  assert.equal(view.nodes.binding.textContent, "Connected");
+  assert.equal(hostMessages(view).length, 0);
+  await view.lifecycle("pagehide");
+  assert.equal(view.calls("unbind_agent_continuation").length, 1);
+});
+
+test("live expiry probe re-arms after cooldown even without an intervening healthy heartbeat", async () => {
+  const view = await boundView();
+  await view.reject(view.calls("get_agent_continuation_state")[0]);
+  await view.reply(view.calls("recover_agent_continuation_endpoint")[0], toolResult({
+    agent_continuation: projection,
+    endpoint_recovery: { kind: "controller_live", replacement: null, successor_needs_recovery: false },
+  }));
+  await view.fireTimers(3000);
+  await view.reject(view.calls("get_agent_continuation_state").at(-1));
+  assert.equal(view.calls("recover_agent_continuation_endpoint").length, 1);
+  view.advanceTime(30000);
+  await view.fireTimers(3000);
+  await view.reject(view.calls("get_agent_continuation_state").at(-1));
+  assert.equal(view.calls("recover_agent_continuation_endpoint").length, 2);
+  await view.reply(view.calls("recover_agent_continuation_endpoint")[1], toolResult(replacementOutput()));
+  assert.equal(view.calls("bind_agent_continuation").length, 2);
+  assert.equal(hostMessages(view).length, 0);
+  await view.teardown();
+});
+
+test("two recovery timeouts do not exhaust future exact recovery after network restoration", async () => {
+  const view = await boundView();
+  await view.reject(view.calls("get_agent_continuation_state")[0]);
+  await view.fireTimers(10000);
+  await view.fireTimers(10000);
+  assert.equal(view.calls("recover_agent_continuation_endpoint").length, 2);
+  await view.fireTimers(3000);
+  await view.reject(view.calls("get_agent_continuation_state").at(-1));
+  assert.equal(view.calls("recover_agent_continuation_endpoint").length, 2);
+  view.advanceTime(30000);
+  await view.fireTimers(3000);
+  await view.reject(view.calls("get_agent_continuation_state").at(-1));
+  const attempts = view.calls("recover_agent_continuation_endpoint");
+  assert.equal(attempts.length, 3);
+  assert.deepEqual(businessArgs(attempts[2]), businessArgs(attempts[0]));
+  await view.reply(attempts[2], toolResult(replacementOutput()));
+  assert.equal(view.calls("bind_agent_continuation").length, 2);
+  assert.equal(hostMessages(view).length, 0);
+  await view.teardown();
+});
+
 test("healthy heartbeat permits a later expiry probe on the same long-lived card", async () => {
   const view = await boundView();
   await view.reject(view.calls("get_agent_continuation_state")[0]);
@@ -820,7 +882,7 @@ test("healthy heartbeat permits a later expiry probe on the same long-lived card
   assert.equal(view.calls("bind_agent_continuation").length, 2);
 });
 
-for (const method of ["ui/resource-teardown", "pagehide", "beforeunload"]) {
+for (const method of ["ui/resource-teardown", "pagehide"]) {
   test(`input-only carrier ${method} stops coordination and unbinds only its exact carrier`, async () => {
     const view = await boundView();
     await view.teardown(method);
@@ -1476,9 +1538,17 @@ test("bind response-loss retries are bounded even with repeated bootstrap notifi
     replayed: false,
     state_changed: false,
   }));
-  assert.equal(view.nodes.binding.textContent, "Unavailable");
-  assert.equal(view.nodes.status.textContent, "Connection unavailable. Queued work is preserved.");
-  assert.equal(view.timers.size, 0);
+  assert.equal(view.nodes.binding.textContent, "Reconnecting");
+  assert.equal(view.nodes.status.textContent, "Connection interrupted · retrying…");
+  await view.fireTimers(3000);
+  assert.equal(view.calls("bind_agent_continuation").length, 3);
+  await view.fireTimers(30000);
+  const retry = view.calls("bind_agent_continuation")[3];
+  assert.ok(retry, "same live View must not become permanently disconnected");
+  assert.deepEqual(businessArgs(retry), businessArgs(view.calls("bind_agent_continuation")[0]));
+  await view.reply(retry, toolResult({ agent_continuation: { ...projection, wake: null } }));
+  assert.equal(view.nodes.binding.textContent, "Connected");
+  assert.equal(hostMessages(view).length, 0);
   await view.teardown();
   assert.equal(view.calls("unbind_agent_continuation")[0].params.arguments.binding_id, bindingId(view));
 });

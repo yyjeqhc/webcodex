@@ -492,7 +492,7 @@ schema 详略，`WEBCODEX_MCP_APPS_ENABLED` 独立控制 App 准入，两者都�
 
 普通 client 保持标准 MCP `isError` 语义。对于 `_meta["io.modelcontextprotocol/clientInfo"].name` 精确等于 `openai-mcp`（不限版本）的请求，MCP adapter 会对 WebCodex-owned canonical `ToolResult` failure 应用 **OpenAI structured-failure compatibility projection**：presentation 使用 `isError=false`，但 `structuredContent.success=false` 仍是业务结果的 authoritative truth，完整 output/error 也继续保留。当前 OpenAI Host 会把 `isError=true` 提升成异常而不暴露 `structuredContent`；该兼容层用于保留 machine-actionable failure/recovery data，Host 行为修复后即可移除。JSON-RPC/protocol error 仍然是真错误，第三方 MCP/Plugin passthrough result 也继续保留 provider 自己的语义。
 
-Gemini 可能只向模型展示工具结果中的文本。在默认 Adaptive surface 上，当次 `tools/call` 请求的 HTTP 头为 `User-Agent: Google` 时，普通 WebCodex 工具会将完整的 `structuredContent` JSON 同时写入 `content[0].text`。即使请求没有 `_meta`，适配器也能按当次请求选择格式。该请求头仅用于文本呈现。ChatGPT、其他客户端及未发送 User-Agent 的请求默认收到简短文本。
+Gemini 和 Claude Custom Connector 可能只向模型展示工具结果中的文本。在默认 Adaptive surface 上，当次 `tools/call` 请求的唯一 `User-Agent` 请求头的值为 `Google` 或 `Claude-User` 时，普通 WebCodex 工具会将完整的 `structuredContent` JSON 同时写入 `content[0].text`。即使请求没有 `_meta`，适配器也能按当次请求选择格式。该请求头仅用于文本呈现。ChatGPT、其他客户端及未发送 User-Agent 的请求默认收到简短文本。
 
 将 `WEBCODEX_MCP_TEXT_JSON_COMPAT` 留空（未设置）或设为 `false` 即可启用自动选择。设为 `true` 会强制为所有客户端的普通工具结果附加 JSON 文本副本，适用于隐藏结构化结果的 Claude Custom Connector 等场景。原生图片、资源链接、App 专用内容和第三方透传使用各自的封装。
 

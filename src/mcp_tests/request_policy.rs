@@ -16,12 +16,16 @@ fn deployment() -> McpHostRuntimePolicy {
 }
 
 #[test]
-fn json_text_auto_selection_requires_the_single_gemini_user_agent() {
+fn json_text_auto_selection_requires_a_single_known_user_agent() {
     use crate::mcp::request_policy::{text_json_compat, McpSurface};
 
-    for (values, gemini) in [
+    for (values, expected) in [
         (vec![], false),
         (vec!["Google"], true),
+        (vec!["Claude-User"], true),
+        (vec!["Claude-User/1.0"], false),
+        (vec!["ClaudeBot"], false),
+        (vec!["Claude-User", "Google"], false),
         (vec!["Googlebot"], false),
         (vec!["Google/1.0"], false),
         (vec!["google"], false),
@@ -34,7 +38,7 @@ fn json_text_auto_selection_requires_the_single_gemini_user_agent() {
         }
         assert_eq!(
             text_json_compat(&headers, McpSurface::Adaptive, false),
-            gemini
+            expected
         );
         assert!(text_json_compat(&headers, McpSurface::Adaptive, true));
         assert!(!text_json_compat(&headers, McpSurface::Cli, false));

@@ -189,6 +189,17 @@ struct ProjectRegistration {
 }
 
 pub(crate) fn setup(options: &ProjectCommandOptions) -> Result<SetupReport, ProductError> {
+    setup_with_port_probe(options, project_port_available)
+}
+
+pub(super) fn project_port_available(port: u16) -> bool {
+    TcpListener::bind(("127.0.0.1", port)).is_ok()
+}
+
+pub(super) fn setup_with_port_probe(
+    options: &ProjectCommandOptions,
+    port_available: impl FnMut(u16) -> bool,
+) -> Result<SetupReport, ProductError> {
     let (mut expected, paths) = ProjectConfig::resolve(options)?;
     // Establish the private-state boundary before reading or creating any
     // project/share state. On Windows this replaces inherited broad DACLs with
@@ -202,7 +213,7 @@ pub(crate) fn setup(options: &ProjectCommandOptions) -> Result<SetupReport, Prod
             existing
         }
         None => {
-            expected.port = select_available_project_port(expected.port)?;
+            expected.port = select_available_project_port(expected.port, port_available)?;
             expected
         }
     };
@@ -327,14 +338,16 @@ pub(crate) fn setup(options: &ProjectCommandOptions) -> Result<SetupReport, Prod
     })
 }
 
-fn select_available_project_port(primary: u16) -> Result<u16, ProductError> {
+fn select_available_project_port(
+    primary: u16,
+    mut port_available: impl FnMut(u16) -> bool,
+) -> Result<u16, ProductError> {
     let primary_offset = u32::from(primary.saturating_sub(PROJECT_PORT_BASE));
     for attempt in 0..PROJECT_PORT_PROBE_LIMIT {
         let offset = (primary_offset + (attempt as u32).saturating_mul(PROJECT_PORT_PROBE_STEP))
             % PROJECT_PORT_COUNT;
         let port = PROJECT_PORT_BASE + offset as u16;
-        if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)) {
-            drop(listener);
+        if port_available(port) {
             return Ok(port);
         }
     }

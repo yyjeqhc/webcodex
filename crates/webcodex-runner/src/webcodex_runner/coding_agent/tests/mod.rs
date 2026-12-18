@@ -76,9 +76,43 @@ fn fake_config(executable: String, args: Vec<String>) -> AcpConfig {
 }
 
 #[cfg(unix)]
+fn python_agent(path: &std::path::Path, params: &[&str]) -> (String, Vec<String>) {
+    // Resolve the interpreter before the run deadline starts. On macOS the
+    // system python3 can be a developer-tools shim. The provider also runs
+    // with a cleared environment, so don't rely on its PATH or site packages.
+    static PYTHON: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let python = PYTHON.get_or_init(|| {
+        let output = Command::new("python3")
+            .args([
+                "-IS",
+                "-c",
+                "import json, subprocess, sys; print(sys.executable)",
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .expect("fake ACP provider requires python3");
+        assert!(
+            output.status.success(),
+            "python3 fixture initialization failed"
+        );
+        let executable = String::from_utf8(output.stdout).unwrap().trim().to_owned();
+        assert!(std::path::Path::new(&executable).is_absolute());
+        executable
+    });
+    let mut args = vec!["-IS".to_string(), path.to_string_lossy().into_owned()];
+    args.extend(params.iter().map(|s| s.to_string()));
+    (python.clone(), args)
+}
+
+#[cfg(unix)]
 fn fake_agent(temp: &TempDir, scenario: &str) -> (String, Vec<String>) {
     let path = temp.path().join("fake-acp.py");
-    let script = r#"#!/usr/bin/env python3
+    fs::write(&path, FAKE_ACP).unwrap();
+    python_agent(&path, &[scenario])
+}
+
+#[cfg(unix)]
+const FAKE_ACP: &str = r#"
 import json,os,sys,time,subprocess
 scenario=sys.argv[1]
 config_values={'one':'a','two':'a','three':'a','four':'a','mode':'agent','model':'default-model','reasoning_effort':'medium','feature_flag':False}
@@ -189,15 +223,6 @@ for line in sys.stdin:
    stop={'end':'end_turn','spawn_descendant':'end_turn','cancelled':'cancelled','max_tokens':'max_tokens','max_turn_requests':'max_turn_requests','refusal':'refusal','unknown':'future_reason'}.get(scenario,'end_turn')
    send({'jsonrpc':'2.0','id':rid,'result':{'stopReason':stop}})
 "#;
-    fs::write(&path, script).unwrap();
-    let mut perms = fs::metadata(&path).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&path, perms).unwrap();
-    (
-        path.to_string_lossy().to_string(),
-        vec![scenario.to_string()],
-    )
-}
 
 #[cfg(unix)]
 fn project_fixture(temp: &TempDir) -> PathBuf {

@@ -538,10 +538,16 @@ describe("Diagnostics are explicit and secret-free", () => {
   });
 });
 
-it("keeps the seven localized navigation labels and task-based Settings categories", async () => {
+it("keeps the seven localized navigation labels and console shortcut", () => {
   localStorage.setItem("webcodex.desktop.locale", "zh-CN");
-  render(wrap(<><Sidebar navigation="settings" setNavigation={vi.fn()} state={state} /><SettingsPanel state={state} onState={vi.fn()} onChangeSetup={vi.fn()} /></>));
+  render(wrap(<Sidebar navigation="settings" setNavigation={vi.fn()} state={state} />));
   for (const label of ["首页", "项目", "活动", "连接", "扩展", "设置"]) expect(screen.getByRole("button", { name: label })).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "运行控制台" })).toHaveAttribute("aria-keyshortcuts", "Control+7 Meta+7");
+});
+
+it("opens localized diagnostics and Runtime settings from the general category", async () => {
+  localStorage.setItem("webcodex.desktop.locale", "zh-CN");
+  render(wrap(<SettingsPanel state={state} onState={vi.fn()} onChangeSetup={vi.fn()} />));
   expect(screen.getByRole("heading", { name: "Desktop 设置" })).toBeInTheDocument();
   expect(await screen.findByRole("checkbox", { name: "登录时启动 WebCodex" })).toBeInTheDocument();
   for (const label of ["文件访问与权限", "故障排查", "Runtime 与服务", "网络", "关于与更新"]) {
@@ -556,7 +562,6 @@ it("keeps the seven localized navigation labels and task-based Settings categori
   expect(diagnosticsPanel).not.toHaveAttribute("role", "region");
   expect(screen.queryByRole("checkbox", { name: "登录时启动 WebCodex" })).not.toBeInTheDocument();
   expect(await screen.findByRole("combobox", { name: "工具请求追踪" })).toBeInTheDocument();
-  expect(screen.getByRole("button", { name: "运行控制台" })).toHaveAttribute("aria-keyshortcuts", "Control+7 Meta+7");
   expect(screen.getByRole("button", { name: "复制诊断报告" })).toBeInTheDocument();
 
   const runtimeTab = screen.getByRole("tab", { name: "Runtime 与服务" });
@@ -589,13 +594,18 @@ it("preserves network and tracing drafts while categories change without applyin
   expect(api.switchRuntime).not.toHaveBeenCalled();
 });
 
-it("opens requested recovery categories and supports keyboard category navigation", async () => {
+it("opens requested recovery categories when initialSection changes", async () => {
   const view = render(wrap(<SettingsPanel state={state} onState={vi.fn()} initialSection="diagnostics" />));
   expect(screen.getByRole("tab", { name: "Troubleshooting" })).toHaveAttribute("aria-selected", "true");
   await screen.findByRole("combobox", { name: "Tool request tracing" });
   view.rerender(wrap(<SettingsPanel state={state} onState={vi.fn()} initialSection="runtime" />));
   const runtimeTab = screen.getByRole("tab", { name: "Runtime & services" });
   expect(runtimeTab).toHaveAttribute("aria-selected", "true");
+});
+
+it("supports keyboard navigation between Settings categories", async () => {
+  render(wrap(<SettingsPanel state={state} onState={vi.fn()} initialSection="runtime" />));
+  const runtimeTab = screen.getByRole("tab", { name: "Runtime & services" });
   fireEvent.keyDown(runtimeTab, { key: "ArrowDown" });
   const configurationTab = screen.getByRole("tab", { name: "Configuration & data" });
   expect(configurationTab).toHaveFocus();

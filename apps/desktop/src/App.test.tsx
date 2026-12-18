@@ -226,11 +226,28 @@ function renderApp() {
 }
 
 describe("semantic Desktop UI", () => {
-  async function changeServerConnection() {
-  fireEvent.click(screen.getByRole("button", { name: "设置" }));
-  fireEvent.click(screen.getByRole("tab", { name: "Runtime 与服务" }));
-  fireEvent.click(screen.getByRole("button", { name: "更改 Server 连接" }));
-}
+  // Avoid computing accessible names for every button in the application
+  // on each step of a multi-page flow. Check the matched control itself.
+  function labeledButton(label: string, name: string | RegExp = label) {
+    const button = screen.getByText(label, { selector: "button, button *" }).closest("button");
+    expect(button).toHaveRole("button");
+    expect(button).toHaveAccessibleName(name);
+    expect(button).toBeVisible();
+    return button!;
+  }
+
+  function navigate(name: string) {
+    fireEvent.click(within(screen.getByRole("navigation")).getByRole("button", { name }));
+  }
+
+  function changeServerConnection() {
+    navigate("设置");
+    fireEvent.click(screen.getByRole("tab", { name: "Runtime 与服务" }));
+    const advanced = screen.getByText("更改 Server 连接").closest("details")!;
+    fireEvent.click(within(advanced).getByText("高级", { selector: "summary" }));
+    fireEvent.click(labeledButton("更改 Server 连接"));
+  }
+
 async function advancedFreshSetup() {
   await screen.findByRole("button", {name: "开始使用"});
   fireEvent.click(screen.getByRole("button", {name: "设置"}));
@@ -314,19 +331,25 @@ beforeEach(() => {
     expect(api.resumeSavedConnections).not.toHaveBeenCalled();
   });
 
-  it("opens the relevant activity tab from home and projects without changing normal navigation", async () => {
+  it("opens service events from home", async () => {
     api.getState.mockResolvedValue(readyState);
     renderApp();
     fireEvent.click(await screen.findByRole("button", {name: /服务事件/}));
     expect(screen.getByRole("tab", {name: "服务事件", selected: true})).toBeVisible();
-    fireEvent.click(screen.getByRole("button", {name: "项目"}));
+  });
+
+  it("opens project sessions without changing the default Activity tab", async () => {
+    api.getState.mockResolvedValue(readyState);
+    renderApp();
+    await screen.findByRole("heading", { level: 1, name: "概览" });
+    navigate("项目");
     fireEvent.click(await screen.findByRole("button", {name: "repo · 工作会话"}));
     expect(screen.getByRole("button", {name: /项目.*repo/})).toBeVisible();
-    fireEvent.click(screen.getByRole("button", {name: "项目"}));
-    fireEvent.click(screen.getByRole("button", {name: "工作会话"}));
+    navigate("项目");
+    fireEvent.click(labeledButton("工作会话"));
     expect(screen.getByRole("tab", {name: "工作会话", selected: true})).toBeVisible();
-    fireEvent.click(screen.getByRole("button", {name: "首页"}));
-    fireEvent.click(screen.getByRole("button", {name: "活动"}));
+    navigate("首页");
+    navigate("活动");
     expect(screen.getByRole("tab", {name: "工具调用", selected: true})).toBeVisible();
   });
 
@@ -355,7 +378,7 @@ beforeEach(() => {
     api.getState.mockResolvedValue(projectlessReadyState);
     renderApp();
     await screen.findByRole("heading", { level: 1, name: "概览" });
-    await changeServerConnection();
+    changeServerConnection();
     fireEvent.click(await screen.findByRole("button", { name: /使用这台电脑/ }));
     fireEvent.click(screen.getByRole("button", {name: "检查并继续"}));
     fireEvent.click(await screen.findByRole("button", {name: "确认保存并切换服务"}));
@@ -749,14 +772,14 @@ beforeEach(() => {
 
     renderApp();
     await screen.findByRole("heading", { level: 1, name: "概览" });
-    await changeServerConnection();
-    fireEvent.click(screen.getByRole("button", { name: /连接其他电脑/ }));
+    changeServerConnection();
+    fireEvent.click(labeledButton("连接其他电脑", /连接其他电脑/));
     expect(screen.getByText("将复用现有连接")).toBeInTheDocument();
     expect(screen.queryByLabelText("一次性配对码")).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByText("高级"));
-    expect(screen.getByRole("button", { name: "选择文件夹" })).toBeEnabled();
-    fireEvent.click(screen.getByRole("button", { name: "连接电脑" }));
+    expect(labeledButton("选择文件夹")).toBeEnabled();
+    fireEvent.click(labeledButton("连接电脑"));
     await waitFor(() => expect(api.configureEnvironment).toHaveBeenCalledWith(expect.objectContaining({
       mode: "join", serverUrl, projectPath: null, runner: true, pairingCode: null,
     })));
@@ -777,10 +800,10 @@ beforeEach(() => {
 
     renderApp();
     await screen.findByRole("heading", { level: 1, name: "概览" });
-    await changeServerConnection();
-    fireEvent.click(screen.getByRole("button", { name: /使用这台电脑/ }));
+    changeServerConnection();
+    fireEvent.click(labeledButton("使用这台电脑", /使用这台电脑/));
     expect(screen.queryByRole("checkbox", { name: "配置完成后连接 ChatGPT" })).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "开始配置" }));
+    fireEvent.click(labeledButton("开始配置"));
 
     await waitFor(() => expect(api.configureEnvironment).toHaveBeenCalledWith(expect.objectContaining({ mode: "create", runner: true })));
     expect(api.startRegularTunnel).not.toHaveBeenCalled();
@@ -1010,7 +1033,7 @@ beforeEach(() => {
     renderApp();
     await screen.findByRole("heading", { level: 1, name: "概览" });
 
-    await changeServerConnection();
+    changeServerConnection();
     fireEvent.click(screen.getByRole("button", { name: /使用这台电脑/ }));
     const guidance = screen.getByText("建议安装 PowerShell 7").closest("article");
     expect(guidance).not.toBeNull();
@@ -1320,8 +1343,9 @@ beforeEach(() => {
   it("cancels only the observed operation id and presents the cancelling phase", async () => {
     const running = localSetupOperationState("running", 1);
     const cancelling = localSetupOperationState("cancelling", 2);
-    api.getState.mockResolvedValueOnce(running).mockResolvedValue(cancelling);
-    api.cancelOperation.mockResolvedValue(cancelling);
+    const response = deferred<DesktopState>();
+    api.getState.mockResolvedValue(running);
+    api.cancelOperation.mockReturnValue(response.promise);
 
     renderApp();
     const cancel = await screen.findByRole("button", { name: "停止当前操作" });
@@ -1330,9 +1354,10 @@ beforeEach(() => {
     await waitFor(() => {
       expect(api.cancelOperation).toHaveBeenCalledWith("desktop-operation-a");
     });
+    response.resolve(cancelling);
+    const disabledCancel = await screen.findByRole("button", { name: "正在停止当前操作…" });
     const cancellingStatus = screen.getByRole("status", { name: "当前 Desktop 操作" });
     expect(cancellingStatus).toHaveTextContent("正在停止当前操作…");
-    const disabledCancel = screen.getByRole("button", { name: "正在停止当前操作…" });
     expect(disabledCancel).toBeDisabled();
     fireEvent.click(disabledCancel);
     expect(api.cancelOperation).toHaveBeenCalledTimes(1);

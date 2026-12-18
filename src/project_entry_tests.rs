@@ -472,21 +472,32 @@ fn setup_client_ids_include_project_grant_identity() {
 }
 
 #[test]
+fn setup_probe_rejects_an_occupied_loopback_port() {
+    let occupied = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    assert!(!setup_service::project_port_available(
+        occupied.local_addr().unwrap().port()
+    ));
+}
+
+#[test]
 fn setup_selects_stable_fallback_port_and_persists_it() {
     let (_temp, root, state) = repo("port-collision");
     let options = options(root, state.clone());
     let (expected, _) = ProjectConfig::resolve(&options).unwrap();
-    let occupied = std::net::TcpListener::bind(("127.0.0.1", expected.port)).unwrap();
-
-    setup(&options).unwrap();
+    // Both the primary and the first fallback can be occupied on a shared host.
+    let candidate = |attempt: u32| {
+        20_000 + ((u32::from(expected.port - 20_000) + attempt * 7_919) % 20_000) as u16
+    };
+    let mut probes = Vec::new();
+    setup_service::setup_with_port_probe(&options, |port| {
+        probes.push(port);
+        port == candidate(2)
+    })
+    .unwrap();
+    assert_eq!(probes, [expected.port, candidate(1), candidate(2)]);
     let persisted: ProjectConfig =
         toml::from_str(&fs::read_to_string(state.join("project.toml")).unwrap()).unwrap();
-    assert_ne!(persisted.port, expected.port);
-    assert_eq!(
-        persisted.port,
-        20_000 + ((u32::from(expected.port - 20_000) + 7_919) % 20_000) as u16
-    );
-    drop(occupied);
+    assert_eq!(persisted.port, candidate(2));
 
     let second = setup(&options).unwrap();
     assert_eq!(second.status, "already_configured");
@@ -496,20 +507,23 @@ fn setup_selects_stable_fallback_port_and_persists_it() {
 }
 
 #[test]
-fn setup_does_not_replace_persisted_port_when_temporarily_occupied() {
+fn setup_does_not_probe_or_replace_a_persisted_port() {
     let (_temp, root, state) = repo("stable-port");
     let options = options(root, state.clone());
     setup(&options).unwrap();
     let config_path = state.join("project.toml");
     let before = fs::read(&config_path).unwrap();
     let config: ProjectConfig = toml::from_str(std::str::from_utf8(&before).unwrap()).unwrap();
-    let occupied = std::net::TcpListener::bind(("127.0.0.1", config.port)).unwrap();
-
-    let report = setup(&options).unwrap();
+    let report = setup_service::setup_with_port_probe(&options, |port| {
+        panic!(
+            "persisted port {} must not be probed again (got {port})",
+            config.port
+        )
+    })
+    .unwrap();
 
     assert_eq!(report.status, "already_configured");
     assert_eq!(fs::read(config_path).unwrap(), before);
-    drop(occupied);
 }
 
 #[test]

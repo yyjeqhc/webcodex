@@ -587,7 +587,8 @@ fn forced_config_is_reasserted_after_caller_side_effects() {
 fn global_forced_config_is_multi_provider_admission_policy() {
     let temp = crate::tests::executable_tempdir();
     let (exe, args) = fake_agent(&temp, "forced_configs");
-    let mut cfg = fake_config(exe.clone(), args);
+    let mut cfg = fake_config(exe, args);
+    let (limited_exe, limited_args) = fake_agent(&temp, "end");
     cfg.forced_config.insert(
         "model".to_string(),
         CodingAgentConfigValue::String("policy-model".to_string()),
@@ -595,8 +596,8 @@ fn global_forced_config_is_multi_provider_admission_policy() {
     cfg.agents.push(AcpAgentConfig {
         id: "limited".to_string(),
         name: "Limited".to_string(),
-        executable: exe,
-        args: vec!["end".to_string()],
+        executable: limited_exe,
+        args: limited_args,
         env_from_env: BTreeMap::new(),
         allowed_config_options: vec!["mode".to_string()],
     });

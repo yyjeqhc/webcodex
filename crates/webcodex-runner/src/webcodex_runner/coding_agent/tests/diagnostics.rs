@@ -145,7 +145,7 @@ fn process_exit_requires_pre_cleanup_exit_evidence() {
 #[cfg(unix)]
 fn diagnostic_agent(temp: &TempDir, stage: &str, fault: &str) -> (String, Vec<String>) {
     let path = temp.path().join("diagnostic-acp.py");
-    let script = r#"#!/usr/bin/env python3
+    let script = r#"
 import json, os, sys
 stage, fault = sys.argv[1:3]
 secret = 'synthetic-secret-/private/operator/auth-session'
@@ -180,11 +180,7 @@ for line in sys.stdin:
  elif method == 'session/prompt': send({'jsonrpc':'2.0','id':rid,'result':{'stopReason':'end_turn'}})
 "#;
     fs::write(&path, script).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-    (
-        path.to_string_lossy().into_owned(),
-        vec![stage.into(), fault.into()],
-    )
+    python_agent(&path, &[stage, fault])
 }
 
 #[test]
@@ -300,7 +296,7 @@ fn explicit_path_mapping_restores_an_interpreter_outside_default_search_paths() 
         .run("inherited", || {
             let temp = crate::tests::executable_tempdir();
             let runtime = PathBuf::from(std::env::var_os("ACP_TEST_RUNTIME_PATH").unwrap());
-            let (exe, args) = fake_agent(&temp, "end");
+            let path = temp.path().join("path-lookup.py");
             // A unique interpreter name prevents system Node from masking this
             // /usr/bin/env lookup regression on CI hosts.
             let interpreter = format!("wc-acp-node-{}", Uuid::new_v4().simple());
@@ -309,15 +305,11 @@ fn explicit_path_mapping_restores_an_interpreter_outside_default_search_paths() 
                 .find(|path| path.is_file())
                 .expect("existing ACP fixtures require Python");
             std::os::unix::fs::symlink(python, runtime.join(&interpreter)).unwrap();
-            let script = fs::read_to_string(&exe).unwrap().replacen(
-                "#!/usr/bin/env python3",
-                &format!("#!/usr/bin/env {interpreter}"),
-                1,
-            );
-            fs::write(&exe, script).unwrap();
+            fs::write(&path, format!("#!/usr/bin/env {interpreter}\n{FAKE_ACP}")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
             let projects = project_fixture(&temp);
             let root = temp.path().join("repo");
-            let mut cfg = fake_config(exe, args);
+            let mut cfg = fake_config(path.to_string_lossy().into_owned(), vec!["end".into()]);
             let manager =
                 CodingAgentManager::with_store(&cfg, temp.path().join("unmapped-store")).unwrap();
             let run = "wc_agent_run_unmappedruntime01";

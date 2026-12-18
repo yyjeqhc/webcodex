@@ -303,13 +303,17 @@ public static class WebCodexTaskProcessWait {
                 throw 'task exited during start'
             }
             if ($observed.State -eq 4) {
-                $process = Read-ActionProcess $observed
+                # A CIM query can fail while the hosted worker is appearing.
+                # Re-observe the same accepted instance within the original
+                # deadline. Never repeat Run or accept Scheduler state alone.
+                try { $process = Read-ActionProcess $observed }
+                catch [Microsoft.Management.Infrastructure.CimException] { $process = $null }
                 if ($null -ne $process) {
                     if ($process.instance_guid -cne $instanceGuid) { throw 'task process changed during start' }
                     return $observed
                 }
             }
-            if ($observed.State -notin @(2,3,4) -or [DateTime]::UtcNow -ge $deadline) { throw 'start outcome unknown' }
+            if ($observed.State -notin @(0,2,3,4) -or [DateTime]::UtcNow -ge $deadline) { throw 'start outcome unknown' }
             Start-Sleep -Milliseconds 100
         }
     }

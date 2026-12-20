@@ -232,6 +232,32 @@ impl CloudflareTransport {
         Err(transport_error("Cloudflare connector exited"))
     }
 
+    /// Wait for an unexpected process exit or an owner-confirmed recovery request.
+    /// A recovery request leaves the child owned by the caller so it can first
+    /// re-probe the existing route before deciding whether a restart is necessary.
+    pub(crate) async fn wait_for_exit_or_recovery(
+        &mut self,
+        recovery: &Notify,
+    ) -> Result<bool, ProductError> {
+        loop {
+            tokio::select! {
+                _ = recovery.notified() => {
+                    if !self.is_alive()? {
+                        self.stop().await?;
+                        return Ok(false);
+                    }
+                    return Ok(true);
+                }
+                _ = tokio::time::sleep(PROCESS_POLL) => {
+                    if !self.is_alive()? {
+                        self.stop().await?;
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) async fn stop(&mut self) -> Result<(), ProductError> {
         cleanup_child(&mut self.child, &self.output).await
     }

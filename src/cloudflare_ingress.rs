@@ -7,9 +7,9 @@ use salvo::conn::{Listener, TcpListener};
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 #[cfg(not(windows))]
 use webcodex_environment::EnvironmentStore;
 use webcodex_environment::{CloudflareTunnelRuntimeProfile, TunnelHostMode, TunnelProvider};
@@ -23,6 +23,7 @@ const START_TIMEOUT: Duration = Duration::from_secs(60);
 // for DNS publication and cached negative answers to settle.
 const QUICK_FORWARDING_TIMEOUT: Duration = Duration::from_secs(120);
 const LEASE_TIMEOUT: Duration = Duration::from_secs(8);
+const NAMED_RECOVERY_FAILURE_THRESHOLD: u8 = 5;
 #[cfg(not(windows))]
 const CONFIGURATION_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -60,7 +61,11 @@ struct Attempt {
     revision: u64,
     runtime_revision: u64,
     readiness_path: PathBuf,
+    local_target: String,
     network_ready: bool,
+    public_failure_count: u8,
+    recovery_requested: bool,
+    recovery_notify: Arc<Notify>,
     observed_tool_call: bool,
     discovery_verified: Option<bool>,
     discovery_task: Option<OwnedTask>,
@@ -77,13 +82,44 @@ struct Attempt {
 }
 
 impl Attempt {
-    fn observe_forwarding(&mut self, ready: bool) {
-        self.network_ready = ready;
-        if !ready {
-            self.discovery_task.take();
-            self.discovery_verified = None;
-            self.discovery_retry_delay = DISCOVERY_MIN_INTERVAL;
+    fn observe_forwarding(
+        &mut self,
+        local_ready: bool,
+        public_ready: bool,
+        recoverable_named: bool,
+    ) -> bool {
+        if public_ready {
+            self.public_failure_count = 0;
+            let admission_open = self
+                .entry
+                .as_ref()
+                .is_some_and(|entry| entry.admission_open);
+            self.network_ready = local_ready && admission_open;
+            if admission_open {
+                self.recovery_requested = false;
+            }
+            if !self.network_ready {
+                self.discovery_task.take();
+                self.discovery_verified = None;
+                self.discovery_retry_delay = DISCOVERY_MIN_INTERVAL;
+            }
+            return false;
         }
+        self.network_ready = false;
+        self.discovery_task.take();
+        self.discovery_verified = None;
+        self.discovery_retry_delay = DISCOVERY_MIN_INTERVAL;
+        if !local_ready || !recoverable_named {
+            self.public_failure_count = 0;
+            return false;
+        }
+        self.public_failure_count = self.public_failure_count.saturating_add(1);
+        if self.public_failure_count >= NAMED_RECOVERY_FAILURE_THRESHOLD && !self.recovery_requested
+        {
+            self.recovery_requested = true;
+            return true;
+        }
+        false
     }
 
     // The network observer is the only scheduler. Status polls never create work.
@@ -397,7 +433,11 @@ impl CloudflareControl {
             revision,
             runtime_revision: profile.runtime_revision,
             readiness_path: profile.readiness_path,
+            local_target: profile.local_target.clone(),
             network_ready: false,
+            public_failure_count: 0,
+            recovery_requested: false,
+            recovery_notify: Arc::new(Notify::new()),
             observed_tool_call: false,
             discovery_verified: None,
             discovery_task: None,
@@ -518,7 +558,7 @@ impl CloudflareControl {
             .filter(|attempt| {
                 attempt.profile_id == prepared.profile_id
                     && attempt.generation == prepared.process_generation
-                    && attempt.lifecycle == "starting"
+                    && matches!(attempt.lifecycle, "starting" | "running")
                     && attempt.revision == revision
                     && attempt.configuration_id == final_profile.configuration_id
             })
@@ -539,6 +579,18 @@ impl CloudflareControl {
                 .map_err(|_| "ingress_store_unavailable")?
                 .ok_or("cloudflare_stale_attempt")?;
         }
+        let admission_restored = if attempt.lifecycle == "running" && !entry.admission_open {
+            self.db
+                .set_public_ingress_admission_paused(&entry.fence(), false)
+                .map_err(|_| "ingress_store_unavailable")?
+        } else {
+            self.db
+                .set_public_ingress_admission(&entry.fence(), true)
+                .map_err(|_| "ingress_store_unavailable")?
+        };
+        if !admission_restored {
+            return Err("cloudflare_stale_attempt");
+        }
         webcodex_environment::write_embedded_tunnel_health(
             &attempt.readiness_path,
             attempt.runtime_revision,
@@ -546,21 +598,53 @@ impl CloudflareControl {
             true,
         )
         .map_err(|_| "cloudflare_health_unavailable")?;
-        if !self
-            .db
-            .set_public_ingress_admission(&entry.fence(), true)
-            .map_err(|_| "ingress_store_unavailable")?
-        {
-            return Err("cloudflare_stale_attempt");
-        }
         entry.active = true;
         entry.admission_open = true;
         attempt.entry = Some(entry.clone());
         attempt.lifecycle = "running";
         attempt.reason = None;
         attempt.network_ready = true;
+        attempt.public_failure_count = 0;
+        attempt.recovery_requested = false;
         attempt.last_heartbeat = Instant::now();
         Ok(entry)
+    }
+
+    fn mark_disconnected(&self, prepared: &PreparedIngress) -> Result<(), &'static str> {
+        let mut guard = self
+            .attempt
+            .lock()
+            .map_err(|_| "ingress_state_unavailable")?;
+        let attempt = guard
+            .as_mut()
+            .filter(|attempt| {
+                attempt.profile_id == prepared.profile_id
+                    && attempt.generation == prepared.process_generation
+                    && attempt.lifecycle == "running"
+            })
+            .ok_or("cloudflare_stale_attempt")?;
+        if let Some(entry) = attempt.entry.as_mut() {
+            if !self
+                .db
+                .set_public_ingress_admission_paused(&entry.fence(), true)
+                .map_err(|_| "ingress_store_unavailable")?
+            {
+                return Err("cloudflare_stale_attempt");
+            }
+            entry.admission_open = false;
+        }
+        attempt.network_ready = false;
+        attempt.public_failure_count = NAMED_RECOVERY_FAILURE_THRESHOLD;
+        attempt.recovery_requested = true;
+        attempt.reason = Some("network_disconnected");
+        webcodex_environment::write_embedded_tunnel_health(
+            &attempt.readiness_path,
+            attempt.runtime_revision,
+            false,
+            false,
+        )
+        .map_err(|_| "cloudflare_health_unavailable")?;
+        Ok(())
     }
 
     async fn verify_owner(
@@ -701,6 +785,17 @@ impl CloudflareControl {
         };
         let weak = Arc::downgrade(self);
         let generation = prepared.process_generation;
+        let recovery_notify = self
+            .attempt
+            .lock()
+            .ok()
+            .and_then(|guard| {
+                guard
+                    .as_ref()
+                    .filter(|attempt| attempt.profile_id == id && attempt.generation == generation)
+                    .map(|attempt| attempt.recovery_notify.clone())
+            })
+            .ok_or("cloudflare_stale_attempt")?;
         let task = tokio::spawn(async move {
             let result: Result<(), &'static str> = async {
                 let control = weak.upgrade().ok_or("cloudflare_stopped")?;
@@ -760,8 +855,22 @@ impl CloudflareControl {
                 let control = weak.upgrade().ok_or("cloudflare_stopped")?;
                 control.activate(&prepared, revision, &origin).await?;
                 drop(control);
-                let _ = transport.wait_for_exit().await;
-                Err("cloudflare_process_exited")
+                if matches!(&profile.provider, TunnelProvider::CloudflareNamed { .. }) {
+                    supervise_named_transport(
+                        weak.clone(),
+                        profile,
+                        prepared.clone(),
+                        revision,
+                        origin,
+                        binary,
+                        transport,
+                        recovery_notify,
+                    )
+                    .await
+                } else {
+                    let _ = transport.wait_for_exit().await;
+                    Err("cloudflare_process_exited")
+                }
             }
             .await;
             if let (Some(control), Err(reason)) = (weak.upgrade(), result) {
@@ -784,6 +893,182 @@ impl CloudflareControl {
         }
         task.abort();
         Err("cloudflare_stale_attempt")
+    }
+}
+
+const NAMED_RECONNECT_MAX_BACKOFF: u64 = 30;
+const NAMED_RECONNECT_MAX_ATTEMPTS_PER_WINDOW: u8 = 8;
+const NAMED_RECONNECT_WINDOW: Duration = Duration::from_secs(300);
+const NAMED_RECONNECT_STABLE_RESET: Duration = Duration::from_secs(300);
+
+fn named_reconnect_delay(attempt: u32) -> Duration {
+    Duration::from_secs((1_u64 << attempt.min(5)).min(NAMED_RECONNECT_MAX_BACKOFF))
+}
+
+fn retryable_named_failure(reason: &str) -> bool {
+    matches!(
+        reason,
+        "cloudflare_process_exited"
+            | "cloudflare_start_failed"
+            | "cloudflare_probe_unavailable"
+            | "cloudflare_probe_http_502"
+            | "cloudflare_probe_http_503"
+            | "cloudflare_probe_http_530"
+            | "cloudflare_forwarding_timeout"
+    )
+}
+
+async fn supervise_named_transport(
+    weak: Weak<CloudflareControl>,
+    profile: CloudflareTunnelRuntimeProfile,
+    prepared: PreparedIngress,
+    revision: u64,
+    origin: String,
+    binary: PathBuf,
+    mut transport: CloudflareTransport,
+    recovery_notify: Arc<Notify>,
+) -> Result<(), &'static str> {
+    let (protocol, token_file) = match &profile.provider {
+        TunnelProvider::CloudflareNamed { protocol, .. } => (
+            *protocol,
+            profile
+                .token_file
+                .as_deref()
+                .ok_or("cloudflare_token_unavailable")?,
+        ),
+        _ => return Err("cloudflare_provider_invalid"),
+    };
+    let mut retry_attempt = 0_u32;
+    let mut attempts_in_window = 0_u8;
+    let mut window_started = Instant::now();
+    let mut stable_since = Instant::now();
+
+    loop {
+        let recovery_requested = transport
+            .wait_for_exit_or_recovery(&recovery_notify)
+            .await
+            .map_err(|_| "cloudflare_process_exited")?;
+        if stable_since.elapsed() >= NAMED_RECONNECT_STABLE_RESET {
+            retry_attempt = 0;
+            attempts_in_window = 0;
+            window_started = Instant::now();
+        }
+
+        let control = weak.upgrade().ok_or("cloudflare_stopped")?;
+        control.mark_disconnected(&prepared)?;
+        if recovery_requested {
+            match control.activate(&prepared, revision, &origin).await {
+                Ok(_) => {
+                    stable_since = Instant::now();
+                    continue;
+                }
+                Err(reason) if retryable_named_failure(reason) => {}
+                Err(reason) => return Err(reason),
+            }
+            drop(control);
+            transport
+                .stop()
+                .await
+                .map_err(|_| "cloudflare_start_failed")?;
+        } else {
+            drop(control);
+        }
+
+        loop {
+            if window_started.elapsed() >= NAMED_RECONNECT_WINDOW {
+                attempts_in_window = 0;
+                retry_attempt = 0;
+                window_started = Instant::now();
+            }
+            if attempts_in_window >= NAMED_RECONNECT_MAX_ATTEMPTS_PER_WINDOW {
+                let cooldown = NAMED_RECONNECT_WINDOW.saturating_sub(window_started.elapsed());
+                tokio::time::sleep(cooldown).await;
+                attempts_in_window = 0;
+                retry_attempt = 0;
+                window_started = Instant::now();
+            }
+            let delay = named_reconnect_delay(retry_attempt);
+            retry_attempt = retry_attempt.saturating_add(1);
+            attempts_in_window = attempts_in_window.saturating_add(1);
+            tokio::time::sleep(delay).await;
+
+            let control = weak.upgrade().ok_or("cloudflare_stopped")?;
+            if !control.current(
+                &prepared.profile_id,
+                &prepared.server_instance_id,
+                prepared.process_generation,
+            ) {
+                return Err("cloudflare_stale_attempt");
+            }
+            let current_profile = control.profile(&prepared.profile_id)?;
+            if current_profile.revision != revision
+                || current_profile.configuration_id != profile.configuration_id
+                || current_profile.runtime_revision != profile.runtime_revision
+                || current_profile.owner_username != profile.owner_username
+                || current_profile.local_target != profile.local_target
+                || current_profile.token_file != profile.token_file
+            {
+                return Err("cloudflare_revision_conflict");
+            }
+            drop(control);
+
+            let mut next = match CloudflareTransport::start_named(
+                &binary,
+                &origin,
+                protocol,
+                token_file,
+                Instant::now() + START_TIMEOUT,
+            )
+            .await
+            {
+                Ok(transport) => transport,
+                Err(error) => {
+                    let reason = start_failure_code(error);
+                    if retryable_named_failure(reason) {
+                        tracing::warn!(
+                            profile_id = %prepared.profile_id,
+                            generation = prepared.process_generation,
+                            retry_attempt,
+                            reason,
+                            "Cloudflare Named Tunnel reconnect attempt failed"
+                        );
+                        continue;
+                    }
+                    return Err(reason);
+                }
+            };
+
+            let control = weak.upgrade().ok_or("cloudflare_stopped")?;
+            match control.activate(&prepared, revision, &origin).await {
+                Ok(_) => {
+                    tracing::info!(
+                        profile_id = %prepared.profile_id,
+                        generation = prepared.process_generation,
+                        retry_attempt,
+                        "Cloudflare Named Tunnel recovered"
+                    );
+                    transport = next;
+                    stable_since = Instant::now();
+                    break;
+                }
+                Err(reason) if retryable_named_failure(reason) => {
+                    drop(control);
+                    next.stop().await.map_err(|_| "cloudflare_start_failed")?;
+                    tracing::warn!(
+                        profile_id = %prepared.profile_id,
+                        generation = prepared.process_generation,
+                        retry_attempt,
+                        reason,
+                        "Cloudflare Named Tunnel recovery probe failed"
+                    );
+                }
+                Err(reason) => {
+                    drop(control);
+                    next.stop().await.map_err(|_| "cloudflare_start_failed")?;
+                    return Err(reason);
+                }
+            }
+        }
     }
 }
 
@@ -994,29 +1279,46 @@ impl CloudflareControl {
                                 profile_id: attempt.profile_id.clone(),
                                 server_instance_id: self.instance_id.clone(),
                                 process_generation: attempt.generation,
-                                local_target: String::new(),
+                                local_target: attempt.local_target.clone(),
                                 probe_nonce: attempt.probe_nonce.clone(),
                             },
+                            matches!(&entry.mode, PublicIngressMode::Named) && !attempt.standalone,
                         )
                     })
                 })
         });
-        let Some((origin, prepared)) = target else {
+        let Some((origin, prepared, named_embedded)) = target else {
             return;
         };
-        let ready = match probe_client() {
-            Ok(client) => forwarding_matches(&client, &origin, &prepared)
-                .await
-                .is_ok(),
-            Err(_) => false,
+        let (local_ready, public_ready) = match probe_client() {
+            Ok(client) if named_embedded => {
+                let local_ready = forwarding_matches(&client, &prepared.local_target, &prepared)
+                    .await
+                    .is_ok();
+                let public_ready = local_ready
+                    && forwarding_matches(&client, &origin, &prepared)
+                        .await
+                        .is_ok();
+                (local_ready, public_ready)
+            }
+            Ok(client) => (
+                true,
+                forwarding_matches(&client, &origin, &prepared)
+                    .await
+                    .is_ok(),
+            ),
+            Err(_) => (false, false),
         };
+        let mut recovery = None;
         if let Ok(mut guard) = self.attempt.lock() {
             if let Some(attempt) = guard.as_mut().filter(|attempt| {
                 attempt.profile_id == prepared.profile_id
                     && attempt.generation == prepared.process_generation
                     && attempt.lifecycle == "running"
             }) {
-                attempt.observe_forwarding(ready);
+                if attempt.observe_forwarding(local_ready, public_ready, named_embedded) {
+                    recovery = Some(attempt.recovery_notify.clone());
+                }
                 if let Some(entry) = attempt.next_discovery_probe(Instant::now()) {
                     let check = attempt.discovery_next_check;
                     let control = Arc::downgrade(self);
@@ -1027,6 +1329,12 @@ impl CloudflareControl {
                         }
                     })));
                 }
+                let ready = local_ready
+                    && public_ready
+                    && attempt
+                        .entry
+                        .as_ref()
+                        .is_some_and(|entry| entry.admission_open);
                 let _ = webcodex_environment::write_embedded_tunnel_health(
                     &attempt.readiness_path,
                     attempt.runtime_revision,
@@ -1034,6 +1342,9 @@ impl CloudflareControl {
                     ready,
                 );
             }
+        }
+        if let Some(recovery) = recovery {
+            recovery.notify_one();
         }
     }
 }

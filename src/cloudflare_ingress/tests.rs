@@ -1098,3 +1098,100 @@ async fn forwarding_keeps_last_completed_failure_when_final_probe_stalls() {
     assert_eq!(result, Err("cloudflare_probe_http_503"));
     assert_eq!(calls, 3);
 }
+
+#[test]
+fn named_recovery_requires_local_health_and_consecutive_public_failures() {
+    let fixture = Fixture::new();
+    let control = &fixture.control;
+    let (_prepared, _entry) = activate_quick_fixture(control, "https://fixture.trycloudflare.com");
+    let mut guard = control.attempt.lock().unwrap();
+    let attempt = guard.as_mut().unwrap();
+
+    for _ in 0..(NAMED_RECOVERY_FAILURE_THRESHOLD - 1) {
+        assert!(!attempt.observe_forwarding(true, false, true));
+    }
+    assert!(attempt.observe_forwarding(true, false, true));
+    assert!(!attempt.observe_forwarding(true, false, true));
+
+    // A failed local ingress probe is not evidence of a Cloudflare failure.
+    assert!(!attempt.observe_forwarding(false, false, true));
+    assert_eq!(attempt.public_failure_count, 0);
+    assert!(attempt.recovery_requested);
+
+    // A successful end-to-end probe clears the recovery latch and counter.
+    assert!(!attempt.observe_forwarding(true, true, true));
+    assert_eq!(attempt.public_failure_count, 0);
+    assert!(!attempt.recovery_requested);
+
+    // Quick and other non-Named paths never request a Named recovery.
+    for _ in 0..(NAMED_RECOVERY_FAILURE_THRESHOLD + 1) {
+        assert!(!attempt.observe_forwarding(true, false, false));
+    }
+}
+
+#[test]
+fn named_reconnect_backoff_is_capped_and_permanent_failures_are_not_retryable() {
+    assert_eq!(named_reconnect_delay(0), Duration::from_secs(1));
+    assert_eq!(named_reconnect_delay(1), Duration::from_secs(2));
+    assert_eq!(named_reconnect_delay(2), Duration::from_secs(4));
+    assert_eq!(named_reconnect_delay(3), Duration::from_secs(8));
+    assert_eq!(named_reconnect_delay(4), Duration::from_secs(16));
+    assert_eq!(named_reconnect_delay(5), Duration::from_secs(30));
+    assert_eq!(named_reconnect_delay(20), Duration::from_secs(30));
+    assert_eq!(NAMED_RECONNECT_MAX_ATTEMPTS_PER_WINDOW, 8);
+    assert_eq!(NAMED_RECONNECT_WINDOW, Duration::from_secs(300));
+    assert!(retryable_named_failure("cloudflare_process_exited"));
+    assert!(retryable_named_failure("cloudflare_forwarding_timeout"));
+    assert!(!retryable_named_failure("cloudflare_owner_repair_required"));
+    assert!(!retryable_named_failure("cloudflare_revision_conflict"));
+    assert!(!retryable_named_failure("cloudflare_token_unavailable"));
+}
+
+#[tokio::test]
+async fn recovery_reopens_the_same_ingress_and_preserves_existing_oauth_grants() {
+    let fixture = Fixture::new();
+    let control = &fixture.control;
+    let origin = "https://fixture.trycloudflare.com";
+    let (prepared, entry) = activate_quick_fixture(control, origin);
+    let oauth = control
+        .provision_oauth(
+            "quick",
+            entry.process_generation,
+            "https://current.example/callback",
+            vec![],
+            false,
+        )
+        .unwrap();
+    let client_id = oauth["client_id"].as_str().unwrap();
+    let access_hash = issue_access_grant_fixture(control, &entry, client_id);
+    assert!(control
+        .db
+        .get_oauth_access_token_by_hash(&access_hash)
+        .unwrap()
+        .is_some());
+
+    control.mark_disconnected(&prepared).unwrap();
+    let closed = control
+        .db
+        .get_public_ingress_entry(&entry.entry_id)
+        .unwrap()
+        .unwrap();
+    assert!(closed.active);
+    assert!(!closed.admission_open);
+    assert!(!closed.attempt_closed);
+    assert_eq!(closed.fence(), entry.fence());
+
+    let profile = control.profile("quick").unwrap();
+    let reopened = control
+        .admit_forwarded_ingress(&prepared, 1, origin, &profile)
+        .await
+        .unwrap();
+    assert_eq!(reopened.entry_id, entry.entry_id);
+    assert_eq!(reopened.fence(), entry.fence());
+    assert!(reopened.admission_open);
+    assert!(control
+        .db
+        .get_oauth_access_token_by_hash(&access_hash)
+        .unwrap()
+        .is_some());
+}

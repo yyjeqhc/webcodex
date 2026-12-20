@@ -411,6 +411,48 @@ impl Database {
         tx.commit()?;
         Ok(true)
     }
+    /// Temporarily pause or resume an existing ingress without retiring its
+    /// authorization epoch or revoking OAuth grants. Unlike
+    /// `set_public_ingress_admission(false)`, this does not close the attempt.
+    pub fn set_public_ingress_admission_paused(
+        &self,
+        fence: &PublicIngressFence,
+        paused: bool,
+    ) -> anyhow::Result<bool> {
+        let mut conn = self.lock_connection(crate::StoreDomain::OAuth);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(entry) = entry_by_id(&tx, &fence.entry_id)? else {
+            return Ok(false);
+        };
+        if entry.fence() != *fence || entry.attempt_closed || !entry.active {
+            return Ok(false);
+        }
+        if paused {
+            tx.execute(
+                "UPDATE public_ingress_entries SET admission_open=0 WHERE entry_id=?1 AND active=1",
+                [&fence.entry_id],
+            )?;
+        } else {
+            if !owner_enabled(&tx, &entry.owner_user_id)? {
+                return Ok(false);
+            }
+            let other_active: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM public_ingress_entries WHERE active=1 AND entry_id<>?1)",
+                [&fence.entry_id],
+                |row| row.get(0),
+            )?;
+            if other_active {
+                return Ok(false);
+            }
+            tx.execute(
+                "UPDATE public_ingress_entries SET admission_open=1 WHERE entry_id=?1 AND active=1 AND attempt_closed=0",
+                [&fence.entry_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
     pub fn get_public_ingress_entry(
         &self,
         entry_id: &str,

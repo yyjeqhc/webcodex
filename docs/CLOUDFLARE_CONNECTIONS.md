@@ -84,6 +84,14 @@ Use `cloudflare-status PROFILE --json` to inspect the embedded attempt's
 | `cloudflare_forwarding_mismatch` | Check for a wrong target, cached reply or invalid response. WebCodex stops immediately when the response fails validation. |
 | `cloudflare_version_check_failed` | The isolated version check failed before tunnel launch. Check execution permissions and any `WEBCODEX_CLOUDFLARED_BIN` override under the service account. |
 
+### Named Tunnel automatic recovery
+
+For an embedded Cloudflare Named profile, the Server separately probes its exact loopback ingress and the configured public origin using the current Server instance, profile, process generation and nonce. A local ingress failure is not treated as a Cloudflare failure and does not restart `cloudflared`. Five consecutive public forwarding failures while the local probe remains healthy request recovery; a successful public probe clears the failure count.
+
+The single profile-owned supervisor first revalidates the existing process and route. If forwarding is still unavailable, or the connector exits, it closes public admission, cleans up the old process tree and retries with exponential backoff (1, 2, 4, 8, 16, then at most 30 seconds), capped at eight starts per five-minute window. After the cap it waits for the next window; five minutes of stable operation resets the backoff. Retries stop when the profile/configuration revision, Server instance, owner or authorization fence is no longer current, or a permanent credential/configuration/identity error is detected. User stop and Server shutdown cancel the supervisor. Recovery reuses the same Named origin, process generation, ingress entry and OAuth grants; admission reopens only after the exact public forwarding proof succeeds.
+
+This recovery loop applies only to embedded Named tunnels. Quick tunnels are not restarted automatically because their temporary public hostname can change; standalone tunnel services and OpenAI Tunnel retain their existing lifecycle. Connector output is not persisted or exposed; diagnostics contain only bounded reason codes and retry metadata.
+
 For Gemini, follow [Connect Gemini on the web](desktop-guide.md#connect-gemini-on-the-web), or enable DCR on this profile with `--oauth-dcr true` at configuration time. New and legacy profiles default to disabled. The native `save_tunnel_profile` request accepts optional `oauth_dynamic_registration_enabled` and the observed `expected_revision`. Omitting the flag on edit retains its value. Read the saved selection from the profile snapshot (an absent flag means false). Apply the returned owner action, then connect Gemini using the public MCP URL. [Desktop Cloudflare setup and registration limits](MCP.md#desktop-cloudflare-setup)
 
 For manual OAuth, copy the ready MCP address (`https://<origin>/mcp`) into ChatGPT's OAuth connection

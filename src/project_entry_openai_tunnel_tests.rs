@@ -216,6 +216,12 @@ fn restart_guard_blocks_concurrent_owner_and_unclean_restart() {
 }
 #[test]
 fn diagnostics_do_not_contain_authority_material() {
+    let sync = tunnel_recovery_error("tunnel_fence_directory_sync");
+    assert_eq!(sync.code, "tunnel_restart_uncertain");
+    assert!(!sync.retryable && sync.user_action_required);
+    assert_eq!(sync.next_action, tunnel_error(Error::Uncertain).next_action);
+    assert!(sync.message.contains("directory"));
+    assert!(!sync.message.contains('/'));
     for error in [Error::Authentication, Error::Uncertain, Error::Transport] {
         let product = tunnel_error(error);
         assert!(!product.message.contains("Bearer"));

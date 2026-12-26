@@ -343,7 +343,7 @@ fn acquire_guard(
     tunnel: &str,
 ) -> Result<webcodex_openai_tunnel::run_fence::RunFence, ProductError> {
     webcodex_openai_tunnel::run_fence::RunFence::acquire(root, OPENAI_CONTROL_PLANE, tunnel)
-        .map_err(|_| tunnel_error(Error::Uncertain))
+        .map_err(tunnel_fence_error)
 }
 
 fn current_owner_started() -> Option<u64> {
@@ -445,8 +445,16 @@ fn tunnel_recovery_error(code: &'static str) -> ProductError {
             Some("Use the original local environment, or create a new Tunnel for this environment. Preserve the existing history; restarting does not authorize a different local binding."),
         ),
         "tunnel_archive_capacity" => tunnel_error(Error::Capacity),
-        _ => tunnel_error(Error::Uncertain),
+        _ => tunnel_fence_error(code),
     }
+}
+
+fn tunnel_fence_error(code: &'static str) -> ProductError {
+    let mut error = tunnel_error(Error::Uncertain);
+    if code == "tunnel_fence_directory_sync" {
+        error.message = "Tunnel state directory could not be opened or synced. Run ownership remains uncertain.".into();
+    }
+    error
 }
 
 fn tunnel_error(error: Error) -> ProductError {

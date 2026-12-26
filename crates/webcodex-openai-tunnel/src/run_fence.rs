@@ -56,28 +56,92 @@ fn private_directory(root: &Path) -> Result<(), &'static str> {
     if !root.is_absolute() {
         return Err("tunnel_fence_path");
     }
-    for ancestor in root.ancestors() {
-        if fs::symlink_metadata(ancestor).is_ok_and(|m| m.file_type().is_symlink()) {
-            return Err("tunnel_fence_path");
+    #[cfg(not(unix))]
+    {
+        for ancestor in root.ancestors() {
+            if fs::symlink_metadata(ancestor).is_ok_and(|m| m.file_type().is_symlink()) {
+                return Err("tunnel_fence_path");
+            }
         }
+        fs::create_dir_all(root).map_err(|_| "tunnel_fence_io")?;
     }
-    fs::create_dir_all(root).map_err(|_| "tunnel_fence_io")?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        for directory in root
+            .ancestors()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .skip(1)
+        {
+            ensure_directory(directory)?;
+        }
         fs::set_permissions(root, fs::Permissions::from_mode(0o700))
             .map_err(|_| "tunnel_fence_io")?;
     }
     Ok(())
 }
+
+#[cfg(unix)]
+fn ensure_directory(path: &Path) -> Result<(), &'static str> {
+    use std::io::ErrorKind::{AlreadyExists, NotFound};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+
+    let parent = path.parent().ok_or("tunnel_fence_path")?;
+    let name = path.file_name().ok_or("tunnel_fence_path")?;
+    let key = Sha256::digest(name.as_encoded_bytes());
+    let pending = path.with_file_name(format!(".webcodex-mkdir-{key:x}"));
+    // Publish intent before mkdir. A concurrent creator or a retry after interruption
+    // must see either this marker or a child whose parent was already synced.
+    let (child, creating) = match fs::symlink_metadata(path) {
+        Ok(meta) => (meta, false),
+        Err(e) if e.kind() == NotFound => {
+            let mut builder = fs::DirBuilder::new();
+            builder.mode(0o700);
+            for entry in [&pending, path] {
+                if let Err(e) = builder.create(entry) {
+                    if e.kind() != AlreadyExists {
+                        return Err("tunnel_fence_io");
+                    }
+                }
+            }
+            (
+                fs::symlink_metadata(path).map_err(|_| "tunnel_fence_io")?,
+                true,
+            )
+        }
+        Err(_) => return Err("tunnel_fence_io"),
+    };
+    if !child.is_dir() {
+        return Err("tunnel_fence_path");
+    }
+    match fs::symlink_metadata(&pending) {
+        Err(e) if e.kind() == NotFound && creating => return sync_directory(parent),
+        Err(e) if e.kind() == NotFound => return Ok(()),
+        Err(_) => return Err("tunnel_fence_io"),
+        Ok(m) if m.is_dir() && m.uid() == child.uid() && m.mode() & 0o077 == 0 => {}
+        Ok(_) => return Err("tunnel_fence_path"),
+    }
+    sync_directory(parent)?;
+    // A lost cleanup only causes an extra sync. Another creator may have finished it.
+    match fs::remove_dir(pending) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == NotFound => Ok(()),
+        Err(_) => Err("tunnel_fence_io"),
+    }
+}
+
 fn sync_directory(root: &Path) -> Result<(), &'static str> {
     #[cfg(unix)]
     {
-        for ancestor in root.ancestors() {
-            File::open(ancestor)
-                .and_then(|f| f.sync_all())
-                .map_err(|_| "tunnel_fence_io")?;
-        }
+        use std::os::unix::fs::OpenOptionsExt;
+        File::options()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(root)
+            .and_then(|f| f.sync_all())
+            .map_err(|_| "tunnel_fence_directory_sync")?;
     }
     let _ = root;
     Ok(())
@@ -396,6 +460,7 @@ impl RunFence {
             private_directory(&directory)?;
             fs::rename(&path, archived).map_err(|_| "tunnel_fence_io")?;
             sync_directory(&directory)?;
+            sync_directory(root)?;
         }
         let identity = RunIdentity {
             version: 3,
@@ -482,6 +547,7 @@ pub fn archive(
     // private and unique to this exact run; retained archives are never replaced.
     fs::rename(&path, &archived).map_err(|_| "tunnel_fence_io")?;
     sync_directory(directory)?;
+    sync_directory(root)?;
     Ok(archived)
 }
 

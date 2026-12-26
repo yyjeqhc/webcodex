@@ -4,6 +4,128 @@ fn root() -> tempfile::TempDir {
 }
 const ORIGIN: &str = "https://api.openai.com";
 
+#[cfg(unix)]
+fn with_search_only_ancestor(test: impl FnOnce(&Path, &Path)) {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = root();
+    let ancestor = temp.path().canonicalize().unwrap();
+    let private = ancestor.join("private");
+    fs::create_dir(&private).unwrap();
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&ancestor, fs::Permissions::from_mode(0o100)).unwrap();
+    match File::open(&ancestor) {
+        Ok(_) => {
+            fs::set_permissions(&ancestor, fs::Permissions::from_mode(0o700)).unwrap();
+            return; // Privileged test runners bypass DAC.
+        }
+        Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied),
+    }
+    assert!(File::open(&private).is_ok());
+    let result =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| test(&ancestor, &private)));
+    fs::set_permissions(&ancestor, fs::Permissions::from_mode(0o700)).unwrap();
+    if let Err(error) = result {
+        std::panic::resume_unwind(error);
+    }
+}
+
+#[cfg(unix)]
+fn clean_cycles(path: &Path) {
+    for _ in 0..2 {
+        let owner = RunFence::acquire(path, ORIGIN, "first").unwrap();
+        owner.finish().unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn search_only_ancestor_existing_fence() {
+    with_search_only_ancestor(|_, private| clean_cycles(private));
+}
+
+#[cfg(unix)]
+#[test]
+fn search_only_ancestor_new_fence_chain() {
+    with_search_only_ancestor(|_, private| clean_cycles(&private.join("one/two/fences")));
+}
+
+#[cfg(unix)]
+#[test]
+fn required_parent_sync_blocks_partial_chain_and_retry() {
+    use std::os::unix::fs::PermissionsExt;
+    with_search_only_ancestor(|ancestor, _| {
+        fs::set_permissions(ancestor, fs::Permissions::from_mode(0o300)).unwrap();
+        let path = ancestor.join("one/two/fences");
+        for _ in 0..2 {
+            assert_eq!(
+                RunFence::acquire(&path, ORIGIN, "first").unwrap_err(),
+                "tunnel_fence_directory_sync"
+            );
+            assert!(ancestor.join("one").is_dir());
+            assert!(!ancestor.join("one/two").exists());
+        }
+        fs::set_permissions(ancestor, fs::Permissions::from_mode(0o700)).unwrap();
+        clean_cycles(&path);
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn required_finish_sync_failure_restores_uncertain_marker() {
+    use std::os::unix::fs::PermissionsExt;
+    with_search_only_ancestor(|_, private| {
+        let owner = RunFence::acquire(private, ORIGIN, "first").unwrap();
+        fs::set_permissions(private, fs::Permissions::from_mode(0o300)).unwrap();
+        let result = owner.finish();
+        fs::set_permissions(private, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(result, Err("tunnel_fence_directory_sync"));
+        assert_eq!(read(owner.path()).unwrap().as_ref(), Some(&owner.identity));
+        drop(owner);
+        assert_eq!(
+            RunFence::acquire(private, ORIGIN, "first").unwrap_err(),
+            "tunnel_restart_uncertain"
+        );
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn interrupted_mkdir_never_follows_a_substituted_child() {
+    use std::os::unix::fs::{symlink, DirBuilderExt};
+    let temp = root();
+    let base = temp.path().canonicalize().unwrap();
+    let pending = base.join(format!(".webcodex-mkdir-{:x}", Sha256::digest(b"runs")));
+    fs::DirBuilder::new().mode(0o700).create(&pending).unwrap();
+    let path = base.join("runs");
+    symlink(&base, &path).unwrap();
+    assert_eq!(
+        RunFence::acquire(&path, ORIGIN, "first").unwrap_err(),
+        "tunnel_fence_path"
+    );
+    assert!(pending.is_dir());
+    fs::remove_file(&path).unwrap();
+    clean_cycles(&path);
+    assert!(!pending.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn concurrent_creators_share_a_new_chain() {
+    let temp = root();
+    let path = temp.path().canonicalize().unwrap().join("one/two/fences");
+    let start = std::sync::Barrier::new(4);
+    std::thread::scope(|scope| {
+        for i in 0..4 {
+            let (path, start) = (&path, &start);
+            scope.spawn(move || {
+                start.wait();
+                let owner = RunFence::acquire(path, ORIGIN, &i.to_string()).unwrap();
+                owner.finish().unwrap();
+            });
+        }
+    });
+}
+
 #[test]
 fn live_owner_and_concurrent_recovery_cannot_archive() {
     let temp = root();

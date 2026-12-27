@@ -388,7 +388,7 @@ use crate::test_support::{seed_oauth_client, seed_user, test_config, test_config
 use salvo::test::{ResponseExt, TestClient};
 use salvo::Service;
 
-fn seed_oauth_access_token(
+pub(super) fn seed_oauth_access_token(
     db: &crate::Database,
     client: &crate::models::OAuthClientRecord,
     user: &crate::models::UserRecord,

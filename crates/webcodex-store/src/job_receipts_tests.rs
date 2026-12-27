@@ -188,3 +188,80 @@ fn job_receipts_failed_result_roundtrips_all_explicit_authorization_partitions()
         expected
     );
 }
+
+#[test]
+fn mcp_events_atomic_receipt_no_replay_and_bounded_recovery() {
+    use crate::mcp_events::Subscription;
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("events.db");
+    let db = Database::open(&path).unwrap();
+    let now = chrono::Utc::now().timestamp();
+    let mut sub = Subscription {
+        id: "s".into(),
+        user_id: "alice".into(),
+        client: None,
+        credential: "k".into(),
+        job: None,
+        project: Some("agent:receipt-runner:demo".into()),
+        pin: Some("registration".into()),
+        url: "https://example.invalid".into(),
+        secret: vec![1; 32],
+        verified: 0,
+        expires: (now + 600) * 1_000_000,
+        generation: "one".into(),
+    };
+    db.subscribe_event(&sub).unwrap();
+    let us = chrono::Utc::now().timestamp_micros() + 1;
+    let mut r = receipt(now, "live");
+    r.snapshot.context.runtime_project_id = sub.project.clone();
+    db.enqueue_terminal_event(
+        "past",
+        sub.project.as_deref(),
+        now * 1_000_000,
+        r.expires_at,
+    )
+    .unwrap();
+    db.enqueue_terminal_event(
+        "other",
+        Some("agent:receipt-runner:other"),
+        us,
+        r.expires_at,
+    )
+    .unwrap();
+    assert!(db.claim_event(us).unwrap().is_none());
+    db.upsert_observed_job_receipt(&r, now, Some(us)).unwrap();
+    db.upsert_observed_job_receipt(&r, now, Some(us + 1))
+        .unwrap();
+    let first = db.claim_event(us).unwrap().unwrap();
+    assert_eq!(first.job, "live");
+    assert_eq!(first.attempt, 1);
+    drop(db);
+    let db = Database::open(&path).unwrap();
+    assert!(db.claim_event(us + 29_000_000).unwrap().is_none());
+    let mut t = us + 30_000_000;
+    for attempt in 2..=5 {
+        let d = db.claim_event(t).unwrap().unwrap();
+        assert_eq!(d.attempt, attempt);
+        assert_eq!(d.occurred, us);
+        assert!(!db.event_current(&first, t).unwrap());
+        db.finish_event(&d, false, true, t).unwrap();
+        assert!(db.claim_event(t + 1).unwrap().is_none());
+        t += 130_000_000;
+    }
+    assert!(db.claim_event(t).unwrap().is_none());
+    sub.generation = "two".into();
+    db.subscribe_event(&sub).unwrap();
+    db.unsubscribe_event("s", "alice", Some("one")).unwrap();
+    db.enqueue_terminal_event("new", sub.project.as_deref(), us + 10, r.expires_at)
+        .unwrap();
+    assert!(db.claim_event(t).unwrap().is_some());
+    db.prune_events(sub.expires).unwrap();
+    assert!(db.claim_event(sub.expires).unwrap().is_none());
+    assert_eq!(
+        db.conn_for_tests()
+            .query_row("SELECT count(*) FROM wc_event_deliveries", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}

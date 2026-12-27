@@ -144,6 +144,16 @@ pub(super) fn validate_http_protocol(
         }
     }
 
+    if matches!(
+        request.method.as_str(),
+        "events/subscribe" | "events/unsubscribe"
+    ) {
+        if let Some(header) = request_header(req, MCP_NAME_HEADER) {
+            if decode_mcp_name_header(header).ok().as_deref() != request.params["name"].as_str() {
+                return Err(header_mismatch(id, "Mcp-Name does not match event name"));
+            }
+        }
+    }
     if let Some(body_name) = request_mcp_name(request) {
         let header_name = request_header(req, MCP_NAME_HEADER)
             .and_then(|value| decode_mcp_name_header(value).ok());

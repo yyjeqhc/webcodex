@@ -366,6 +366,7 @@ pub(super) struct JobObservationState {
     /// First time this Server process observed the Job in a terminal execution
     /// lifecycle. Runner-reported `ended_at` remains the public execution time
     /// and never controls Server registry retention.
+    pub(super) terminal_observed_us: Option<i64>,
     pub(super) terminal_observed_at: Option<i64>,
     pub(super) receipt_candidates: Option<crate::receipts::ReceiptCandidates>,
     /// Exact terminal-event candidates consumed by a post-registry-lock sink.
@@ -385,6 +386,7 @@ impl JobObservationState {
             revision: Arc::new(AtomicU64::new(0)),
             last_meaningful_revision: Arc::new(AtomicU64::new(0)),
             notify: Arc::new(Notify::new()),
+            terminal_observed_us: None,
             terminal_observed_at: None,
             receipt_candidates: None,
             terminal_event_candidates: None,

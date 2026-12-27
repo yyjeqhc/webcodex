@@ -3211,3 +3211,54 @@ async fn http_mcp_get_discovery_returns_metadata() {
 
 #[path = "external_observations.rs"]
 mod external_observations;
+
+#[tokio::test]
+async fn mcp_events_http_discovery_and_oauth_boundary() {
+    let (_tmp, db) = test_db();
+    db.enable_events();
+    let user = seed_user(&db, "alice");
+    let client = seed_oauth_client(&db, &user);
+    let token = seed_oauth_access_token(&db, &client, &user, "runtime:read project:read job:run");
+    let limited = seed_oauth_access_token(&db, &client, &user, "runtime:read");
+    let rt = test_runtime().with_job_terminal_attention(
+        db.clone(),
+        crate::job_terminal_attention::JobTerminalContinuationController::new(db.clone()),
+    );
+    let service = Service::new(build_test_router(
+        test_config_oauth2(Some("secret")),
+        db,
+        Arc::new(rt),
+    ));
+    let call = async |token: &str, method: &str, params: Value| {
+        stateless_2026_jsonrpc(
+            &service,
+            token,
+            Some(MCP_STATELESS_PROTOCOL_VERSION),
+            Some(method),
+            None,
+            None,
+            json!({"jsonrpc":"2.0","id":1,"method":method,"params":mcp_2026_params(params)}),
+        )
+        .await
+        .1
+    };
+    assert_eq!(
+        call(&token, "server/discover", json!({})).await["result"]["capabilities"]["events"],
+        json!({})
+    );
+    assert_eq!(
+        call(&token, "events/list", json!({})).await["result"]["events"][0]["name"],
+        "job.terminal"
+    );
+    assert!(call(&limited, "events/list", json!({})).await["error"].is_object());
+    let result=call(&token,"events/subscribe",json!({"name":"job.terminal","arguments":{"job_id":"abc"},"delivery":{"mode":"webhook","url":"https://127.0.0.1/private-marker","secret":"private-marker"}})).await;
+    assert_eq!(result["error"]["code"], -32015);
+    assert!(!result.to_string().contains("private-marker"));
+    let (_, init) = legacy_mcp_jsonrpc(
+        &service,
+        &token,
+        json!({"jsonrpc":"2.0","id":2,"method":"initialize","params":{}}),
+    )
+    .await;
+    assert_eq!(init["result"]["capabilities"]["events"], json!({}));
+}

@@ -386,6 +386,9 @@ explicitly allow remote shared-key auth."
     let cors = Cors::permissive();
     let config = Arc::new(config);
     let db = Arc::new(db);
+    if config::env_flag("WEBCODEX_MCP_EVENTS_ENABLED") == Some(true) {
+        db.enable_events();
+    }
     // First-party authorize browser session store (in-memory, short-lived).
     // Holds the opaque session id -> user mapping bridging the authorize
     // login form to the consent decision. PAT/bootstrap plaintext is never
@@ -441,6 +444,9 @@ explicitly allow remote shared-key auth."
             tool_runtime_builder.with_activity_recorder(Arc::new(activity_store));
     }
     let tool_runtime = Arc::new(tool_runtime_builder);
+    if db.events_enabled() {
+        mcp::events::start(Arc::downgrade(&tool_runtime), config.oauth2.clone());
+    }
     tracing::info!(
         project_scoped = project_auth.is_configured(),
         "Adaptive Runtime enabled"

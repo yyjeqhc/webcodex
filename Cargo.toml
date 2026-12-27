@@ -93,6 +93,8 @@ base64 = "0.22"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 url = "2"
 sha2 = "0.10"
+hmac = "0.12"
+subtle = "2.6"
 tempfile = "3"
 zstd = "0.13"
 zip = { version = "2", default-features = false, features = ["deflate"] }

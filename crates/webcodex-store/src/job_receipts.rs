@@ -9,6 +9,15 @@ impl Database {
     /// Insert immutable terminal evidence. Replay cannot replace either the
     /// verdict, historical partition or deadline, including concurrent writers.
     pub fn upsert_job_receipt(&self, receipt: &RetainedJobReceipt, now: i64) -> anyhow::Result<()> {
+        self.upsert_observed_job_receipt(receipt, now, None)
+    }
+
+    pub fn upsert_observed_job_receipt(
+        &self,
+        receipt: &RetainedJobReceipt,
+        now: i64,
+        observed_us: Option<i64>,
+    ) -> anyhow::Result<()> {
         receipt.validate(now).map_err(anyhow::Error::msg)?;
         let payload = serde_json::to_string(&receipt.snapshot)?;
         anyhow::ensure!(
@@ -28,6 +37,17 @@ impl Database {
         tx.execute("INSERT INTO wc_job_receipts (job_id, client_id, runner_instance_id, auth_kind, auth_partition, owner_at_admission, kind, snapshot, terminal_observed_at, expires_at)
             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) ON CONFLICT(job_id) DO NOTHING",
             params![receipt.snapshot.job_id, receipt.client_id, receipt.runner_instance_id, auth_kind, auth_partition, receipt.owner_at_admission, receipt.kind, payload, receipt.terminal_observed_at, receipt.expires_at])?;
+        if tx.changes() != 0 {
+            if let Some(us) = observed_us {
+                crate::mcp_events::enqueue(
+                    &tx,
+                    &receipt.snapshot.job_id,
+                    receipt.snapshot.context.runtime_project_id.as_deref(),
+                    us,
+                    receipt.expires_at,
+                )?;
+            }
+        }
         // Bound history by logical Runner, across process replacements and auth
         // partitions. Oldest-first, with a stable tie break for same-second jobs.
         tx.execute(

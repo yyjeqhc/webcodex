@@ -636,7 +636,22 @@ impl JobTerminalEventSink for SqliteJobTerminalEventSink {
         if matched.matched_count > 0 {
             metric("async_match");
         }
+        // Some public Jobs (including detached processes) have no ordinary receipt.
         let mut first_error = None;
+        if let Some(us) = event.observed_us.filter(|_| self.db.events_enabled()) {
+            if self
+                .db
+                .enqueue_terminal_event(
+                    &event.job_id,
+                    event.project_id.as_deref(),
+                    us,
+                    event.expires_at,
+                )
+                .is_err()
+            {
+                first_error = Some("terminal event persistence failed".to_owned());
+            }
+        }
         for (principal, wait_id) in matched.delivery_candidates {
             if let Err(error) = self.controller.attempt_delivery(&principal, &wait_id, now) {
                 first_error.get_or_insert_with(|| error.code.to_string());
@@ -850,6 +865,8 @@ mod tests {
             wait_expires_at: 1_900,
         };
         let event = JobTerminalEvent {
+            project_id: None,
+            observed_us: None,
             job_id: "job-detached".to_string(),
             client_id: "runner".to_string(),
             runner_instance_id: "instance-new".to_string(),
@@ -1240,6 +1257,8 @@ mod tests {
 
         let sink = SqliteJobTerminalEventSink::new(db.clone(), controller.clone());
         sink.record_terminal_event(&JobTerminalEvent {
+            project_id: None,
+            observed_us: None,
             job_id: "job-app-flow".to_string(),
             client_id: "runner".to_string(),
             runner_instance_id: "runner-instance".to_string(),
@@ -1354,6 +1373,8 @@ mod tests {
             .is_err());
 
         sink.record_terminal_event(&JobTerminalEvent {
+            project_id: None,
+            observed_us: None,
             job_id: "job-app-flow".to_string(),
             client_id: "runner".to_string(),
             runner_instance_id: "runner-instance-2".to_string(),

@@ -16,6 +16,13 @@ use webcodex_core::runner_protocol::{
 /// receipt. Write failure leaves its projection unknown. No execution methods.
 pub trait JobReceiptStore: std::fmt::Debug + Send + Sync {
     fn upsert(&self, receipt: &RetainedJobReceipt) -> Result<(), String>;
+    fn upsert_observed(
+        &self,
+        receipt: &RetainedJobReceipt,
+        _observed_us: Option<i64>,
+    ) -> Result<(), String> {
+        self.upsert(receipt)
+    }
     fn load(&self, now: i64) -> Result<Vec<RetainedJobReceipt>, String>;
     fn prune(&self, now: i64) -> Result<(), String>;
 }
@@ -25,6 +32,9 @@ pub trait JobReceiptStore: std::fmt::Debug + Send + Sync {
 /// streams, paths, validation bodies, credentials, and Session provenance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobTerminalEvent {
+    pub project_id: Option<String>,
+    /// First live transition, never set for a restored receipt.
+    pub observed_us: Option<i64>,
     pub job_id: String,
     pub client_id: String,
     pub runner_instance_id: String,
@@ -187,7 +197,10 @@ impl Drop for ReceiptRegistryGuard<'_> {
             let mut failed = 0;
             let mut retry_ids = Vec::new();
             for (receipt, observation) in receipts {
-                if store.upsert(&receipt).is_err() {
+                if store
+                    .upsert_observed(&receipt, observation.terminal_observed_us)
+                    .is_err()
+                {
                     failed += 1;
                     retry_ids.push(receipt.snapshot.job_id);
                 } else if !observation
@@ -280,6 +293,8 @@ pub(crate) fn capture_terminal_event(job: &ShellJobRecord) -> Option<JobTerminal
     let wire_status = job.lifecycle.as_wire();
     let status = terminal_attention_status(wire_status).to_string();
     Some(JobTerminalEvent {
+        project_id: job.project_id.clone(),
+        observed_us: job.observation.terminal_observed_us,
         job_id: job.job_id.clone(),
         client_id: job.client_id.clone(),
         runner_instance_id: job.runner_instance_id.clone(),
@@ -441,6 +456,7 @@ impl RunnerRegistry {
                 );
                 job.owner_at_admission = receipt.owner_at_admission;
                 job.kind = receipt.kind;
+                job.observation.terminal_observed_us = None;
                 job.observation.terminal_observed_at = Some(receipt.terminal_observed_at);
                 job.observation.receipt_expires_at = Some(receipt.expires_at);
                 job.observation

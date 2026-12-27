@@ -760,15 +760,31 @@ impl Database {
         &self,
         token_hash: &str,
     ) -> anyhow::Result<Option<OAuthAccessTokenRecord>> {
+        self.active_access_token(false, token_hash)
+    }
+
+    pub fn get_oauth_access_token_by_id(
+        &self,
+        id: &str,
+    ) -> anyhow::Result<Option<OAuthAccessTokenRecord>> {
+        self.active_access_token(true, id)
+    }
+
+    fn active_access_token(
+        &self,
+        by_id: bool,
+        value: &str,
+    ) -> anyhow::Result<Option<OAuthAccessTokenRecord>> {
+        let column = if by_id { "id" } else { "token_hash" };
         let conn = self.lock_connection(crate::StoreDomain::OAuth);
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare(&format!(
             "SELECT id, token_hash, client_id, subject_kind, subject_id, user_id,
                     scopes, resource, shared_key_hash, created_at, expires_at,
                     revoked_at, last_used_at, admin_authority
              FROM oauth_access_tokens
-             WHERE token_hash = ?1 AND revoked_at IS NULL",
-        )?;
-        let mut rows = stmt.query_map(params![token_hash], row_to_oauth_access_token)?;
+             WHERE {column} = ?1 AND revoked_at IS NULL"
+        ))?;
+        let mut rows = stmt.query_map(params![value], row_to_oauth_access_token)?;
         match rows.next() {
             Some(r) => Ok(Some(r?)),
             None => Ok(None),

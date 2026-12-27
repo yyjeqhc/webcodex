@@ -16,6 +16,19 @@ impl JobReceiptStore for SqliteJobReceiptStore {
             .upsert_job_receipt(receipt, chrono::Utc::now().timestamp())
             .map_err(|_| "Job receipt write failed".to_string())
     }
+    fn upsert_observed(
+        &self,
+        receipt: &RetainedJobReceipt,
+        observed_us: Option<i64>,
+    ) -> Result<(), String> {
+        self.0
+            .upsert_observed_job_receipt(
+                receipt,
+                chrono::Utc::now().timestamp(),
+                observed_us.filter(|_| self.0.events_enabled()),
+            )
+            .map_err(|_| "Job receipt write failed".to_string())
+    }
     fn load(&self, now: i64) -> Result<Vec<RetainedJobReceipt>, String> {
         self.0
             .load_job_receipts(now)

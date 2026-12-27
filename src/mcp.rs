@@ -3,6 +3,7 @@ mod cli;
 #[cfg(test)]
 pub(crate) use cli::parse_call_line_for_test;
 mod discovery;
+pub(crate) mod events;
 mod execution_control;
 mod http_metadata;
 mod presentation;
@@ -382,6 +383,15 @@ pub async fn mcp_info(req: &mut Request, depot: &mut Depot, res: &mut Response) 
         return;
     }
     let auth_required = config.is_auth_enabled();
+    let mut methods = MCP_INFO_METHODS.to_vec();
+    if runtime(depot).is_some_and(|rt| {
+        rt.job_terminal_db
+            .as_ref()
+            .is_some_and(|db| db.events_enabled())
+    }) && depot.obtain::<AuthContext>().is_ok_and(events::eligible)
+    {
+        methods.extend(events::METHODS);
+    }
     res.render(Json(json!({
         "name": "webcodex",
         "version": env!("CARGO_PKG_VERSION"),
@@ -389,7 +399,7 @@ pub async fn mcp_info(req: &mut Request, depot: &mut Depot, res: &mut Response) 
         "protocolVersion": MCP_PROTOCOL_VERSION,
         "transport": "streamable-http-jsonrpc",
         "endpoint": "/mcp",
-        "methods": MCP_INFO_METHODS,
+        "methods": methods,
         "auth": {
             "type": "bearer",
             "required": auth_required,
@@ -1489,7 +1499,18 @@ async fn handle_mcp_request_for_surface(
         }
     }
 
+    let event_method = events::METHODS.contains(&request.method.as_str());
+    let event_auth = auth.filter(|a| {
+        (event_method || matches!(request.method.as_str(), "server/discover" | "initialize"))
+            && surface == request_policy::McpSurface::Adaptive
+            && runtime
+                .job_terminal_db
+                .as_ref()
+                .is_some_and(|db| db.events_enabled())
+            && events::eligible(a)
+    });
     if auth.is_some_and(|auth| !auth.is_bootstrap())
+        && !(event_method && event_auth.is_some())
         && !stateless_2026
         && !matches!(
             request.method.as_str(),
@@ -1529,6 +1550,11 @@ async fn handle_mcp_request_for_surface(
     }
 
     let id = request.id.clone();
+    if let Some(a) = event_auth.filter(|_| event_method) {
+        return McpOutcome::Ok(
+            events::handle(runtime, a, id, &request.method, request.params).await,
+        );
+    }
     let response = match request.method.as_str() {
         // MCP 2026-07-28 clients discover capabilities before issuing ordinary
         // requests. WebCodex supports the stateless tools path required by
@@ -1540,6 +1566,8 @@ async fn handle_mcp_request_for_surface(
             ));
             if surface == request_policy::McpSurface::Cli {
                 payload["instructions"] = cli::initialize_instructions(default_project);
+            } else if event_auth.is_some() {
+                payload["capabilities"]["events"] = json!({});
             }
             rpc_result(id, payload)
         }
@@ -1547,6 +1575,8 @@ async fn handle_mcp_request_for_surface(
             let mut payload = protocol::legacy_initialize_payload(&request.params);
             if surface == request_policy::McpSurface::Cli {
                 payload["instructions"] = cli::initialize_instructions(default_project);
+            } else if event_auth.is_some() {
+                payload["capabilities"]["events"] = json!({});
             }
             rpc_result(id, payload)
         }

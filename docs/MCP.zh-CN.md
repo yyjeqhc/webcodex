@@ -10,6 +10,16 @@ WebCodex 通过 MCP endpoint，让 ChatGPT、Claude 与其他 MCP client 使用�
 
 如果只是临时试用一个仓库，再使用下面的 `share` 路径。
 
+## 可选的 Job 终态事件
+
+普通 Server 默认关闭此功能。启动时设置 `WEBCODEX_MCP_EVENTS_ENABLED=true`，然后重新扫描插件。通过自适应 `/mcp` 入口使用具备 `runtime:read` 和 `project:read` 的托管用户 OAuth 或个人用户令牌。该账户必须能看到目标 Runner。匿名、共享密钥、项目分享和 CLI 连接不公布事件能力。
+
+通过 `server/discover` 或 `initialize` 发现 [OpenAI MCP Events](https://developers.openai.com/plugins/build/mcp-events)。在 Job 完成前订阅 `job.terminal`，只指定一个 `job_id` 或完整 `project_id`（例如 `agent:runner:demo`）。项目订阅需要可核验的注册身份。无历史重放。Host 提供 HTTPS 回调地址和签名密钥。Server 需能直接解析 DNS 并通过 HTTPS 访问公网域名。SQLite 数据库和备份含回调地址及签名密钥，请按凭据保护。
+
+订阅最长 24 小时，且不超过凭据有效期。续订时使用同一账户、OAuth 客户端、过滤条件和回调地址。换密钥后双签五分钟。退订使用原过滤条件及地址。每用户最多 32 个订阅，全局最多 512 个订阅、8192 条投递记录，满载时可能丢失通知。重启后可在 Job 保留期和订阅有效期内恢复待投递记录。缺少项目清单或无法读取 Job 时可能无法投递。瞬态故障最多尝试五次。HTTP 410 移除订阅，413 结束该条投递。
+
+2xx 仅确认接收。按 `eventId` 去重后，用 `{"items":[{"job_id":"<data.job_id>"}]}` 调用 `observe_jobs`。不要因事件缺失或重复而重新提交 Job。对话能否唤醒取决于 Host 支持情况和云端任务权限。
+
 ## ChatGPT Host 侧的 Developer MCP 错误
 
 如果 ChatGPT 返回：

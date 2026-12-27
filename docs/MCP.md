@@ -10,6 +10,16 @@ For everyday use, run a regular Server + Runner. Follow the [Full Setup guide](P
 
 If you only want to try one repository temporarily, use the `share` path below.
 
+## Optional Job terminal events
+
+For a regular Server with a managed user, set `WEBCODEX_MCP_EVENTS_ENABLED=true` at startup and rescan the plugin. The default is off. Use the adaptive `/mcp` endpoint with managed-user OAuth or a personal user token holding `runtime:read` and `project:read`. The Runner must be visible to that account. Anonymous, shared-key, project-share and CLI connections do not advertise events.
+
+[OpenAI MCP Events](https://developers.openai.com/plugins/build/mcp-events) discovery works through `server/discover` or `initialize`. Request `job.terminal` for exactly one `job_id` or canonical `project_id` (for example `agent:runner:demo`). Project subscriptions require a verifiable registration identity. Subscribe before completion. There is no history replay. The host provides the HTTPS callback and signing key. Allow direct outbound DNS and HTTPS to public hostnames. Protect the SQLite database and backups like credentials because they contain callback URLs and signing keys.
+
+Subscriptions last at most 24 hours and end at credential expiry if earlier. Refresh with the same account, OAuth client, filter and URL. Rotation signs with both keys for five minutes. Unsubscribe with the original filter and URL. A server retains at most 32 subscriptions per user, 512 total and 8192 delivery records. Saturation can drop notifications. Pending sends survive restart within Job retention and subscription validity. A missing Project inventory or unavailable Job can prevent delivery. Transient failures get at most five attempts. HTTP 410 removes the subscription and 413 ends that delivery.
+
+A 2xx acknowledges receipt only. Deduplicate by `eventId`, then call `observe_jobs` with `{"items":[{"job_id":"<data.job_id>"}]}`. Never resubmit the Job based on a missing or duplicate event. Host support and permission to run cloud tasks determine whether a conversation wakes.
+
 ## ChatGPT host-side Developer MCP errors
 
 If ChatGPT reports:

@@ -47,6 +47,7 @@ mod job_receipts;
 mod job_terminal_wait;
 #[cfg(test)]
 mod job_terminal_wait_tests;
+pub mod mcp_events;
 mod memory;
 mod model_reference;
 pub mod models;
@@ -189,6 +190,7 @@ pub struct Database {
     window_inventory_reads: std::sync::atomic::AtomicUsize,
     #[cfg(any(test, feature = "root-test-support"))]
     history_budget_reads: std::sync::atomic::AtomicUsize,
+    events_enabled: std::sync::atomic::AtomicBool,
     connection_observer: Arc<dyn StoreConnectionObserver>,
     state_path: PathBuf,
 }
@@ -204,6 +206,7 @@ impl Database {
             window_inventory_reads: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(any(test, feature = "root-test-support"))]
             history_budget_reads: std::sync::atomic::AtomicUsize::new(0),
+            events_enabled: Default::default(),
             connection_observer: Arc::new(TracingStoreConnectionObserver),
             state_path,
         }

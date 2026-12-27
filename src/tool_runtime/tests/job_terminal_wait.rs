@@ -67,11 +67,21 @@ async fn start_owned_job(
         async_shell_jobs: true,
         ..Default::default()
     };
-    register_agent_projects_for_auth(
-        runtime,
+    let instance = format!("inst-{client_id}");
+    let mut registration = crate::test_support::runner_registration(client_id, &instance, caps);
+    registration.owner = auth.username.clone();
+    runtime
+        .runner_registry
+        .register_with_auth(
+            registration,
+            Some(&crate::test_support::runner_access(auth)),
+        )
+        .await
+        .unwrap();
+    crate::test_support::apply_project_inventory_snapshot(
+        &runtime.runner_registry,
         client_id,
-        auth,
-        caps,
+        &instance,
         vec![registered_project(
             project_id,
             &format!("/tmp/{project_id}"),
@@ -707,4 +717,46 @@ async fn readiness_mixed_visibility_hides_the_whole_set_even_if_visible_job_is_t
             );
         }
     }
+}
+
+#[tokio::test]
+async fn mcp_events_live_job_reopens_and_delivers_without_redispatch() {
+    use crate::mcp::events::tests::{deliver, oauth_account, subscribe};
+    let (tmp, rt, db) = attention_runtime().await;
+    db.enable_events();
+    let a = oauth_account(&db);
+    let (job, request) = start_owned_job(&rt, "events", "demo", &a).await;
+    subscribe(&rt, &a, &job, "agent:events:demo").await;
+    assert!(db
+        .claim_event(chrono::Utc::now().timestamp_micros())
+        .unwrap()
+        .is_none());
+    complete_job(&rt, "events", &request, Some(1)).await;
+    complete_job(&rt, "events", &request, Some(1)).await;
+    drop(rt);
+    drop(db);
+    let db =
+        Arc::new(crate::Database::open(&tmp.path().join("job-terminal-attention.db")).unwrap());
+    db.enable_events();
+    let controller = JobTerminalContinuationController::new(db.clone());
+    let registry = crate::job_receipts::production_registry_with_terminal_attention(
+        db.clone(),
+        controller.clone(),
+    )
+    .await;
+    let rt = ToolRuntime::new(Arc::new(registry), Arc::new(RuntimeInfo::default()))
+        .with_job_terminal_attention(db, controller);
+    deliver(&rt, &a, &job).await;
+}
+
+#[tokio::test]
+async fn mcp_events_project_delivery_rechecks_access_after_timeout() {
+    use crate::mcp::events::tests::{account, revoke_pending, subscribe_project};
+    let (_tmp, rt, db) = attention_runtime().await;
+    db.enable_events();
+    let a = account(&db, "alice");
+    let (job, request) = start_owned_job(&rt, "events", "demo", &a).await;
+    subscribe_project(&rt, &a, "agent:events:demo").await;
+    complete_job(&rt, "events", &request, Some(1)).await;
+    revoke_pending(&rt, &a, &job).await;
 }

@@ -274,6 +274,15 @@ fn read(path: &Path) -> Result<Option<RunIdentity>, &'static str> {
     }
     Ok(Some(identity))
 }
+/// Open the current marker for host-specific metadata in the restart
+/// callback. The caller must hold the identity lock for the entire check.
+#[cfg(target_os = "macos")]
+pub fn open_active_marker(root: &Path, origin: &str, tunnel: &str) -> std::io::Result<File> {
+    private_options()
+        .write(false)
+        .open(paths(root, origin, tunnel).0)
+}
+
 impl RunFence {
     pub fn acquire(root: &Path, origin: &str, tunnel: &str) -> Result<Self, &'static str> {
         let (path, mut lock) = lock(root, origin, tunnel)?;

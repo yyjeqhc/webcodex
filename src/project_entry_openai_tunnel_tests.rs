@@ -1,12 +1,14 @@
 use super::*;
 
+const FIXTURE_TUNNEL: &str = "tunnel_0123456789abcdef0123456789abcdef";
+
 fn prepared_client(
     root: &Path,
     credential: &str,
     recovery: OpenAiTunnelRecovery,
 ) -> Result<(TunnelClient, webcodex_openai_tunnel::run_fence::RunFence), ProductError> {
     let prerequisites = OpenAiTunnelPrerequisites::bound(
-        "tunnel_0123456789abcdef0123456789abcdef".into(),
+        FIXTURE_TUNNEL.into(),
         "fixture-control".into(),
         ControlPlaneProxy::Direct,
     )?;
@@ -46,7 +48,7 @@ fn durable_binding_change_reports_exact_cause_and_preserves_history() {
             })
             .collect();
         let prerequisites = OpenAiTunnelPrerequisites::bound(
-            "tunnel_0123456789abcdef0123456789abcdef".into(),
+            FIXTURE_TUNNEL.into(),
             "fixture-control".into(),
             ControlPlaneProxy::Direct,
         )
@@ -476,29 +478,118 @@ async fn dropping_owner_retains_restart_marker() {
 #[test]
 fn durable_restart_archives_reused_pid_only_after_lock_release() {
     use webcodex_openai_tunnel::run_fence::RunIdentity;
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
-    let start = || prepared_client(&root, "fixture-local", OpenAiTunnelRecovery::Durable);
-    let (client, guard) = start().unwrap();
-    let marker = guard.path().to_owned();
-    let read = || serde_json::from_slice::<RunIdentity>(&std::fs::read(&marker).unwrap()).unwrap();
-    let mut prior = read();
-    let birth = prior.owner_started.unwrap();
-    assert_eq!(Some(birth), current_owner_started());
-    drop(client);
-    drop(guard);
-    assert!(start().is_err(), "same live process still owns the marker");
-    prior.owner_started = Some(birth - 1);
-    let stale = serde_json::to_vec(&prior).unwrap();
-    std::fs::write(&marker, &stale).unwrap();
-    let (client, guard) = start().unwrap();
-    assert_ne!(read().run_id, prior.run_id);
-    assert_eq!(read().owner_started, Some(birth));
-    assert_eq!(
-        std::fs::read(marker.with_extension("active.recovered").join(prior.run_id)).unwrap(),
-        stale
-    );
-    assert!(start().is_err(), "another owner cannot acquire the lock");
-    drop(client);
-    guard.finish().unwrap();
+    for recovery in [
+        OpenAiTunnelRecovery::Durable,
+        OpenAiTunnelRecovery::Standalone,
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let start = || prepared_client(&root, "fixture-local", recovery);
+        let (client, guard) = start().unwrap();
+        let marker = guard.path().to_owned();
+        let read =
+            || serde_json::from_slice::<RunIdentity>(&std::fs::read(&marker).unwrap()).unwrap();
+        let mut prior = read();
+        let birth = prior.owner_started.unwrap();
+        assert_eq!(Some(birth), current_owner_started());
+        drop(client);
+        drop(guard);
+        assert!(start().is_err(), "same live process still owns the marker");
+        let standalone =
+            || prepared_client(&root, "fixture-local", OpenAiTunnelRecovery::Standalone);
+        assert_eq!(standalone().err().unwrap().code, "tunnel_owner_active");
+        prior.owner_started = Some(birth - 1);
+        let stale = serde_json::to_vec(&prior).unwrap();
+        std::fs::write(&marker, &stale).unwrap();
+        let (client, guard) = start().unwrap();
+        assert_ne!(read().run_id, prior.run_id);
+        assert_eq!(read().owner_started, Some(birth));
+        assert_eq!(
+            std::fs::read(marker.with_extension("active.recovered").join(prior.run_id)).unwrap(),
+            stale
+        );
+        assert!(start().is_err(), "another owner cannot acquire the lock");
+        drop(client);
+        guard.finish().unwrap();
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn legacy_v3_restart_requires_exit_or_an_exact_previous_boot_observation() {
+    use sha2::{Digest, Sha256};
+    use std::fs;
+    use webcodex_openai_tunnel::run_fence::RunIdentity;
+    let boot = webcodex_environment::tunnel_process::macos_boot_session().unwrap();
+    let standalone = OpenAiTunnelRecovery::Standalone;
+    for previous_boot in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let start = || prepared_client(&root, "local", standalone);
+        let (client, guard) = start().unwrap();
+        let marker = guard.path().to_owned();
+        let lock = marker.with_extension("lock");
+        let journal = marker.with_extension("receipts");
+        let history = fs::read(&lock).unwrap();
+        assert_eq!(start().err().unwrap().code, "tunnel_owner_active");
+        drop((client, guard));
+        let mut old: RunIdentity = serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
+        old.owner_started = None;
+        let legacy = serde_json::to_vec(&old).unwrap();
+        fs::write(&marker, &legacy).unwrap();
+        let mut receipts = fs::read(&journal).unwrap();
+        let key = Sha256::digest(b"already-dispatched");
+        receipts.extend(key);
+        receipts.extend(Sha256::digest(key));
+        fs::write(&journal, &receipts).unwrap();
+        let archive = marker.with_extension("active.recovered").join(&old.run_id);
+        if previous_boot {
+            // Simulate only the earlier boot UUID. Use real Darwin xattrs,
+            // the current live PID, and the production restart path.
+            let earlier = uuid::Uuid::new_v4();
+            assert_ne!(boot, earlier);
+            assert_eq!(
+                legacy_marker_predates_boot(&root, FIXTURE_TUNNEL, &old, earlier),
+                Some(false)
+            );
+            assert!(prepared_client(&root, "changed", standalone).is_err());
+            let mut corrupt = receipts.clone();
+            corrupt[40] ^= 1;
+            fs::write(&journal, &corrupt).unwrap();
+            assert_eq!(start().err().unwrap().code, "tunnel_restart_uncertain");
+            assert_eq!(fs::read(&journal).unwrap(), corrupt);
+            fs::write(&journal, &receipts).unwrap();
+        } else {
+            assert_eq!(
+                prepared_client(&root, "local", OpenAiTunnelRecovery::Durable)
+                    .err()
+                    .unwrap()
+                    .code,
+                "tunnel_restart_uncertain"
+            );
+            for _ in 0..2 {
+                assert_eq!(start().err().unwrap().code, "tunnel_owner_reboot_required");
+            }
+        }
+        assert!(!archive.exists());
+        assert_eq!(fs::read(&marker).unwrap(), legacy);
+        if !previous_boot {
+            old.run_id = uuid::Uuid::new_v4().to_string();
+            fs::write(&marker, serde_json::to_vec(&old).unwrap()).unwrap();
+            assert_eq!(start().err().unwrap().code, "tunnel_owner_unverifiable");
+            // Darwin PIDs are bounded below INT_MAX. Exercise ESRCH.
+            old.owner_pid = i32::MAX as u32;
+            assert!(owner_absent(&old));
+            fs::write(&marker, serde_json::to_vec(&old).unwrap()).unwrap();
+        }
+        let (client, guard) = start().unwrap();
+        assert_eq!(
+            fs::read(marker.with_extension("active.recovered").join(&old.run_id)).unwrap(),
+            serde_json::to_vec(&old).unwrap()
+        );
+        assert_eq!(fs::read(&lock).unwrap(), history);
+        assert_eq!(fs::read(&journal).unwrap(), receipts);
+        drop(client);
+        guard.finish().unwrap();
+    }
 }

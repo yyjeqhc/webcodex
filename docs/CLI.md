@@ -505,6 +505,18 @@ PID. Other managers currently fail closed when an exact PID cannot be verified.
 restart fence or replay a write. Readiness schema v1 gains optional `state` and `diagnostic`
 metadata; older files remain readable, with unavailable state omitted.
 
+### Standalone OpenAI Tunnel after a macOS upgrade
+
+Retry `webcodex server tunnel --provider openai --env-file <env> --json` with the original
+Tunnel ID, local endpoint and credentials. For `tunnel_restart_uncertain`, check the optional
+`recovery_detail` and `next_action` fields.
+
+- `tunnel_owner_active` means ownership may still be held. Stop only a confirmed Tunnel through its normal lifecycle.
+- `tunnel_owner_reboot_required` means the v3 marker lacks a process start time. This attempt recorded the current boot session on that marker. Wait for the PID to clear or reboot this Mac **after this observation**, then repeat the command. A different boot proves the old process exited even if the PID was reused. The same binding and valid receipts are still required.
+- `tunnel_owner_unverifiable` means boot evidence is unavailable or invalid. Wait for natural exit and retry. Never kill an unfamiliar process by PID.
+
+Keep the marker, lock and receipt journal intact. Reconcile uncertain effects separately without replaying them. Standalone recovery needs no Environment or Profile.
+
 ### Guarded Tunnel recovery
 
 `webcodex environment recover-tunnel primary --environment-dir /absolute/environment --json`

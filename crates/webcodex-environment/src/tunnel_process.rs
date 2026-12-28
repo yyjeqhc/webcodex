@@ -52,3 +52,26 @@ pub fn unix_owner_absent(pid: u32, started: Option<u64>) -> bool {
         false
     }
 }
+
+/// A boot session is shared by every process on this host until reboot.
+#[cfg(target_os = "macos")]
+pub fn macos_boot_session() -> Option<uuid::Uuid> {
+    let mut bytes = [0u8; 37];
+    let mut len = bytes.len();
+    // SAFETY: read-only query with a bounded output buffer and its exact size.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"kern.bootsessionuuid".as_ptr(),
+            bytes.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 || len != bytes.len() || bytes[36] != 0 {
+        return None;
+    }
+    uuid::Uuid::try_parse_ascii(&bytes[..36])
+        .ok()
+        .filter(|id| !id.is_nil())
+}

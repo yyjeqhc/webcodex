@@ -411,6 +411,17 @@ Linux/macOS 托管服务需要匹配服务管理器的当前 PID；暂不能验�
 `tunnel_restart_uncertain` 需要先核对历史执行效果；诊断不会重放写操作。
 readiness v1 增加可选的 `state`、`diagnostic` 字段，旧文件仍可读取，缺失状态保持未知。
 
+### macOS 升级后的独立 OpenAI Tunnel 恢复
+
+沿用原 Tunnel ID、本地地址和凭据，运行 `webcodex server tunnel --provider openai --env-file <env> --json`。
+遇到 `tunnel_restart_uncertain` 时，查看可选的 `recovery_detail` 和 `next_action`。
+
+- `tunnel_owner_active` 表示可能仍有进程持有所有权。只通过正常流程停止已确认的 Tunnel。
+- `tunnel_owner_reboot_required` 表示 v3 marker 缺少进程启动时间，本次已在该 marker 上记录系统启动会话。等待该 PID 空出，或在**本次记录之后**重启这台 Mac，再执行原命令。即使 PID 再次被复用，启动会话变化也能证明旧进程已退出。原 binding 和收据仍须通过校验。
+- `tunnel_owner_unverifiable` 表示启动会话证据不可用或无效。等待进程自然退出后重试，不要按 PID 终止陌生进程。
+
+完整保留 marker、锁和收据日志。单独核对不确定操作的结果，切勿重放。独立恢复无需 Environment 或 Profile。
+
 ### 单 Profile 受控恢复
 
 `webcodex environment recover-tunnel primary --environment-dir /absolute/environment --json`

@@ -78,11 +78,16 @@ async fn run_regular_server_tunnel_inner(
     };
     let deadline = Instant::now() + REGULAR_TUNNEL_STARTUP_TIMEOUT;
     let mcp_endpoint = mcp_url(&local_server_url);
+    let managed = std::env::var_os("WEBCODEX_TUNNEL_PROFILE_ID").is_some();
     let Some(mut tunnel) = start_openai_tunnel_with_stop(
         &prerequisites,
         &mcp_endpoint,
         &options.bootstrap_token,
-        OpenAiTunnelRecovery::Durable,
+        if managed {
+            OpenAiTunnelRecovery::Durable
+        } else {
+            OpenAiTunnelRecovery::Standalone
+        },
         deadline,
         &mut stop,
     )
@@ -93,7 +98,6 @@ async fn run_regular_server_tunnel_inner(
 
     // Managed profiles use explicit Copy ID controls; concurrent starts must not
     // race over the user's clipboard. Keep CLI handoff for an unmanaged invocation.
-    let managed = std::env::var("WEBCODEX_TUNNEL_PROFILE_ID").is_ok();
     let clipboard = copy_text_to_clipboard(&prerequisites.tunnel_id, !managed).await;
     let mut ready = machine_regular_tunnel_ready_event(clipboard);
     let health = tunnel.health();
@@ -254,14 +258,26 @@ fn machine_regular_tunnel_ready_event(clipboard: ClipboardCopyOutcome) -> Value 
 }
 
 fn machine_regular_tunnel_failure_event(error: &ProductError) -> Value {
-    let (failure_stage, reason_code) = tunnel_failure_evidence(&error.code);
-    json!({
+    // Desktop v1 allowlists the original stage/reason pair. Only project
+    // static recovery guidance, never arbitrary ProductError text.
+    let action = super::openai_tunnel_service::owner_recovery_action(error.code);
+    let (failure_stage, reason_code) = tunnel_failure_evidence(if action.is_some() {
+        "tunnel_restart_uncertain"
+    } else {
+        error.code
+    });
+    let mut event = json!({
         "event": "failure",
         "schema_version": 1,
         "provider": "openai",
         "failure_stage": failure_stage,
         "reason_code": reason_code,
-    })
+    });
+    if let Some(action) = action {
+        event["recovery_detail"] = json!(error.code);
+        event["next_action"] = json!(action);
+    }
+    event
 }
 
 fn tunnel_failure_evidence(code: &str) -> (&'static str, &'static str) {
@@ -499,6 +515,32 @@ mod tests {
         assert!(!encoded.contains("private recovery"));
         assert!(!encoded.contains("Authorization"));
         assert!(!encoded.contains("Bearer"));
+    }
+
+    #[test]
+    fn owner_failure_keeps_v1_reason_and_only_adds_static_guidance() {
+        for code in [
+            "tunnel_owner_reboot_required",
+            "tunnel_owner_unverifiable",
+            "tunnel_owner_active",
+            "tunnel_restart_uncertain",
+        ] {
+            let event = machine_regular_tunnel_failure_event(&ProductError::new(
+                code,
+                "private",
+                Some("private"),
+            ));
+            assert_eq!(event["failure_stage"], "tunnel_recovery");
+            assert_eq!(event["reason_code"], "tunnel_restart_uncertain");
+            if code == "tunnel_restart_uncertain" {
+                assert!(event.get("recovery_detail").is_none());
+                assert!(event.get("next_action").is_none());
+            } else {
+                assert_eq!(event["recovery_detail"], code);
+                assert!(event["next_action"].is_string());
+            }
+            assert!(!event.to_string().contains("private"));
+        }
     }
 
     #[test]

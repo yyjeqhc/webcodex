@@ -14,6 +14,8 @@ use webcodex_openai_tunnel::{
 #[derive(Clone, Copy)]
 pub(crate) enum OpenAiTunnelRecovery {
     Durable,
+    // Unmanaged server tunnel can retain a boot observation for legacy v3 runs.
+    Standalone,
     // Each share owns a fresh local credential. Preserve manual reconciliation
     // after uncertainty rather than permanently binding this Tunnel to one share.
     TemporaryShare,
@@ -120,6 +122,25 @@ impl OpenAiTunnel {
             OpenAiTunnelRecovery::Durable => client
                 .with_restart_recovery(root, current_owner_started(), owner_absent)
                 .map_err(tunnel_recovery_error),
+            OpenAiTunnelRecovery::Standalone => {
+                let mut detail = None;
+                client
+                    .with_restart_recovery(root, current_owner_started(), |identity| {
+                        detail = standalone_owner_blocker(root, &prerequisites.tunnel_id, identity);
+                        detail.is_none()
+                    })
+                    .map_err(|code| {
+                        let code = detail.unwrap_or(code);
+                        match owner_recovery_action(code) {
+                            Some(action) => ProductError::new(
+                                code,
+                                "Previous Tunnel owner exit is unconfirmed",
+                                Some(action),
+                            ),
+                            None => tunnel_recovery_error(code),
+                        }
+                    })
+            }
         }
     }
 
@@ -346,6 +367,84 @@ fn acquire_guard(
         .map_err(|_| tunnel_error(Error::Uncertain))
 }
 
+fn standalone_owner_blocker(
+    _root: &Path,
+    _tunnel: &str,
+    identity: &webcodex_openai_tunnel::run_fence::RunIdentity,
+) -> Option<&'static str> {
+    if owner_absent(identity) {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    if identity.owner_started.is_none() {
+        let boot = webcodex_environment::tunnel_process::macos_boot_session();
+        return match boot.and_then(|id| legacy_marker_predates_boot(_root, _tunnel, identity, id)) {
+            Some(true) => None,
+            Some(false) => Some("tunnel_owner_reboot_required"),
+            None => Some("tunnel_owner_unverifiable"),
+        };
+    }
+    Some("tunnel_owner_active")
+}
+
+/// Called under the restart lock after binding validation. A v3 run observed
+/// during another boot cannot still own a process on this host. Never infer
+/// this from a free lock, file dates or the current occupant of the PID.
+/// The create-only attribute follows the marker into its archive. Its digest
+/// binds the boot UUID to the exact run and detects damaged or stale evidence.
+#[cfg(target_os = "macos")]
+fn legacy_marker_predates_boot(
+    root: &Path,
+    tunnel: &str,
+    identity: &webcodex_openai_tunnel::run_fence::RunIdentity,
+    boot: uuid::Uuid,
+) -> Option<bool> {
+    use sha2::{Digest, Sha256};
+    use std::os::fd::AsRawFd;
+    if identity.version != 3
+        || identity.owner_started.is_some()
+        || !(1..=i32::MAX as u32).contains(&identity.owner_pid)
+        || boot.is_nil()
+    {
+        return None;
+    }
+    let file =
+        webcodex_openai_tunnel::run_fence::open_active_marker(root, OPENAI_CONTROL_PLANE, tunnel)
+            .ok()?;
+    let fd = file.as_raw_fd();
+    let key = c"org.webcodex.tunnel.boot.v1".as_ptr();
+    let run = serde_json::to_vec(identity).ok()?;
+    let digest = |id: &[u8]| Sha256::new().chain_update(&run).chain_update(id).finalize();
+    let mut saved = [0u8; 16 + 32];
+    // SAFETY: the descriptor stays open, the name is NUL-terminated and both
+    // xattr calls use exactly the size of the live buffer.
+    let n = unsafe { libc::fgetxattr(fd, key, saved.as_mut_ptr().cast(), saved.len(), 0, 0) };
+    if n == saved.len() as isize {
+        let (old, checksum) = saved.split_at(16);
+        if old == [0; 16] || digest(old).as_slice() != checksum {
+            return None;
+        }
+        return Some(old != boot.as_bytes());
+    }
+    if n != -1 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOATTR) {
+        return None;
+    }
+    saved[..16].copy_from_slice(boot.as_bytes());
+    saved[16..].copy_from_slice(&digest(boot.as_bytes()));
+    // SAFETY: same buffer and descriptor as above. Never replace existing evidence.
+    let rc = unsafe {
+        libc::fsetxattr(
+            fd,
+            key,
+            saved.as_ptr().cast(),
+            saved.len(),
+            0,
+            libc::XATTR_CREATE,
+        )
+    };
+    (rc == 0 && file.sync_all().is_ok()).then_some(false)
+}
+
 fn current_owner_started() -> Option<u64> {
     #[cfg(windows)]
     {
@@ -435,6 +534,15 @@ fn missing_configuration() -> ProductError {
         Some("Select a Tunnel and supply its Restricted runtime key with Tunnels Read + Use."),
     )
 }
+pub(super) fn owner_recovery_action(code: &str) -> Option<&'static str> {
+    match code {
+        "tunnel_owner_reboot_required" => Some("Owner identity unverifiable. Boot session recorded. Wait for natural exit or reboot this Mac now, then retry server tunnel with the same configuration. Preserve history and do not replay uncertain work."),
+        "tunnel_owner_unverifiable" => Some("Cannot verify the owner or record boot evidence. Wait for natural exit, then retry server tunnel with the same configuration. Never kill a process by PID or edit Tunnel history."),
+        "tunnel_owner_active" => Some("Stop only a confirmed Tunnel owner through its normal lifecycle, then retry with the same configuration. Never kill a process by PID or edit Tunnel history."),
+        _ => None,
+    }
+}
+
 fn tunnel_recovery_error(code: &'static str) -> ProductError {
     match code {
         "tunnel_protected_history_binding_changed"
@@ -458,7 +566,7 @@ fn tunnel_error(error: Error) -> ProductError {
         _ => "tunnel_protocol_failed",
     };
     ProductError::new(code, error.to_string(), Some(match error {
-        Error::Uncertain => "Do not replay unconfirmed effects. Protected runs can reconnect after their old process exits with intact durable receipts; legacy fences, changed bindings, missing or corrupt receipt history still require explicit reconciliation. Use environment recover-tunnel with the exact Environment and Profile to diagnose the fence.",
+        Error::Uncertain => "Do not replay unconfirmed effects. Protected runs can reconnect after their old process exits with intact durable receipts; legacy fences, changed bindings, missing or corrupt receipt history still require explicit reconciliation. Preserve all history. Only managed installations can use environment recover-tunnel with the exact Environment and Profile.",
         _ => "Check the fixed local MCP endpoint, Tunnel runtime credential and control-plane connectivity.",
     }))
 }

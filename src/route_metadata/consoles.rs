@@ -301,6 +301,15 @@ pub(super) const ROUTES: &[RouteSpec] = &[
         AuthMiddleware,
     ),
     route(
+        RuntimeConsoleCommunicationAgentHistoricalRestore,
+        Post,
+        "/api/runtime-console/communication/agent/historical-restore",
+        Require(SCOPE_COMMUNICATION_MANAGE),
+        RuntimeConsole,
+        Other,
+        AuthMiddleware,
+    ),
+    route(
         RuntimeConsoleCommunicationAgentCreate,
         Post,
         "/api/runtime-console/communication/agent/create",

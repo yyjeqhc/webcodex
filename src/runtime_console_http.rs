@@ -48,7 +48,7 @@ mod window_labels;
 mod workspace;
 
 use communication::{
-    communication_agent_create, communication_agent_update, communication_agents,
+    communication_agent_create, communication_agent_historical_restore, communication_agent_update, communication_agents,
     communication_conversation, communication_conversation_create, communication_conversations,
     communication_endpoint_attach, communication_endpoint_detach, communication_endpoint_renew,
     communication_inbox, communication_inbox_consume, communication_message_post,
@@ -171,6 +171,10 @@ pub(crate) fn routes() -> Router {
         .push(
             Router::with_path(api_path(RouteId::RuntimeConsoleCommunicationAgents))
                 .post(communication_agents),
+        )
+        .push(
+            Router::with_path(api_path(RouteId::RuntimeConsoleCommunicationAgentHistoricalRestore))
+                .post(communication_agent_historical_restore),
         )
         .push(
             Router::with_path(api_path(RouteId::RuntimeConsoleCommunicationAgentCreate))

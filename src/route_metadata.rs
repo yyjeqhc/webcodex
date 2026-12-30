@@ -113,6 +113,7 @@ pub(crate) enum RouteId {
     RuntimeConsoleWorkflowSessionReplaceMessage,
     RuntimeConsoleCommunicationAgents,
     RuntimeConsoleCommunicationAgentCreate,
+    RuntimeConsoleCommunicationAgentHistoricalRestore,
     RuntimeConsoleCommunicationAgentUpdate,
     RuntimeConsoleCommunicationEndpointAttach,
     RuntimeConsoleCommunicationEndpointRenew,

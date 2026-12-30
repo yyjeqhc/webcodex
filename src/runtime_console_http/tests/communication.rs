@@ -343,3 +343,74 @@ async fn durable_agent_chat_http_vertical_slice_preserves_provenance_and_inbox_s
             .await;
     assert_eq!(cross_origin.status_code, Some(StatusCode::FORBIDDEN));
 }
+
+
+#[test]
+fn historical_recovery_route_rejects_non_bootstrap_even_with_manage_scope() {
+    let ordinary = scoped_oauth(&[SCOPE_COMMUNICATION_READ, SCOPE_COMMUNICATION_MANAGE]);
+    assert_eq!(
+        super::super::communication::require_historical_recovery_owner(&ordinary),
+        Err(RuntimeConsoleError::Request {
+            status: 403,
+            message: "Historical recovery requires authenticated bootstrap owner",
+        })
+    );
+    let project = scoped_oauth(&[SCOPE_PROJECT_READ]);
+    assert_eq!(
+        super::super::communication::require_historical_recovery_owner(&project),
+        Err(RuntimeConsoleError::Request {
+            status: 403,
+            message: "Communication read and manage access required",
+        })
+    );
+}
+
+
+#[tokio::test]
+async fn historical_recovery_http_rejects_invalid_binding_before_write() {
+    let shared_key = "historical-restore-http-deny-test";
+    let (_tmp, service) = hosted_communication_service(shared_key);
+    let (status, body) = post_communication(
+        &service,
+        shared_key,
+        "agent/historical-restore",
+        json!({
+            "agent_id": "wc_dagent_3XAgMsO_4k8O7QMH",
+            "handle": "ruoshui-aios-closure-controller-v01",
+            "display_name": "Recovery",
+            "description": "Historical recovery",
+            "specialty_labels": [],
+            "expected_generation": 1,
+            "endpoint_id": "wc_endpoint_Co845MvkUrhSaEwt",
+            "ref_index": 0,
+            "host": "test-host",
+            "client_attachment_id": null
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body:?}");
+    assert_eq!(body["error_kind"], "invalid_recovery_binding");
+    let (status, identities) = post_communication(
+        &service,
+        shared_key,
+        "agent/create",
+        json!({
+            "handle": "different-agent",
+            "display_name": "Different",
+            "description": "Non-recovery test",
+            "specialty_labels": [],
+            "idempotency_key": "different-agent-test"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{identities:?}");
+}
+
+#[test]
+fn historical_recovery_bootstrap_owner_passes_route_auth_gate() {
+    let auth = test_bootstrap_auth();
+    assert_eq!(
+        super::super::communication::require_historical_recovery_owner(&auth),
+        Ok(())
+    );
+}

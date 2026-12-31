@@ -102,12 +102,7 @@ snapshots, child arguments and saved Desktop state contain no client secret or
 Named token. Existing first-party OAuth management APIs retain their authority
 requirements. See [OpenAI authentication requirements](https://developers.openai.com/plugins/build/auth).
 
-The default consent profile is the existing `LOCAL_USER`: `runtime:read`,
-`runner:manage`, `session:collaborate`, `project:read`, `project:write`, `job:run`.
-The authorizing user's PAT further limits the actual grant. Browser, Computer,
-local MCP and SSH capabilities require explicitly selected supported scopes;
-they are not added to this default. Administrative authority continues through
-the existing protected management mechanisms. A missing/incorrect Environment
+Desktop's editable defaults and the DCR ceiling use the [ordinary tool permissions](DEPLOYMENT.md#dynamic-client-registration), including Browser, Computer, local MCP, SSH, Coding Agent and Plugin inspection and invocation. Remove unneeded scopes before creating a manual client. The owner PAT must cover the consent request. For an older Named DCR connection, revoke and register the client again, then approve the new request. Manual client replacement does not update DCR. A missing/incorrect Environment
 user or Runner owner yields an explicit repair error; repair identity using the
 existing Environment credential/setup flow while preserving projects and recovery
 records. Activation requires the configured, connected Runner with that exact

@@ -12,7 +12,7 @@ const clipboard=vi.hoisted(()=>({writeText:vi.fn()}));
 vi.mock("../../lib/desktop-api",()=>({desktopApi:api}));
 vi.mock("@tauri-apps/plugin-clipboard-manager",()=>clipboard);
 function wrap(content:React.ReactNode) { return <DesktopMantineProvider><LocaleProvider>{content}</LocaleProvider></DesktopMantineProvider>; }
-const status:CloudflareConnectionStatus={profile_id:"cf",configuration_id:"cf-version",server_instance_id:"server-selected",process_generation:7,lifecycle:"running",public_origin:"https://current.example",oauth_configured:false,observed_authorization:false,configured_revision:4,applied_revision:4,local_target:"http://127.0.0.1:8900",reason_code:null};
+const status:CloudflareConnectionStatus={profile_id:"cf",configuration_id:"cf-version",server_instance_id:"server-selected",process_generation:7,lifecycle:"running",public_origin:"https://current.example",oauth_configured:false,default_oauth_scopes:["runtime:read","mcp:local","ssh:local"],observed_authorization:false,configured_revision:4,applied_revision:4,local_target:"http://127.0.0.1:8900",reason_code:null};
 beforeEach(()=>{vi.resetAllMocks();localStorage.setItem("webcodex.desktop.locale","en-US");api.saveTunnelProfile.mockResolvedValue({});api.cloudflareConnection.mockResolvedValue(status);clipboard.writeText.mockResolvedValue(undefined);});
 
 describe("Cloudflare connection configuration",()=>{
@@ -172,13 +172,12 @@ describe("Cloudflare private native controls and OAuth handoff",()=>{
     mount();
     fireEvent.click(await screen.findByRole("button",{name:"Configure OAuth"}));
     expect(screen.queryByLabelText("Client secret")).toBeNull();
-    expect(screen.getByLabelText("OAuth scopes")).toHaveValue("runtime:read runner:manage session:collaborate project:read project:write job:run");
-    expect(screen.getByText("mcp:local")).toBeInTheDocument();
-    expect(screen.getByText("ssh:local")).toBeInTheDocument();
+    expect(screen.getByLabelText("OAuth scopes")).toHaveValue(status.default_oauth_scopes.join(" "));
+    fireEvent.change(screen.getByLabelText("OAuth scopes"),{target:{value:"runtime:read"}});
     fireEvent.change(screen.getByLabelText("OAuth callback URL"),{target:{value:"https://client.example/callback"}});
     fireEvent.click(screen.getByRole("button",{name:"Create client credentials"}));
     expect(await screen.findByLabelText("Client secret")).toHaveValue("one-time-secret");
-    expect(api.cloudflareConnection).toHaveBeenCalledWith({action:"configure_oauth",profile_id:"cf",server_instance_id:"server-selected",process_generation:7,redirect_uri:"https://client.example/callback",scopes:["runtime:read","runner:manage","session:collaborate","project:read","project:write","job:run"],replace:false});
+    expect(api.cloudflareConnection).toHaveBeenCalledWith({action:"configure_oauth",profile_id:"cf",server_instance_id:"server-selected",process_generation:7,redirect_uri:"https://client.example/callback",scopes:["runtime:read"],replace:false});
     fireEvent.click(screen.getAllByRole("button",{name:"Close"})[0]);
     await waitFor(()=>expect(screen.queryByLabelText("Client secret")).toBeNull());
     fireEvent.click(screen.getByRole("button",{name:"Configure OAuth"}));

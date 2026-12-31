@@ -95,6 +95,10 @@ async fn registration_discovery_and_validation_are_scoped_to_managed_https_issue
             json!({"scope":"runtime:read account:manage"}),
             "invalid_client_metadata",
         ),
+        (json!({"scope":"plugin:manage"}), "invalid_client_metadata"),
+        (json!({"scope":"job:detach"}), "invalid_client_metadata"),
+        (json!({"scope":"agent:register"}), "invalid_client_metadata"),
+        (json!({"scope":"bootstrap"}), "invalid_client_metadata"),
         (json!({"scope":"admin"}), "invalid_client_metadata"),
         (json!({"scope":"account:manage"}), "invalid_client_metadata"),
         (
@@ -182,7 +186,19 @@ async fn registered_confidential_client_browser_consent_basic_exchange_refresh_a
         .send(&service)
         .await;
     assert_eq!(resp.status_code, Some(StatusCode::FORBIDDEN));
-    let pat = seed_user_token_with_scopes(&db, &owner, "admin");
+    let narrow = seed_user_token_with_scopes(&db, &owner, "runtime:read");
+    let denied = TestClient::get(&authorize_url(&params))
+        .bearer_auth(&narrow)
+        .send(&service)
+        .await;
+    assert!(location_header(&denied)
+        .unwrap()
+        .contains("error=invalid_scope"));
+    assert_eq!(auth_code_count(&db), 0);
+    let ordinary = webcodex_core::authority::profiles::ORDINARY_TOOLS.join(" ");
+    assert_eq!(reg["scope"], ordinary);
+    assert_eq!(stored.allowed_scopes, ordinary);
+    let pat = seed_user_token_with_scopes(&db, &owner, &ordinary);
     let login = post_form(
         "http://localhost/oauth/authorize/login",
         form_body(&[("token", &pat), ("return_to", &return_to)]),
@@ -224,10 +240,7 @@ async fn registered_confidential_client_browser_consent_basic_exchange_refresh_a
         .into_owned();
     let issued = auth_code_by_plaintext(&db, &code);
     assert!(!issued.admin_authority);
-    let expected_scope = format!(
-        "{} offline_access",
-        webcodex_core::authority::profiles::LOCAL_USER.join(" ")
-    );
+    let expected_scope = format!("{ordinary} offline_access");
     assert_eq!(issued.scopes, expected_scope);
     // All durable state needed for exchange survives a fresh database connection.
     drop(service);
@@ -303,7 +316,8 @@ async fn registered_confidential_client_browser_consent_basic_exchange_refresh_a
     assert!(auth.has_scope("runtime:read"));
     assert!(!auth.is_admin());
     assert!(!auth.has_scope("account:manage"));
-    assert!(!auth.has_scope("computer:control"));
+    assert!(auth.has_scope("computer:control"));
+    assert!(auth.has_scope("mcp:local"));
     let mut discovery = TestClient::post("http://localhost/mcp")
         .bearer_auth(access)
         .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}))
@@ -313,7 +327,13 @@ async fn registered_confidential_client_browser_consent_basic_exchange_refresh_a
     let listing: Value = discovery.take_json().await.unwrap();
     assert!(listing["result"]["tools"]
         .as_array()
-        .is_some_and(|tools| !tools.is_empty()));
+        .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "mcp_tool")));
+    let mut call = TestClient::post("http://localhost/mcp")
+        .bearer_auth(access)
+        .json(&json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mcp_tool","arguments":{"action":"list"}}}))
+        .send(&service).await;
+    let result: Value = call.take_json().await.unwrap();
+    assert!(result["result"]["structuredContent"]["servers"].is_array());
     let mut changed = (*config).clone();
     changed.oauth2.issuer = Some("https://other.example".into());
     assert!(OAuth2Verifier
@@ -336,7 +356,7 @@ async fn code_only_registration_enforces_its_auth_method_pkce_and_exact_redirect
     let _env = crate::auth::AuthEnvGuard::auth_required();
     let (_tmp, db) = test_db();
     let owner = seed_user(&db, "owner");
-    let pat = seed_user_token_with_scopes(&db, &owner, "runtime:read");
+    let pat = seed_user_token_with_scopes(&db, &owner, "admin");
     let service = Service::new(build_router(dcr_config(&owner), db.clone()));
     let verifier = "v".repeat(43);
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
@@ -368,6 +388,7 @@ async fn code_only_registration_enforces_its_auth_method_pkce_and_exact_redirect
         for valid_verifier in [false, true] {
             let (_, _, _, code) =
                 authorize_success(&service, &db, &url(CALLBACK, &challenge), &pat).await;
+            assert!(!auth_code_by_plaintext(&db, &code).admin_authority);
             let mut params = vec![
                 ("client_id", id),
                 ("grant_type", "authorization_code"),
@@ -393,9 +414,51 @@ async fn code_only_registration_enforces_its_auth_method_pkce_and_exact_redirect
                 })
             );
             let body: Value = resp.take_json().await.unwrap();
+            if valid_verifier {
+                assert_eq!(body["scope"], "runtime:read");
+            }
             assert!(body.get("refresh_token").is_none());
             assert_eq!(body.get("access_token").is_some(), valid_verifier);
         }
+    }
+}
+
+#[tokio::test]
+async fn stored_access_and_refresh_grants_stay_narrow_even_under_a_broader_ceiling() {
+    let (_tmp, db) = test_db();
+    let owner = seed_user(&db, "owner");
+    let config = dcr_config(&owner);
+    let service = Service::new(build_router(config.clone(), db.clone()));
+    let reg = register(
+        &service,
+        json!({"redirect_uris":[CALLBACK],
+        "grant_types":["authorization_code","refresh_token"]}),
+    )
+    .await;
+    let id = reg["client_id"].as_str().unwrap();
+    let client = db.get_oauth_client_by_client_id(id).unwrap().unwrap();
+    let legacy = webcodex_core::authority::profiles::LOCAL_USER.join(" ");
+    let (_, access) = seed_access_token(&db, &client, &owner, &legacy);
+    let (_, refresh) = seed_refresh_token(&db, &client, &owner, &legacy);
+    let mut response = post_form(
+        TOKEN,
+        form_body(&[("grant_type", "refresh_token"), ("refresh_token", &refresh)]),
+    )
+    .basic_auth(id, Some(reg["client_secret"].as_str().unwrap()))
+    .send(&service)
+    .await;
+    assert_eq!(response.status_code, Some(StatusCode::OK));
+    let rotated: Value = response.take_json().await.unwrap();
+    assert_eq!(rotated["scope"], legacy);
+    for token in [access.as_str(), rotated["access_token"].as_str().unwrap()] {
+        let auth = OAuth2Verifier
+            .verify(&config, Some(&db), token)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(auth.has_scope("job:run"));
+        assert!(!auth.has_scope("mcp:local"));
+        assert!(!auth.has_scope("browser:control"));
     }
 }
 

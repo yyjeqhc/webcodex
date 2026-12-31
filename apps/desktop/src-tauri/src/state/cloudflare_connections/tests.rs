@@ -43,7 +43,11 @@ fn cloudflare_native_actions_require_selected_instance_and_secret_free_status() 
         serde_json::to_value(request).unwrap()["server_instance_id"],
         "selected-instance"
     );
-    let status:CloudflareConnectionStatus=serde_json::from_value(serde_json::json!({"profile_id":"profile","configuration_id":"configuration","server_instance_id":"instance","process_generation":2,"lifecycle":"running","public_origin":"https://public.example","oauth_configured":true,"observed_authorization":false,"configured_revision":3,"applied_revision":3,"local_target":"http://127.0.0.1:1234","reason_code":null,"client_secret":"must-not-project"})).unwrap();
+    let status:CloudflareConnectionStatus=serde_json::from_value(serde_json::json!({"profile_id":"profile","configuration_id":"configuration","server_instance_id":"instance","process_generation":2,"lifecycle":"running","public_origin":"https://public.example","oauth_configured":true,"observed_authorization":false,"configured_revision":3,"applied_revision":3,"local_target":"http://127.0.0.1:1234","reason_code":null,"default_oauth_scopes":["admin"],"client_secret":"must-not-project"})).unwrap();
+    assert_eq!(
+        status.default_oauth_scopes,
+        webcodex_core::authority::profiles::ORDINARY_TOOLS
+    );
     let projected = serde_json::to_string(&status).unwrap();
     assert!(!projected.contains("client_secret"));
     assert!(!projected.contains("must-not-project"));

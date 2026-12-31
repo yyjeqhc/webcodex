@@ -3,6 +3,37 @@
 //! their materialized scopes; importing these lists never updates a grant.
 use super::*;
 
+/// New local Environment owner PATs and Desktop OAuth clients. Also the
+/// registration ceiling for dynamic clients. Keep OAuth normalization order.
+pub const ORDINARY_TOOLS: &[&str] = &[
+    SCOPE_RUNTIME_READ,
+    SCOPE_RUNNER_MANAGE,
+    SCOPE_SESSION_COLLABORATE,
+    SCOPE_COMMUNICATION_READ,
+    SCOPE_COMMUNICATION_MANAGE,
+    SCOPE_PROJECT_READ,
+    SCOPE_PROJECT_WRITE,
+    SCOPE_MEMORY_READ,
+    SCOPE_MEMORY_MANAGE,
+    SCOPE_JOB_RUN,
+    SCOPE_BROWSER_READ,
+    SCOPE_BROWSER_CONTROL,
+    SCOPE_BROWSER_LAUNCH,
+    SCOPE_COMPUTER_READ,
+    SCOPE_COMPUTER_CONTROL,
+    SCOPE_COMPUTER_LAUNCH,
+    SCOPE_COMPUTER_DISPLAY_READ,
+    SCOPE_COMPUTER_POINTER_CONTROL,
+    SCOPE_COMPUTER_CLIPBOARD_READ,
+    SCOPE_COMPUTER_CLIPBOARD_WRITE,
+    SCOPE_MCP_LOCAL,
+    SCOPE_PLUGIN_INSPECT,
+    SCOPE_PLUGIN_INVOKE,
+    SCOPE_SSH_LOCAL,
+    SCOPE_CODING_AGENT_RUN,
+];
+
+/// Pairing codes have their own operator-approved capability contract.
 pub const LOCAL_USER: &[&str] = &[
     SCOPE_RUNTIME_READ,
     SCOPE_RUNNER_MANAGE,
@@ -109,7 +140,12 @@ mod tests {
     use super::*;
     #[test]
     fn profiles_are_closed_and_transports_never_enter_model_defaults() {
-        for profile in [LOCAL_USER, SHARED_KEY_MODEL, SHARED_KEY_COMPUTER] {
+        for profile in [
+            ORDINARY_TOOLS,
+            LOCAL_USER,
+            SHARED_KEY_MODEL,
+            SHARED_KEY_COMPUTER,
+        ] {
             assert_eq!(
                 profile
                     .iter()
@@ -132,6 +168,23 @@ mod tests {
             SHARED_KEY_COMPUTER,
             [SHARED_KEY_MODEL, OPTIONAL_COMPUTER].concat()
         );
+    }
+    #[test]
+    fn ordinary_tools_cover_daily_work_without_changing_shared_key_defaults() {
+        let expected = [
+            SHARED_KEY_COMPUTER,
+            OPTIONAL_BROWSER,
+            &[
+                SCOPE_MCP_LOCAL,
+                SCOPE_PLUGIN_INSPECT,
+                SCOPE_PLUGIN_INVOKE,
+                SCOPE_SSH_LOCAL,
+                SCOPE_CODING_AGENT_RUN,
+            ],
+        ]
+        .concat();
+        assert_eq!(ORDINARY_TOOLS.len(), expected.len());
+        assert!(expected.iter().all(|scope| ORDINARY_TOOLS.contains(scope)));
     }
     #[test]
     fn narrow_historical_grants_stay_narrow_without_implicit_expansion() {

@@ -67,6 +67,9 @@ pub struct CloudflareConnectionStatus {
     pub lifecycle: String,
     pub public_origin: Option<String>,
     pub oauth_configured: bool,
+    // The editable form starts from Desktop's local policy, never server input.
+    #[serde(skip_deserializing, default = "default_oauth_scopes")]
+    pub default_oauth_scopes: &'static [&'static str],
     pub observed_authorization: bool,
     #[serde(default)]
     pub registration_available: bool,
@@ -76,6 +79,10 @@ pub struct CloudflareConnectionStatus {
     pub applied_revision: Option<u64>,
     pub local_target: String,
     pub reason_code: Option<String>,
+}
+
+fn default_oauth_scopes() -> &'static [&'static str] {
+    webcodex_core::authority::profiles::ORDINARY_TOOLS
 }
 
 impl CloudflareConnectionStatus {

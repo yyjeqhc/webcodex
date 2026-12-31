@@ -3,7 +3,7 @@ export type TunnelProvider = { kind: "openai" } | { kind: "cloudflare_named"; pu
 export interface CloudflareConnectionStatus {
   profile_id: string; configuration_id: string; server_instance_id: string; process_generation: number;
   lifecycle: "stopped" | "starting" | "running" | "disconnected" | "error";
-  public_origin: string | null; oauth_configured: boolean; observed_authorization: boolean;
+  public_origin: string | null; oauth_configured: boolean; default_oauth_scopes: string[]; observed_authorization: boolean;
   registration_available?: boolean; observed_tool_call?: boolean;
   configured_revision: number; applied_revision: number | null; local_target: string; reason_code: string | null;
 }

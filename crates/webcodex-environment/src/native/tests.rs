@@ -1115,6 +1115,10 @@ async fn first_user_creation_registers_only_hash_after_auth_rejection() {
     );
     assert_eq!(registration.body["username"], "fixture");
     assert_eq!(
+        registration.body["scopes"],
+        json!(webcodex_core::authority::profiles::ORDINARY_TOOLS)
+    );
+    assert_eq!(
         registration.body["token_hash"],
         format!("sha256:{:x}", Sha256::digest(b"wc_pat_invalid_fixture"))
     );

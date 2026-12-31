@@ -518,11 +518,22 @@ refresh-token scope，不授予额外 WebCodex 权限。
 
 要让 Gemini 或其他 OAuth 客户端自行注册，请在常规托管 Server 上设置 `WEBCODEX_OAUTH2_ENABLED=true`，将 `WEBCODEX_PUBLIC_URL` 设为公网 HTTPS 来源地址，并将 `WEBCODEX_OAUTH2_DCR_OWNER_USER_ID` 设为 `webcodex users list` 返回的已有用户的固定 `id`。使用该配置启动 Server 后，`/.well-known/oauth-authorization-server` 的元数据中会出现 `registration_endpoint`。默认关闭动态注册。
 
-`POST /oauth/register` 接受 RFC 7591 JSON，要求提供非空的 `redirect_uris` 数组。每次注册均分配新的客户端 ID，授权时精确匹配回调地址。机密客户端使用 `client_secret_basic`（默认）或 `client_secret_post`，公共客户端可指定 `none`。三种方式都要求授权码和 S256 PKCE。需要轮换刷新令牌的客户端应在 `grant_types` 中同时申请 `authorization_code` 和 `refresh_token`。注册时默认采用本地用户的标准权限，也可申请其中的子集。指定用户登录后才能授予权限。动态注册的客户端不会继承内部管理员权限。移除 DCR 配置或更改所有者、签发者后，旧注册在新配置下无法使用。可通过 `/api/oauth/clients/revoke` 永久撤销客户端。
+`POST /oauth/register` 接受 RFC 7591 JSON，要求提供非空的 `redirect_uris` 数组。每次注册均分配新的客户端 ID，授权时精确匹配回调地址。机密客户端使用 `client_secret_basic`（默认）或 `client_secret_post`，公共客户端可指定 `none`。三种方式都要求授权码和 S256 PKCE。需要轮换刷新令牌的客户端应在 `grant_types` 中同时申请 `authorization_code` 和 `refresh_token`。注册时默认采用下列普通工具权限，也可申请其中的子集。指定用户登录后才能授予权限。动态注册的客户端不会继承内部管理员权限。移除 DCR 配置或更改所有者、签发者后，旧注册在新配置下无法使用。可通过 `/api/oauth/clients/revoke` 永久撤销客户端。
+
+Desktop 新建的 Cloudflare OAuth 客户端、两类监听器上的动态注册和本地环境新签发的所有者 PAT 共用以下默认权限。这也是动态注册的上限。发现元数据列出协议支持的范围，其中可以包含默认权限以外的项目。
+
+- 运行、协作与执行包括 `runtime:read`、`runner:manage`、`session:collaborate`、`project:read`、`project:write` 和 `job:run`。
+- 记忆和通信包括 `memory:read`、`memory:manage`、`communication:read` 和 `communication:manage`。
+- 浏览器和计算机包括 `browser:read`、`browser:control`、`browser:launch`、`computer:read`、`computer:control`、`computer:launch`、`computer:display_read`、`computer:pointer_control`、`computer:clipboard_read` 和 `computer:clipboard_write`。
+- 本地工具包括 `mcp:local`、`ssh:local`、`coding_agent:run`、`plugin:inspect` 和 `plugin:invoke`。
+
+DCR 不授予 `admin`、`account:manage`、`agent:*`、bootstrap 权限、`plugin:manage` 或 `job:detach`。注册本身不产生授权。授权时省略 scope 会使用该客户端允许的权限，显式请求子集时保持窄范围。所有者需核对并确认实际请求。Shared-key、Project Share 和 Runner 传输仍使用各自的权限规则。
 
 部分宿主会申请授权服务器元数据公布的全部权限。授权时，WebCodex 对动态注册的客户端和 Cloudflare 入口的手动客户端取请求权限与注册权限的交集。授权页和令牌响应均显示收窄后的权限。未知权限或没有任何可授予 WebCodex 权限的请求会被拒绝。所有者的 PAT 必须覆盖收窄后的权限。
 
-Cloudflare 在动态注册时也按此规则处理，以本地用户权限配置为上限。该入口的授权服务器元数据不公布 `account:manage`，保留 `offline_access`。普通 Server 监听器上的动态注册和手动客户端授权仍要求每项请求权限都在允许范围内。
+Cloudflare 在动态注册时也按此规则处理，以普通工具权限为上限。该入口的授权服务器元数据不公布 `account:manage`，保留 `offline_access`。普通 Server 监听器上的动态注册和手动客户端授权仍要求每项请求权限都在允许范围内。
+
+升级保留已有客户端上限、PAT、访问令牌和刷新令牌的权限。若需超出旧 DCR 注册上限，请撤销旧客户端，在宿主应用中移除连接，再添加 MCP 地址，触发重新注册并确认授权。仅刷新令牌不能扩权。若所有者 PAT 缺少请求的权限（`invalid_scope`），可缩小请求范围，或由有权操作的管理员通过私有接口 `POST /api/tokens/create` 为同一所有者显式指定 `scopes`，签发新 PAT。仅在 WebCodex 登录页使用新 PAT，待相关连接切换后再撤销旧 PAT。
 
 注册请求上限为 16 KiB。Server 最多保留 128 个动态客户端。达到上限时，如果某个注册已满 24 小时或已被撤销，且相关授权记录均已清理，Server 可回收它。否则返回 HTTP 429。Desktop 托管的 Cloudflare 使用独立的 Profile 开关，默认关闭。临时 Project Share 使用自身的客户端配置流程。[Desktop Cloudflare 配置](MCP.zh-CN.md#desktop-cloudflare-配置)[Gemini 接入说明](MCP.zh-CN.md#gemini-网页端)
 

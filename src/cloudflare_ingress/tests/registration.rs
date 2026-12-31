@@ -396,7 +396,9 @@ async fn gemini_cloudflare_dcr_browser_consent_pkce_mcp_call_refresh_and_revocat
         StatusCode::OK,
     )
     .await;
-    assert!(!listing["result"]["tools"].as_array().unwrap().is_empty());
+    let tools = listing["result"]["tools"].as_array().unwrap();
+    assert!(!tools.is_empty());
+    assert!(!tools.iter().any(|tool| tool["name"] == "mcp_tool"));
     assert!(
         fixture
             .control
@@ -423,6 +425,15 @@ async fn gemini_cloudflare_dcr_browser_consent_pkce_mcp_call_refresh_and_revocat
         result["result"]["structuredContent"]
     );
 
+    let denied = mcp(
+        access,
+        "tools/call",
+        json!({"name":"mcp_tool","arguments":{"action":"list"}}),
+    )
+    .send(&service)
+    .await;
+    assert_eq!(denied.status_code, Some(StatusCode::FORBIDDEN));
+
     let rotate = |token| {
         post_form(
             endpoint("token_endpoint"),
@@ -431,6 +442,7 @@ async fn gemini_cloudflare_dcr_browser_consent_pkce_mcp_call_refresh_and_revocat
         .basic_auth(id, Some(secret))
     };
     let rotated = json_response(rotate(refresh), &service, StatusCode::OK).await;
+    assert_eq!(rotated["scope"], "runtime:read offline_access");
     let new_refresh = rotated["refresh_token"].as_str().unwrap();
     assert!(new_refresh != refresh);
     assert_eq!(
@@ -510,7 +522,7 @@ async fn gemini_cloudflare_dcr_browser_consent_pkce_mcp_call_refresh_and_revocat
 }
 
 #[tokio::test]
-async fn discovery_wide_requests_preserve_desktop_file_scopes_and_manual_read_only_limits() {
+async fn discovery_echo_preserves_desktop_and_dcr_gateway_access_and_manual_read_only_limits() {
     let _env = crate::auth::AuthEnvGuard::auth_required();
     let fixture = Fixture::new();
     enable_dcr(&fixture);
@@ -522,7 +534,8 @@ async fn discovery_wide_requests_preserve_desktop_file_scopes_and_manual_read_on
         .get_user_by_id(&entry.owner_user_id)
         .unwrap()
         .unwrap();
-    let pat = crate::test_support::seed_user_token_with_scopes(&control.db, &owner, "admin");
+    let local = webcodex_core::authority::profiles::ORDINARY_TOOLS.join(" ");
+    let pat = crate::test_support::seed_user_token_with_scopes(&control.db, &owner, &local);
     let callback = "https://claude.ai/api/mcp/auth_callback";
     let metadata = json_response(
         TestClient::get(&format!("{ORIGIN}/.well-known/oauth-authorization-server")),
@@ -543,8 +556,6 @@ async fn discovery_wide_requests_preserve_desktop_file_scopes_and_manual_read_on
     let legacy = crate::oauth_http::oauth_discovery_scopes_supported().join(" ");
     let verifier = "v".repeat(43);
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-    let local = webcodex_core::authority::profiles::LOCAL_USER.join(" ");
-
     let mut config = (*control.config).clone();
     config.oauth2.issuer = Some(ORIGIN.to_owned());
     for (manual, allowed, request) in [
@@ -559,7 +570,11 @@ async fn discovery_wide_requests_preserve_desktop_file_scopes_and_manual_read_on
                     "quick",
                     prepared.process_generation,
                     callback,
-                    allowed.split_whitespace().map(String::from).collect(),
+                    if allowed == local {
+                        vec![]
+                    } else {
+                        vec![allowed.to_owned()]
+                    },
                     true,
                 )
                 .unwrap()
@@ -630,6 +645,30 @@ async fn discovery_wide_requests_preserve_desktop_file_scopes_and_manual_read_on
                 .allowed_scopes,
             allowed
         );
+        if allowed == local {
+            let listing = json_response(
+                mcp(access, "tools/list", json!({})),
+                &service,
+                StatusCode::OK,
+            )
+            .await;
+            assert!(listing["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["name"] == "mcp_tool"));
+            let result = json_response(
+                mcp(
+                    access,
+                    "tools/call",
+                    json!({"name":"mcp_tool","arguments":{"action":"list"}}),
+                ),
+                &service,
+                StatusCode::OK,
+            )
+            .await;
+            assert!(result["result"]["structuredContent"]["servers"].is_array());
+        }
         for (tool, permitted) in [
             ("inspect_project_artifact", true),
             ("import_host_files", allowed == local),

@@ -24,7 +24,7 @@ pub fn valid_s256_challenge(challenge: &str) -> bool {
 pub fn valid_dynamic_client_scopes(scopes: &str) -> bool {
     let mut requested = scopes.split_ascii_whitespace().peekable();
     requested.peek().is_some()
-        && requested.all(|s| webcodex_core::authority::profiles::LOCAL_USER.contains(&s))
+        && requested.all(|s| webcodex_core::authority::profiles::ORDINARY_TOOLS.contains(&s))
 }
 
 /// Validate a redirect URI for OAuth client registration.

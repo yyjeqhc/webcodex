@@ -12,7 +12,7 @@ use webcodex_tool_contracts::tool_call::{
 
 use super::{
     parse_console_json, prepared, require_communication_manage, require_communication_read,
-    RuntimeConsoleError,
+    AuthContext, RuntimeConsoleError,
 };
 
 pub(super) struct CommunicationResponse(pub(super) crate::tool_runtime::ToolResult);
@@ -67,6 +67,59 @@ pub(super) async fn communication_agents(
     let input: ListAgentIdentitiesInput = parse_console_json(req).await?;
     Ok(CommunicationResponse(
         runtime.list_agent_identities(Some(&auth), input),
+    ))
+}
+
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HistoricalAgentRecoveryInput {
+    agent_id: String,
+    handle: String,
+    display_name: String,
+    description: String,
+    specialty_labels: Vec<String>,
+    expected_generation: i64,
+    endpoint_id: String,
+    ref_index: i64,
+    host: String,
+    client_attachment_id: Option<String>,
+}
+
+pub(super) fn require_historical_recovery_owner(auth: &AuthContext) -> Result<(), RuntimeConsoleError> {
+    require_communication_manage(auth)?;
+    if !auth.is_bootstrap() {
+        return Err(RuntimeConsoleError::Request {
+            status: 403,
+            message: "Historical recovery requires authenticated bootstrap owner",
+        });
+    }
+    Ok(())
+}
+
+/// Bootstrap-only maintenance route, never exposed as an ordinary Agent tool.
+#[handler]
+pub(super) async fn communication_agent_historical_restore(
+    req: &mut Request,
+    depot: &mut Depot,
+) -> CommunicationResult {
+    let (runtime, auth) = prepared(req, depot).await?;
+    require_historical_recovery_owner(&auth)?;
+    let input: HistoricalAgentRecoveryInput = parse_console_json(req).await?;
+    Ok(CommunicationResponse(
+        runtime.restore_historical_agent_bundle_for_server_owner(
+            &auth,
+            &input.agent_id,
+            &input.handle,
+            &input.display_name,
+            &input.description,
+            input.specialty_labels,
+            input.expected_generation,
+            &input.endpoint_id,
+            input.ref_index,
+            &input.host,
+            input.client_attachment_id.as_deref(),
+        ),
     ))
 }
 

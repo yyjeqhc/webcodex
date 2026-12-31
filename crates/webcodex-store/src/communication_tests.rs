@@ -1898,3 +1898,140 @@ fn foreign_exact_communication_resources_match_missing_ids() {
         "endpoint_detached"
     );
 }
+
+#[test]
+fn historical_agent_identity_recovery_requires_bootstrap_and_rejects_collision() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = Database::open(&temp.path().join("restore.db")).unwrap();
+    let bootstrap = principal("bootstrap", 'a');
+    let ordinary = principal("user", 'b');
+    let original_id = "wc_dagent_3XAgMsO_4k8O7QMH";
+    let restore = |owner: &CommunicationPrincipal, generation: i64| {
+        db.restore_inert_agent_identity(
+            owner,
+            original_id,
+            "ruoshui-aios-closure-controller-v01",
+            "Recovery test",
+            "Original Agent identity recovery",
+            vec!["existing-owner".to_string()],
+            generation,
+        )
+    };
+    assert_eq!(
+        restore(&ordinary, 1).unwrap_err().code(),
+        "recovery_requires_bootstrap"
+    );
+    assert_eq!(
+        restore(&bootstrap, 0).unwrap_err().code(),
+        "invalid_controller_generation"
+    );
+    let result = restore(&bootstrap, 1).unwrap();
+    assert_eq!(result.agent.agent_id, original_id);
+    assert!(result.created && result.state_changed);
+    assert_eq!(
+        restore(&bootstrap, 1).unwrap_err().code(),
+        "recovery_target_conflict"
+    );
+    let found = db.list_agent_identities(&bootstrap, None, 0, 10);
+    assert!(found.is_ok());
+}
+
+#[test]
+fn historical_endpoint_reference_restores_inert_and_rejects_replay() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = Database::open(&temp.path().join("endpoint-recovery.db")).unwrap();
+    let owner = principal("bootstrap", 'a');
+    let foreign = principal("user", 'b');
+    let agent_id = "wc_dagent_3XAgMsO_4k8O7QMH";
+    let endpoint_id = "wc_endpoint_Co845MvkUrhSaEwt";
+    db.restore_inert_agent_identity(
+        &owner,
+        agent_id,
+        "ruoshui-aios-closure-controller-v01",
+        "Recovery test",
+        "Historical Agent",
+        vec![],
+        1,
+    )
+    .unwrap();
+    let restore = |p: &CommunicationPrincipal, generation: i64| {
+        db.restore_expired_agent_endpoint_and_reference(
+            p,
+            agent_id,
+            endpoint_id,
+            generation,
+            1,
+            "ChatGPT",
+            Some("ruoshui-aios-closure-goal-wJdbfjeJIzw7pCk8"),
+        )
+    };
+    assert_eq!(
+        restore(&foreign, 1).unwrap_err().code(),
+        "recovery_requires_bootstrap"
+    );
+    assert_eq!(
+        restore(&owner, 2).unwrap_err().code(),
+        "recovery_owner_mismatch"
+    );
+    restore(&owner, 1).unwrap();
+    assert_eq!(
+        restore(&owner, 1).unwrap_err().code(),
+        "recovery_target_conflict"
+    );
+    let conn = rusqlite::Connection::open(temp.path().join("endpoint-recovery.db")).unwrap();
+    let state: (String, i64, i64) = conn.query_row(
+        "SELECT lifecycle, wake_capable, controller_generation FROM wc_agent_endpoints WHERE endpoint_id=?1",
+        [endpoint_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
+    ).unwrap();
+    assert_eq!(state, ("expired".into(), 0, 1));
+    let reference: (String, String, i64) = conn.query_row(
+        "SELECT agent_id, endpoint_id, controller_generation FROM wc_agent_continuation_references WHERE ref_index=1",
+        [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
+    ).unwrap();
+    assert_eq!(reference, (agent_id.into(), endpoint_id.into(), 1));
+}
+
+#[test]
+fn atomic_historical_bundle_commit_and_rollback() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("atomic.db");
+    let db = Database::open(&path).unwrap();
+    let owner = principal("bootstrap", 'a');
+    let agent_id = "wc_dagent_3XAgMsO_4k8O7QMH";
+    let endpoint_id = "wc_endpoint_Co845MvkUrhSaEwt";
+    let run = |ref_index: i64| {
+        db.restore_historical_agent_bundle_atomically(
+            &owner,
+            agent_id,
+            "ruoshui-aios-closure-controller-v01",
+            "Recovery test",
+            "Historical recovery",
+            vec![],
+            1,
+            endpoint_id,
+            ref_index,
+            "ChatGPT",
+            None,
+        )
+    };
+    assert_eq!(run(0).unwrap_err().code(), "invalid_recovery_binding");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let count = |table: &str| -> i64 {
+        conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap()
+    };
+    for table in [
+        "wc_agent_identities",
+        "wc_agent_endpoints",
+        "wc_agent_continuation_references",
+    ] {
+        assert_eq!(count(table), 0, "rollback left rows in {table}");
+    }
+    let first = run(1).unwrap();
+    assert_eq!(first.agent.agent_id, agent_id);
+    assert_eq!(count("wc_agent_identities"), 1);
+    assert_eq!(count("wc_agent_endpoints"), 1);
+    assert_eq!(count("wc_agent_continuation_references"), 1);
+    assert_eq!(run(1).unwrap_err().code(), "recovery_target_conflict");
+    assert_eq!(count("wc_agent_identities"), 1);
+}

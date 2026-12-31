@@ -292,6 +292,53 @@ pub(super) fn agent_continuation_projection(
 }
 
 impl ToolRuntime {
+    /// Server-internal recovery entry. Do not register as an ordinary MCP tool:
+    /// the caller must already be authenticated as the Server bootstrap owner.
+    pub(crate) fn restore_historical_agent_bundle_for_server_owner(
+        &self,
+        auth: &AuthContext,
+        agent_id: &str,
+        handle: &str,
+        display_name: &str,
+        description: &str,
+        specialty_labels: Vec<String>,
+        expected_generation: i64,
+        endpoint_id: &str,
+        ref_index: i64,
+        host: &str,
+        client_attachment_id: Option<&str>,
+    ) -> ToolResult {
+        if !auth.is_bootstrap() {
+            return ToolResult::err_with_output(
+                "Historical recovery requires authenticated Server bootstrap owner",
+                json!({"error_kind": "recovery_requires_bootstrap", "state_changed": false}),
+            );
+        }
+        let principal = match communication_principal(Some(auth)) {
+            Ok(principal) => principal,
+            Err(result) => return result,
+        };
+        let Some(db) = self.communication_db.as_ref() else {
+            return communication_store_unavailable();
+        };
+        match db.restore_historical_agent_bundle_atomically(
+            &principal,
+            agent_id,
+            handle,
+            display_name,
+            description,
+            specialty_labels,
+            expected_generation,
+            endpoint_id,
+            ref_index,
+            host,
+            client_attachment_id,
+        ) {
+            Ok(result) => serialized_success(result),
+            Err(error) => communication_error(error, RecoveryKind::RetrySame),
+        }
+    }
+
     pub(crate) fn create_agent_identity(
         &self,
         auth: Option<&AuthContext>,

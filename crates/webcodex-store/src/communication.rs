@@ -568,6 +568,259 @@ impl Database {
         Ok(())
     }
 
+    /// Historical recovery is deliberately store-only: the authenticated Server
+    /// must supply its already verified communication principal. This method
+    /// does not grant wake capability or resurrect an expired lease.
+    pub fn restore_inert_agent_identity(
+        &self,
+        principal: &CommunicationPrincipal,
+        agent_id: &str,
+        handle: &str,
+        display_name: &str,
+        description: &str,
+        specialty_labels: Vec<String>,
+        expected_generation: i64,
+    ) -> Result<AgentIdentityMutation, CommunicationStoreError> {
+        validate_communication_principal(principal)?;
+        if principal.kind != "bootstrap" {
+            return Err(CommunicationStoreError::new(
+                "recovery_requires_bootstrap",
+                "Historical Agent recovery requires bootstrap principal",
+            ));
+        }
+        validate_id(agent_id, DURABLE_AGENT_ID_PREFIX, "invalid_agent_id")?;
+        if expected_generation < 1 {
+            return Err(CommunicationStoreError::new(
+                "invalid_controller_generation",
+                "Recovery generation must be positive",
+            ));
+        }
+        let handle = validate_handle(handle)?;
+        let display_name = validate_display_name(display_name)?;
+        let description = validate_description(description)?;
+        let specialty_labels = canonicalize_specialty_labels(specialty_labels)?;
+        let mut conn = self.lock_connection(crate::StoreDomain::Communication);
+        let transaction = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(store_error)?;
+        let count: i64 = transaction
+            .query_row("SELECT COUNT(*) FROM wc_agent_identities", [], |row| {
+                row.get(0)
+            })
+            .map_err(store_error)?;
+        if count >= MAX_DURABLE_AGENTS {
+            return Err(CommunicationStoreError::new(
+                "agent_capacity_exceeded",
+                "Durable Agent capacity is exhausted",
+            ));
+        }
+        let exists: bool = transaction
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM wc_agent_identities WHERE agent_id = ?1)",
+                params![agent_id],
+                |row| row.get(0),
+            )
+            .map_err(store_error)?;
+        if exists {
+            return Err(CommunicationStoreError::new(
+                "recovery_target_conflict",
+                "Existing Agent cannot be overwritten",
+            ));
+        }
+        let now = now_unix_ms();
+        transaction
+            .execute(
+                "INSERT INTO wc_agent_identities (
+                agent_id, owner_principal_kind, owner_principal_digest,
+                handle, display_name, description, specialty_labels_json,
+                profile_revision, created_at_unix_ms, updated_at_unix_ms,
+                current_controller_generation
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?8, ?9)",
+                params![
+                    agent_id,
+                    principal.kind,
+                    principal.digest,
+                    handle,
+                    display_name,
+                    description,
+                    serde_json::to_string(&specialty_labels).expect("labels serialize"),
+                    now,
+                    expected_generation,
+                ],
+            )
+            .map_err(store_error)?;
+        let agent = load_agent(&transaction, agent_id)?
+            .expect("recovered Agent must be readable in transaction");
+        transaction.commit().map_err(store_error)?;
+        Ok(AgentIdentityMutation {
+            agent,
+            created: true,
+            replayed: false,
+            state_changed: true,
+        })
+    }
+
+    pub fn restore_historical_agent_bundle_atomically(
+        &self,
+        principal: &CommunicationPrincipal,
+        agent_id: &str,
+        handle: &str,
+        display_name: &str,
+        description: &str,
+        specialty_labels: Vec<String>,
+        expected_generation: i64,
+        endpoint_id: &str,
+        ref_index: i64,
+        host: &str,
+        client_attachment_id: Option<&str>,
+    ) -> Result<AgentIdentityMutation, CommunicationStoreError> {
+        validate_communication_principal(principal)?;
+        if principal.kind != "bootstrap" {
+            return Err(CommunicationStoreError::new(
+                "recovery_requires_bootstrap",
+                "Historical Agent recovery requires bootstrap principal",
+            ));
+        }
+        validate_id(agent_id, DURABLE_AGENT_ID_PREFIX, "invalid_agent_id")?;
+        if expected_generation < 1 {
+            return Err(CommunicationStoreError::new(
+                "invalid_controller_generation",
+                "Recovery generation must be positive",
+            ));
+        }
+        let handle = validate_handle(handle)?;
+        let display_name = validate_display_name(display_name)?;
+        let description = validate_description(description)?;
+        let specialty_labels = canonicalize_specialty_labels(specialty_labels)?;
+        validate_id(endpoint_id, AGENT_ENDPOINT_ID_PREFIX, "invalid_endpoint_id")?;
+        if expected_generation < 1 || ref_index < 1 {
+            return Err(CommunicationStoreError::new(
+                "invalid_recovery_binding",
+                "Generation and reference index must be positive",
+            ));
+        }
+        let host = validate_nonempty_chars(
+            host,
+            MAX_ENDPOINT_HOST_CHARS,
+            "invalid_endpoint_host",
+            "Endpoint host",
+        )?;
+        let mut conn = self.lock_connection(crate::StoreDomain::Communication);
+        let transaction = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(store_error)?;
+        let count: i64 = transaction
+            .query_row("SELECT COUNT(*) FROM wc_agent_identities", [], |row| {
+                row.get(0)
+            })
+            .map_err(store_error)?;
+        if count >= MAX_DURABLE_AGENTS {
+            return Err(CommunicationStoreError::new(
+                "agent_capacity_exceeded",
+                "Durable Agent capacity is exhausted",
+            ));
+        }
+        let exists: bool = transaction
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM wc_agent_identities WHERE agent_id = ?1)",
+                params![agent_id],
+                |row| row.get(0),
+            )
+            .map_err(store_error)?;
+        if exists {
+            return Err(CommunicationStoreError::new(
+                "recovery_target_conflict",
+                "Existing Agent cannot be overwritten",
+            ));
+        }
+        let now = now_unix_ms();
+        transaction
+            .execute(
+                "INSERT INTO wc_agent_identities (
+                agent_id, owner_principal_kind, owner_principal_digest,
+                handle, display_name, description, specialty_labels_json,
+                profile_revision, created_at_unix_ms, updated_at_unix_ms,
+                current_controller_generation
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?8, ?9)",
+                params![
+                    agent_id,
+                    principal.kind,
+                    principal.digest,
+                    handle,
+                    display_name,
+                    description,
+                    serde_json::to_string(&specialty_labels).expect("labels serialize"),
+                    now,
+                    expected_generation,
+                ],
+            )
+            .map_err(store_error)?;
+        let agent = load_agent(&transaction, agent_id)?
+            .expect("recovered Agent must be readable in transaction");
+        let conflict: bool = transaction
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM wc_agent_endpoints WHERE endpoint_id=?1)
+             OR EXISTS(SELECT 1 FROM wc_agent_continuation_references
+                       WHERE principal_kind=?2 AND principal_digest=?3 AND ref_index=?4)",
+                params![endpoint_id, principal.kind, principal.digest, ref_index],
+                |row| row.get(0),
+            )
+            .map_err(store_error)?;
+        if conflict {
+            return Err(CommunicationStoreError::new(
+                "recovery_target_conflict",
+                "Endpoint or continuation reference already exists",
+            ));
+        }
+
+        transaction
+            .execute(
+                "INSERT INTO wc_agent_endpoints (
+                endpoint_id, agent_id, attachment_principal_kind,
+                attachment_principal_digest, host, client_attachment_id,
+                wake_capable, mcp_app_recovery_fingerprint, mcp_app_client_window_key,
+                controller_generation, lifecycle, attached_at_unix_ms,
+                last_seen_at_unix_ms, lease_expires_at_unix_ms,
+                expired_at_unix_ms, detached_at_unix_ms
+             ) VALUES (?1,?2,?3,?4,?5,?6,0,NULL,NULL,?7,'expired',?8,?8,?8,?8,NULL)",
+                params![
+                    endpoint_id,
+                    agent_id,
+                    principal.kind,
+                    principal.digest,
+                    host,
+                    client_attachment_id,
+                    expected_generation,
+                    now
+                ],
+            )
+            .map_err(store_error)?;
+        transaction
+            .execute(
+                "INSERT INTO wc_agent_continuation_references (
+                principal_kind, principal_digest, ref_index, agent_id,
+                endpoint_id, controller_generation, created_at_unix_ms
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                params![
+                    principal.kind,
+                    principal.digest,
+                    ref_index,
+                    agent_id,
+                    endpoint_id,
+                    expected_generation,
+                    now
+                ],
+            )
+            .map_err(store_error)?;
+        transaction.commit().map_err(store_error)?;
+        Ok(AgentIdentityMutation {
+            agent,
+            created: true,
+            replayed: false,
+            state_changed: true,
+        })
+    }
+
     pub fn create_agent_identity(
         &self,
         principal: &CommunicationPrincipal,
@@ -880,6 +1133,116 @@ impl Database {
             replayed: false,
             state_changed: true,
         })
+    }
+
+    /// Restore an old Endpoint and its exact continuation selector as an inert,
+    /// expired record. This never revives an old lease or authorizes a wake.
+    /// Only the authenticated Server owner may invoke this Store primitive.
+    pub fn restore_expired_agent_endpoint_and_reference(
+        &self,
+        principal: &CommunicationPrincipal,
+        agent_id: &str,
+        endpoint_id: &str,
+        generation: i64,
+        ref_index: i64,
+        host: &str,
+        client_attachment_id: Option<&str>,
+    ) -> Result<(), CommunicationStoreError> {
+        validate_communication_principal(principal)?;
+        if principal.kind != "bootstrap" {
+            return Err(CommunicationStoreError::new(
+                "recovery_requires_bootstrap",
+                "Historical recovery requires bootstrap principal",
+            ));
+        }
+        validate_id(agent_id, DURABLE_AGENT_ID_PREFIX, "invalid_agent_id")?;
+        validate_id(endpoint_id, AGENT_ENDPOINT_ID_PREFIX, "invalid_endpoint_id")?;
+        if generation < 1 || ref_index < 1 {
+            return Err(CommunicationStoreError::new(
+                "invalid_recovery_binding",
+                "Generation and reference index must be positive",
+            ));
+        }
+        let host = validate_nonempty_chars(
+            host,
+            MAX_ENDPOINT_HOST_CHARS,
+            "invalid_endpoint_host",
+            "Endpoint host",
+        )?;
+        let mut conn = self.lock_connection(crate::StoreDomain::Communication);
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(store_error)?;
+        let owned: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM wc_agent_identities
+             WHERE agent_id=?1 AND owner_principal_kind=?2
+               AND owner_principal_digest=?3 AND current_controller_generation=?4)",
+                params![agent_id, principal.kind, principal.digest, generation],
+                |row| row.get(0),
+            )
+            .map_err(store_error)?;
+        if !owned {
+            return Err(CommunicationStoreError::new(
+                "recovery_owner_mismatch",
+                "Original Agent ownership or generation mismatch",
+            ));
+        }
+        let conflict: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM wc_agent_endpoints WHERE endpoint_id=?1)
+             OR EXISTS(SELECT 1 FROM wc_agent_continuation_references
+                       WHERE principal_kind=?2 AND principal_digest=?3 AND ref_index=?4)",
+                params![endpoint_id, principal.kind, principal.digest, ref_index],
+                |row| row.get(0),
+            )
+            .map_err(store_error)?;
+        if conflict {
+            return Err(CommunicationStoreError::new(
+                "recovery_target_conflict",
+                "Endpoint or continuation reference already exists",
+            ));
+        }
+        let now = now_unix_ms();
+        tx.execute(
+            "INSERT INTO wc_agent_endpoints (
+                endpoint_id, agent_id, attachment_principal_kind,
+                attachment_principal_digest, host, client_attachment_id,
+                wake_capable, mcp_app_recovery_fingerprint, mcp_app_client_window_key,
+                controller_generation, lifecycle, attached_at_unix_ms,
+                last_seen_at_unix_ms, lease_expires_at_unix_ms,
+                expired_at_unix_ms, detached_at_unix_ms
+             ) VALUES (?1,?2,?3,?4,?5,?6,0,NULL,NULL,?7,'expired',?8,?8,?8,?8,NULL)",
+            params![
+                endpoint_id,
+                agent_id,
+                principal.kind,
+                principal.digest,
+                host,
+                client_attachment_id,
+                generation,
+                now
+            ],
+        )
+        .map_err(store_error)?;
+        tx.execute(
+            "INSERT INTO wc_agent_continuation_references (
+                principal_kind, principal_digest, ref_index, agent_id,
+                endpoint_id, controller_generation, created_at_unix_ms
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            params![
+                principal.kind,
+                principal.digest,
+                ref_index,
+                agent_id,
+                endpoint_id,
+                generation,
+                now
+            ],
+        )
+        .map_err(store_error)?;
+        tx.commit().map_err(store_error)?;
+        Ok(())
     }
 
     pub fn attach_agent_endpoint(

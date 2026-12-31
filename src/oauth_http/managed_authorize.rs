@@ -268,13 +268,48 @@ pub(super) fn validate_authorize_resource(
     }
 }
 
-fn delegated_scopes_allowed(scopes: &str, authority: &[String]) -> bool {
-    scopes.split_whitespace().all(|scope| {
+/// Consent and issuance must apply the same PAT snapshot to the client grant.
+fn delegated_scopes(
+    config: &crate::Config,
+    requested: Option<&str>,
+    client: &crate::models::OAuthClientRecord,
+    public_ingress: bool,
+    authority: &[String],
+) -> Result<String, OAuthAuthorizeError> {
+    let normalized = normalize_authorize_scopes(requested, client, public_ingress)?;
+    if authority.iter().any(|s| s == crate::auth::SCOPE_ADMIN) {
+        return Ok(normalized);
+    }
+    let allowed = |scope: &str| {
         scope == super::OAUTH_OFFLINE_ACCESS_SCOPE
-            || authority
-                .iter()
-                .any(|granted| granted == scope || granted == crate::auth::SCOPE_ADMIN)
-    })
+            || authority.iter().any(|granted| granted == scope)
+    };
+    if normalized.split_ascii_whitespace().all(allowed) {
+        return Ok(normalized);
+    }
+
+    // A partial explicit request is never evidence of a discovery echo.
+    if let Some(raw) = requested {
+        let advertised = super::metadata::advertised_scopes(config, public_ingress);
+        let echoed: std::collections::HashSet<_> = raw.split_ascii_whitespace().collect();
+        if (!public_ingress && client.dynamic_registration.is_none())
+            || echoed.len() != advertised.len()
+            || !advertised.iter().all(|scope| echoed.contains(scope))
+        {
+            return Err(OAuthAuthorizeError::InvalidScope("invalid scope"));
+        }
+    }
+    let grant = normalized
+        .split_ascii_whitespace()
+        .filter(|scope| allowed(scope))
+        .collect::<Vec<_>>();
+    if !grant
+        .iter()
+        .any(|scope| *scope != super::OAUTH_OFFLINE_ACCESS_SCOPE)
+    {
+        return Err(OAuthAuthorizeError::InvalidScope("empty scope"));
+    }
+    Ok(grant.join(" "))
 }
 
 fn managed_admin_authority(
@@ -958,15 +993,15 @@ pub(crate) async fn oauth_authorize(req: &mut Request, depot: &mut Depot, res: &
 
     // Path 2: browser first-party session cookie.
     if let Some(session_cookie) = authorize_session_id_from_request(req) {
-        if session_store
+        if let Some(session) = session_store
             .get_bound_session(&session_cookie, crate::public_ingress_auth::binding(depot))
-            .is_some()
         {
             authorize_render_consent(
                 res,
                 &config,
                 &db,
                 &query,
+                &session.scopes,
                 crate::public_ingress_auth::entry(depot).is_some(),
             );
             return;
@@ -1229,21 +1264,6 @@ fn issue_managed_authorization_code(
         return;
     }
 
-    let scopes =
-        match normalize_authorize_scopes(parsed.scope.as_deref(), client, ingress.is_some()) {
-            Ok(scopes) => scopes,
-            Err(_) => {
-                redirect_with_oauth_error(
-                    res,
-                    config,
-                    &parsed.redirect_uri,
-                    "invalid_scope",
-                    parsed.state.as_deref(),
-                );
-                return;
-            }
-        };
-
     if !config.oauth2.accepts_client_registration(client, ingress)
         || !client.is_managed_user_owned()
         || (client.dynamic_registration.is_some()
@@ -1262,7 +1282,13 @@ fn issue_managed_authorization_code(
         );
         return;
     }
-    if !delegated_scopes_allowed(&scopes, authority_scopes) {
+    let Ok(scopes) = delegated_scopes(
+        config,
+        parsed.scope.as_deref(),
+        client,
+        ingress.is_some(),
+        authority_scopes,
+    ) else {
         redirect_with_oauth_error(
             res,
             config,
@@ -1271,7 +1297,7 @@ fn issue_managed_authorization_code(
             parsed.state.as_deref(),
         );
         return;
-    }
+    };
     let resource = match validate_authorize_resource(parsed.resource.as_deref(), config) {
         Ok(resource) => resource,
         Err(_) => {
@@ -1340,6 +1366,7 @@ fn authorize_render_consent(
     config: &crate::Config,
     db: &crate::Database,
     query: &str,
+    authority_scopes: &[String],
     public_ingress: bool,
 ) {
     let parsed = match parse_authorize_query(query) {
@@ -1379,8 +1406,13 @@ fn authorize_render_consent(
         return;
     }
 
-    let scopes = match normalize_authorize_scopes(parsed.scope.as_deref(), &client, public_ingress)
-    {
+    let scopes = match delegated_scopes(
+        config,
+        parsed.scope.as_deref(),
+        &client,
+        public_ingress,
+        authority_scopes,
+    ) {
         Ok(s) => s.split_whitespace().map(str::to_string).collect::<Vec<_>>(),
         Err(_) => {
             res.status_code(StatusCode::BAD_REQUEST);

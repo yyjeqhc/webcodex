@@ -78,13 +78,21 @@ fn activate_quick_fixture(
 ) -> (PreparedIngress, PublicIngressEntry) {
     let standalone = control.profile("quick").unwrap().host_mode == TunnelHostMode::Standalone;
     let prepared = control.prepare("quick", 1, standalone, None, None).unwrap();
+    (prepared, admit_fixture(control, Some(origin)))
+}
+
+fn admit_fixture(control: &CloudflareControl, quick_origin: Option<&str>) -> PublicIngressEntry {
     let mut guard = control.attempt.lock().unwrap();
     let attempt = guard.as_mut().unwrap();
-    let entry = control
-        .db
-        .finalize_public_ingress_origin(&attempt.entry.as_ref().unwrap().fence(), origin)
-        .unwrap()
-        .unwrap();
+    let entry = attempt.entry.as_ref().unwrap();
+    let entry = match quick_origin {
+        Some(origin) => control
+            .db
+            .finalize_public_ingress_origin(&entry.fence(), origin)
+            .unwrap()
+            .unwrap(),
+        None => entry.clone(),
+    };
     assert!(control
         .db
         .set_public_ingress_admission(&entry.fence(), true)
@@ -97,7 +105,7 @@ fn activate_quick_fixture(
     attempt.entry = Some(entry.clone());
     attempt.lifecycle = "running";
     attempt.network_ready = true;
-    (prepared, entry)
+    entry
 }
 
 fn issue_access_grant_fixture(

@@ -527,9 +527,9 @@ Desktop 新建的 Cloudflare OAuth 客户端、两类监听器上的动态注册
 - 浏览器和计算机包括 `browser:read`、`browser:control`、`browser:launch`、`computer:read`、`computer:control`、`computer:launch`、`computer:display_read`、`computer:pointer_control`、`computer:clipboard_read` 和 `computer:clipboard_write`。
 - 本地工具包括 `mcp:local`、`ssh:local`、`coding_agent:run`、`plugin:inspect` 和 `plugin:invoke`。
 
-DCR 不授予 `admin`、`account:manage`、`agent:*`、bootstrap 权限、`plugin:manage` 或 `job:detach`。注册本身不产生授权。授权时省略 scope 会使用该客户端允许的权限，显式请求子集时保持窄范围。所有者需核对并确认实际请求。Shared-key、Project Share 和 Runner 传输仍使用各自的权限规则。
+DCR 不授予 `admin`、`account:manage`、`agent:*`、bootstrap 权限、`plugin:manage` 或 `job:detach`。注册本身不产生授权。授权时省略 `scope` 会取客户端允许权限与所有者 PAT 权限的交集，显式请求子集时保持窄范围。所有者需核对并确认实际请求。Shared-key、Project Share 和 Runner 传输仍使用各自的权限规则。
 
-部分宿主会申请授权服务器元数据公布的全部权限。授权时，WebCodex 对动态注册的客户端和 Cloudflare 入口的手动客户端取请求权限与注册权限的交集。授权页和令牌响应均显示收窄后的权限。未知权限或没有任何可授予 WebCodex 权限的请求会被拒绝。所有者的 PAT 必须覆盖收窄后的权限。
+部分宿主会申请授权服务器元数据公布的全部权限。授权时，WebCodex 对动态注册的客户端和 Cloudflare 入口的手动客户端取请求权限与注册权限的交集。授权页和令牌响应均显示收窄后的权限。未知权限或没有任何可授予 WebCodex 权限的请求会被拒绝。动态客户端或 Cloudflare 客户端完整回传当前监听器公布的 scope 集合时，还会与所有者 PAT 的权限取交集。其他显式请求在规范化后仍超出 PAT 权限时会被拒绝。v0.5.2 的六项权限所有者 PAT 仍可完成默认授权，但使用 `mcp_tool` 需要重新签发含 `mcp:local` 的 PAT 并重新授权。
 
 Cloudflare 在动态注册时也按此规则处理，以普通工具权限为上限。该入口的授权服务器元数据不公布 `account:manage`，保留 `offline_access`。普通 Server 监听器上的动态注册和手动客户端授权仍要求每项请求权限都在允许范围内。
 

@@ -703,7 +703,7 @@ refresh tokens and is intentionally not stored in the OAuth client's
 `allowed_scopes` permission list. The MCP Protected Resource Metadata omits
 `scopes_supported` because pre-registered clients can have different scope
 ceilings. General-purpose MCP clients can therefore omit `scope` and let WebCodex
-default the authorization request to that client's registered `allowed_scopes`.
+use the intersection of the client's registered `allowed_scopes` and the owner's PAT permissions.
 
 When the WebCodex authorization page opens, sign in with a current user PAT
 (`wc_pat_*`) for the user whose authority Grok should receive. A Runner token

@@ -524,10 +524,34 @@ async fn gemini_cloudflare_dcr_browser_consent_pkce_mcp_call_refresh_and_revocat
 #[tokio::test]
 async fn discovery_echo_preserves_desktop_and_dcr_gateway_access_and_manual_read_only_limits() {
     let _env = crate::auth::AuthEnvGuard::auth_required();
+    for mode in [PublicIngressMode::Quick, PublicIngressMode::Named] {
+        check_ingress_consent(mode).await;
+    }
+}
+
+async fn check_ingress_consent(mode: PublicIngressMode) {
     let fixture = Fixture::new();
     enable_dcr(&fixture);
     let control = &fixture.control;
-    let (prepared, entry) = activate_quick_fixture(control, ORIGIN);
+    let (prepared, entry) = match mode {
+        PublicIngressMode::Quick => activate_quick_fixture(control, ORIGIN),
+        PublicIngressMode::Named => {
+            // Keep the fixture profile ID and replace only its local provider binding.
+            let path = control.root.join("tunnel.json");
+            let mut profiles: Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            profiles[0]["provider"] =
+                json!({"kind":"cloudflare_named","public_origin":ORIGIN,"tunnel_id":"fixture"});
+            private_file(&path, &serde_json::to_vec(&profiles).unwrap());
+            let dir = control.root.join("server/tunnels/quick");
+            let reference = uuid::Uuid::new_v4().to_string();
+            private_file(&dir.join("tokens").join(&reference), b"fixture");
+            private_file(&dir.join("webcodex.env"), format!("WEBCODEX_TUNNEL_PROFILE_ID=quick\nWEBCODEX_TUNNEL_PROVIDER=cloudflare_named\nCLOUDFLARE_TUNNEL_TOKEN_REF={reference}\n").as_bytes());
+            let prepared = control.prepare("quick", 1, false, None, None).unwrap();
+            (prepared, admit_fixture(control, None))
+        }
+    };
+    assert_eq!(entry.mode, mode);
     let service = public_service(control);
     let owner = control
         .db
@@ -558,12 +582,21 @@ async fn discovery_echo_preserves_desktop_and_dcr_gateway_access_and_manual_read
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
     let mut config = (*control.config).clone();
     config.oauth2.issuer = Some(ORIGIN.to_owned());
-    for (manual, allowed, request) in [
-        (false, local.as_str(), requested.as_str()),
-        (true, local.as_str(), legacy.as_str()),
-        (true, "project:read", requested.as_str()),
+    let old = webcodex_core::authority::profiles::LOCAL_USER.join(" ");
+    let old_pat = crate::test_support::seed_user_token_with_scopes(&control.db, &owner, &old);
+    for (manual, allowed, request, credential, granted) in [
+        (false, local.as_str(), None, &old_pat, old.as_str()),
+        (false, &local, Some(&requested), &old_pat, &old),
+        (false, &local, Some(&requested), &pat, &local),
+        (true, &local, Some(&legacy), &pat, &local),
+        (true, "project:read", Some(&requested), &pat, "project:read"),
     ] {
-        let expected = format!("{allowed} offline_access");
+        let protocol = if request.is_some() {
+            " offline_access"
+        } else {
+            ""
+        };
+        let expected = format!("{granted}{protocol}");
         let reg = if manual {
             control
                 .provision_oauth(
@@ -580,26 +613,48 @@ async fn discovery_echo_preserves_desktop_and_dcr_gateway_access_and_manual_read
                 .unwrap()
         } else {
             // Simulate a host sending discovery scopes at registration as well as authorization.
-            let reg = json_response(TestClient::post(&format!("{ORIGIN}/oauth/register")).json(&json!({
-                "redirect_uris":[callback], "scope":request, "token_endpoint_auth_method":"none",
+            let mut body = json!({
+                "redirect_uris":[callback], "token_endpoint_auth_method":"none",
                 "grant_types":["authorization_code","refresh_token"]
-            })), &service, StatusCode::CREATED).await;
-            assert_eq!(reg["scope"], expected);
+            });
+            if let Some(scope) = request {
+                body["scope"] = json!(scope);
+            }
+            let reg = json_response(
+                TestClient::post(&format!("{ORIGIN}/oauth/register")).json(&body),
+                &service,
+                StatusCode::CREATED,
+            )
+            .await;
+            assert_eq!(reg["scope"], format!("{allowed}{protocol}"));
             reg
         };
         let id = reg["client_id"].as_str().unwrap();
-        let params = form(&[
+        let mut params = form(&[
             ("client_id", id),
             ("response_type", "code"),
             ("redirect_uri", callback),
-            ("scope", request),
             ("prompt", "consent"),
             ("resource", &format!("{ORIGIN}/mcp")),
             ("code_challenge", &challenge),
             ("code_challenge_method", "S256"),
         ]);
+        if let Some(scope) = request {
+            params.push_str(&format!("&{}", form(&[("scope", scope)])));
+        } else {
+            let denied = TestClient::get(&format!(
+                "{ORIGIN}/oauth/authorize?{params}&scope=mcp%3Alocal"
+            ))
+            .bearer_auth(credential)
+            .send(&service)
+            .await;
+            assert!(denied.headers()["location"]
+                .to_str()
+                .unwrap()
+                .contains("error=invalid_scope"));
+        }
         let authorize = format!("{ORIGIN}/oauth/authorize?{params}");
-        let (html, redirect) = approve_in_browser(&service, &authorize, &params, &pat).await;
+        let (html, redirect) = approve_in_browser(&service, &authorize, &params, credential).await;
         let shown = html
             .split("<li>")
             .skip(1)
@@ -645,7 +700,8 @@ async fn discovery_echo_preserves_desktop_and_dcr_gateway_access_and_manual_read
                 .allowed_scopes,
             allowed
         );
-        if allowed == local {
+        assert_eq!(auth.has_scope("mcp:local"), granted == local);
+        if granted == local {
             let listing = json_response(
                 mcp(access, "tools/list", json!({})),
                 &service,

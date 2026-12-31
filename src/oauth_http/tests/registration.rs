@@ -146,6 +146,17 @@ async fn registration_discovery_and_validation_are_scoped_to_managed_https_issue
 #[tokio::test]
 async fn registered_confidential_client_browser_consent_basic_exchange_refresh_and_revoke() {
     let _env = crate::auth::AuthEnvGuard::auth_required();
+    use webcodex_core::authority::profiles::{LOCAL_USER, ORDINARY_TOOLS};
+    for (owner_scopes, echo) in [
+        (LOCAL_USER, false),
+        (LOCAL_USER, true),
+        (ORDINARY_TOOLS, true),
+    ] {
+        check_registered_client(owner_scopes, echo).await;
+    }
+}
+
+async fn check_registered_client(owner_scopes: &[&str], echo: bool) {
     let (tmp, db) = test_db();
     let owner = seed_user(&db, "owner");
     let config = dcr_config(&owner);
@@ -167,16 +178,41 @@ async fn registered_confidential_client_browser_consent_basic_exchange_refresh_a
     let verifier = "p".repeat(43);
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
     let requested_scopes = oauth_discovery_scopes_supported().join(" ");
-    let params = [
+    let mut params = vec![
         ("client_id", id),
         ("response_type", "code"),
         ("redirect_uri", CALLBACK),
-        ("scope", &requested_scopes),
         ("resource", "https://webcodex.example/mcp"),
         ("code_challenge", &challenge),
         ("code_challenge_method", "S256"),
         ("state", "opaque-state"),
     ];
+    let legacy = webcodex_core::authority::profiles::LOCAL_USER.join(" ");
+    let narrow = seed_user_token_with_scopes(&db, &owner, &legacy);
+    let partial = requested_scopes.strip_suffix(" offline_access").unwrap();
+    for scope in ["mcp:local", "runtime:read mcp:local", partial] {
+        params.push(("scope", scope));
+        let denied = authorized_get(&authorize_url(&params), &narrow)
+            .send(&service)
+            .await;
+        assert!(location_header(&denied)
+            .unwrap()
+            .contains("error=invalid_scope"));
+        params.pop();
+    }
+    let mut expected_scope = owner_scopes.join(" ");
+    if echo {
+        params.push(("scope", &requested_scopes));
+        expected_scope.push_str(" offline_access");
+    }
+    // Even a discovery echo with offline_access needs a real permission.
+    let disjoint = seed_user_token_with_scopes(&db, &owner, "account:manage");
+    let denied = authorized_get(&authorize_url(&params), &disjoint)
+        .send(&service)
+        .await;
+    assert!(location_header(&denied)
+        .unwrap()
+        .contains("error=invalid_scope"));
     let query = form_body(&params);
     let return_to = format!("/oauth/authorize?{query}");
     let other = seed_user(&db, "other");
@@ -186,19 +222,11 @@ async fn registered_confidential_client_browser_consent_basic_exchange_refresh_a
         .send(&service)
         .await;
     assert_eq!(resp.status_code, Some(StatusCode::FORBIDDEN));
-    let narrow = seed_user_token_with_scopes(&db, &owner, "runtime:read");
-    let denied = TestClient::get(&authorize_url(&params))
-        .bearer_auth(&narrow)
-        .send(&service)
-        .await;
-    assert!(location_header(&denied)
-        .unwrap()
-        .contains("error=invalid_scope"));
     assert_eq!(auth_code_count(&db), 0);
     let ordinary = webcodex_core::authority::profiles::ORDINARY_TOOLS.join(" ");
     assert_eq!(reg["scope"], ordinary);
     assert_eq!(stored.allowed_scopes, ordinary);
-    let pat = seed_user_token_with_scopes(&db, &owner, &ordinary);
+    let pat = seed_user_token_with_scopes(&db, &owner, &owner_scopes.join(" "));
     let login = post_form(
         "http://localhost/oauth/authorize/login",
         form_body(&[("token", &pat), ("return_to", &return_to)]),
@@ -217,15 +245,26 @@ async fn registered_confidential_client_browser_consent_basic_exchange_refresh_a
         .send(&service)
         .await;
     let page = consent.take_string().await.unwrap();
+    let shown = page
+        .split("<li>")
+        .skip(1)
+        .map(|item| item.split_once("</li>").unwrap().0)
+        .collect::<Vec<_>>();
+    assert_eq!(shown.join(" "), expected_scope);
     assert!(
         page.contains("Self-registered client")
             && page.contains(CALLBACK)
             && page.contains("runtime:read")
     );
     assert_eq!(auth_code_count(&db), 0);
+    assert_eq!(page.matches(r#"name="scope""#).count(), 1);
+    assert!(page.contains(&format!(r#"name="scope" value="{expected_scope}""#)));
+    params.retain(|(key, _)| *key != "scope");
+    params.push(("scope", &expected_scope));
+    params.push(("decision", "allow"));
     let approve = post_form(
         "http://localhost/oauth/authorize/consent",
-        format!("{query}&decision=allow"),
+        form_body(&params),
     )
     .add_header("cookie", cookie, true)
     .send(&service)
@@ -240,7 +279,6 @@ async fn registered_confidential_client_browser_consent_basic_exchange_refresh_a
         .into_owned();
     let issued = auth_code_by_plaintext(&db, &code);
     assert!(!issued.admin_authority);
-    let expected_scope = format!("{ordinary} offline_access");
     assert_eq!(issued.scopes, expected_scope);
     // All durable state needed for exchange survives a fresh database connection.
     drop(service);
@@ -304,6 +342,7 @@ async fn registered_confidential_client_browser_consent_basic_exchange_refresh_a
     .await;
     assert_eq!(rotated.status_code, Some(StatusCode::OK));
     let new_tokens: Value = rotated.take_json().await.unwrap();
+    assert_eq!(new_tokens["scope"], expected_scope);
     assert!(new_tokens["refresh_token"]
         .as_str()
         .is_some_and(|r| r != refresh));
@@ -316,8 +355,9 @@ async fn registered_confidential_client_browser_consent_basic_exchange_refresh_a
     assert!(auth.has_scope("runtime:read"));
     assert!(!auth.is_admin());
     assert!(!auth.has_scope("account:manage"));
-    assert!(auth.has_scope("computer:control"));
-    assert!(auth.has_scope("mcp:local"));
+    let has_mcp = owner_scopes.contains(&"mcp:local");
+    assert_eq!(auth.has_scope("computer:control"), has_mcp);
+    assert_eq!(auth.has_scope("mcp:local"), has_mcp);
     let mut discovery = TestClient::post("http://localhost/mcp")
         .bearer_auth(access)
         .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}))
@@ -325,15 +365,22 @@ async fn registered_confidential_client_browser_consent_basic_exchange_refresh_a
         .await;
     assert_eq!(discovery.status_code, Some(StatusCode::OK));
     let listing: Value = discovery.take_json().await.unwrap();
-    assert!(listing["result"]["tools"]
-        .as_array()
-        .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "mcp_tool")));
+    assert_eq!(
+        listing["result"]["tools"]
+            .as_array()
+            .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "mcp_tool")),
+        has_mcp
+    );
     let mut call = TestClient::post("http://localhost/mcp")
         .bearer_auth(access)
         .json(&json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mcp_tool","arguments":{"action":"list"}}}))
         .send(&service).await;
-    let result: Value = call.take_json().await.unwrap();
-    assert!(result["result"]["structuredContent"]["servers"].is_array());
+    if has_mcp {
+        let result: Value = call.take_json().await.unwrap();
+        assert!(result["result"]["structuredContent"]["servers"].is_array());
+    } else {
+        assert_eq!(call.status_code, Some(StatusCode::FORBIDDEN));
+    }
     let mut changed = (*config).clone();
     changed.oauth2.issuer = Some("https://other.example".into());
     assert!(OAuth2Verifier

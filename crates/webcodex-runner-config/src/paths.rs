@@ -34,6 +34,17 @@ pub const PROJECT_REGISTRY_DIR_NAME: &str = "project-registry";
 /// Legacy Runner project-registry directory name accepted for compatibility.
 pub const LEGACY_PROJECTS_DIR_NAME: &str = "projects.d";
 
+/// An XDG base directory from the environment, when usable. The XDG Base
+/// Directory specification requires these variables to hold absolute paths
+/// and says relative values must be ignored; honoring one would silently
+/// resolve config/state (including credentials) under the current directory.
+#[cfg(not(windows))]
+fn absolute_env_dir(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+}
+
 fn path_entry_exists(path: &Path) -> Result<bool, String> {
     match std::fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
@@ -177,8 +188,8 @@ pub fn default_client_config_base_dir() -> Result<PathBuf, String> {
     {
         // An explicit XDG_CONFIG_HOME wins even for root, matching the historical
         // CLI behavior (see `omitted_scope_hosted_status_keeps_xdg_profile_paths_for_root`).
-        if let Some(config_home) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-            return Ok(PathBuf::from(config_home).join("webcodex"));
+        if let Some(config_home) = absolute_env_dir("XDG_CONFIG_HOME") {
+            return Ok(config_home.join("webcodex"));
         }
         if is_effective_root() {
             return Ok(PathBuf::from("/etc/webcodex"));
@@ -215,8 +226,8 @@ pub fn default_client_state_base_dir() -> Result<PathBuf, String> {
     }
     #[cfg(not(windows))]
     {
-        if let Some(state_home) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
-            return Ok(PathBuf::from(state_home).join("webcodex"));
+        if let Some(state_home) = absolute_env_dir("XDG_STATE_HOME") {
+            return Ok(state_home.join("webcodex"));
         }
         if let Some(home) = home_dir() {
             return Ok(home.join(".local/state/webcodex"));
@@ -750,6 +761,30 @@ mod tests {
         } else {
             assert!(default_client_config_base_dir().is_err());
         }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn relative_xdg_homes_are_ignored_instead_of_resolving_under_cwd() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _h = EnvVarRestore::set("HOME", "/tmp/webcodex-home-alice");
+        let _c = EnvVarRestore::set("XDG_CONFIG_HOME", "relative/cfg");
+        let _s = EnvVarRestore::set("XDG_STATE_HOME", "relative/state");
+        let config = default_client_config_base_dir().unwrap();
+        assert!(
+            config.is_absolute(),
+            "config base must stay absolute: {config:?}"
+        );
+        if !is_effective_root() {
+            assert_eq!(
+                config,
+                PathBuf::from("/tmp/webcodex-home-alice/.config/webcodex")
+            );
+        }
+        assert_eq!(
+            default_client_state_base_dir().unwrap(),
+            PathBuf::from("/tmp/webcodex-home-alice/.local/state/webcodex")
+        );
     }
 
     #[test]

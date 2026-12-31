@@ -92,7 +92,7 @@ pub(crate) async fn oauth_register(
     let auth_method = input
         .token_endpoint_auth_method
         .unwrap_or(DynamicClientAuth::Basic);
-    let ceiling = webcodex_core::authority::profiles::LOCAL_USER.join(" ");
+    let ceiling = webcodex_core::authority::profiles::ORDINARY_TOOLS.join(" ");
     let policy = if target.fence.is_some() {
         GrantPolicy::PublicIngress
     } else {

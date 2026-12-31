@@ -115,6 +115,7 @@ fn dynamically_registered_clients_narrow_global_discovery_scopes_without_widenin
         auth_method: crate::models::DynamicClientAuth::Post,
         refresh: true,
     });
+    // A stored pre-upgrade registration stays narrow even on a discovery echo.
     client.allowed_scopes = webcodex_core::authority::profiles::LOCAL_USER.join(" ");
     let narrowed =
         scope_registry::normalize_authorize_scopes(Some(&global), &client, false).unwrap();
@@ -124,6 +125,16 @@ fn dynamically_registered_clients_narrow_global_discovery_scopes_without_widenin
     );
     assert!(!narrowed.contains("account:manage"));
     assert!(!narrowed.contains("computer:control"));
+    assert!(!narrowed.contains("mcp:local"));
+
+    client.allowed_scopes = webcodex_core::authority::profiles::ORDINARY_TOOLS.join(" ");
+    for public in [false, true] {
+        assert_eq!(
+            scope_registry::normalize_authorize_scopes(Some("runtime:read"), &client, public)
+                .unwrap(),
+            "runtime:read"
+        );
+    }
 
     // Unknown scopes and a request with no permitted WebCodex permission fail closed.
     assert_eq!(

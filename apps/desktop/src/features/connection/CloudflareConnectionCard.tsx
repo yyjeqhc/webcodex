@@ -14,19 +14,10 @@ import { useProduct } from "../../i18n/product";
 import { WorkspaceDialog } from "../workspace/WorkspaceDialog";
 import { DesktopErrorAlert } from "../../components/DesktopErrorAlert";
 
-// Matches webcodex_core::authority::profiles::LOCAL_USER.
-const DEFAULT_OAUTH_SCOPES = "runtime:read runner:manage session:collaborate project:read project:write job:run";
-const OPTIONAL_OAUTH_SCOPES = [
-  "browser:read browser:control browser:launch",
-  "computer:read computer:control computer:launch computer:display_read computer:pointer_control computer:clipboard_read computer:clipboard_write",
-  "mcp:local",
-  "ssh:local",
-];
-
 function OAuthHandoff({ profile, status, onClose }: { profile: TunnelConnection; status: CloudflareConnectionStatus; onClose: () => void }) {
   const c = useConnectionsTools(); const p = useProduct();
   const [callback, setCallback] = useState("");
-  const [scopes, setScopes] = useState(DEFAULT_OAUTH_SCOPES);
+  const [scopes, setScopes] = useState(status.default_oauth_scopes.join(" "));
   const [handoff, setHandoff] = useState<CloudflareOAuthHandoff | null>(null);
   const [busy, setBusy] = useState(false); const [failed, setFailed] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -46,7 +37,7 @@ function OAuthHandoff({ profile, status, onClose }: { profile: TunnelConnection;
       <p>{c("oauthHandoffHelp")}</p>
       <TextInput label={c("oauthCallback")} aria-label={c("oauthCallback")} type="url" required value={callback} maxLength={2048} onChange={event => setCallback(event.currentTarget.value)} disabled={busy || Boolean(handoff?.client_secret)} autoFocus />
       <TextInput label={c("oauthScopes")} aria-label={c("oauthScopes")} required value={scopes} maxLength={1024} onChange={event => setScopes(event.currentTarget.value)} disabled={busy || Boolean(handoff?.client_secret)} />
-      <details><summary>{c("oauthOptionalScopes")}</summary>{OPTIONAL_OAUTH_SCOPES.map(group => <p key={group}><code>{group}</code></p>)}</details>
+      <details><summary>{c("oauthDefaultScopes")}</summary><code>{status.default_oauth_scopes.join(" ")}</code></details>
       {failed && <p role="alert">{c("operationFailed")}</p>}
       {handoff?.client_secret ? <div className="oauth-handoff" role="region" aria-label={c("configureOauth")}>
         <TextInput label={c("clientId")} aria-label={c("clientId")} readOnly value={handoff.client_id} />

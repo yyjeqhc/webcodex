@@ -1329,7 +1329,7 @@ impl CloudflareControl {
             return Err("cloudflare_owner_repair_required");
         }
         let scopes = if scopes.is_empty() {
-            webcodex_core::authority::profiles::LOCAL_USER
+            webcodex_core::authority::profiles::ORDINARY_TOOLS
                 .iter()
                 .map(|scope| (*scope).to_owned())
                 .collect()

@@ -2,7 +2,7 @@ use salvo::prelude::*;
 
 use super::{oauth_discovery_scopes_supported, OAUTH_OFFLINE_ACCESS_SCOPE};
 
-fn advertised_scopes(config: &crate::Config, public_ingress: bool) -> Vec<&'static str> {
+pub(super) fn advertised_scopes(config: &crate::Config, public_ingress: bool) -> Vec<&'static str> {
     if config.oauth2.project_share_grant_id.is_some() {
         let mut scopes = crate::auth::PROJECT_SHARE_OAUTH_SCOPES.to_vec();
         scopes.push(OAUTH_OFFLINE_ACCESS_SCOPE);

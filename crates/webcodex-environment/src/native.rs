@@ -15,7 +15,7 @@ mod project_addition;
 
 const HTTP_LIMIT: usize = 1024 * 1024;
 use webcodex_core::authority::{
-    profiles::LOCAL_USER as USER_SCOPES, validate_username, AGENT_SCOPES as RUNNER_SCOPES,
+    profiles::ORDINARY_TOOLS as USER_SCOPES, validate_username, AGENT_SCOPES as RUNNER_SCOPES,
 };
 
 /// The production adapter. Neither frontend supplies its own deployment backend.

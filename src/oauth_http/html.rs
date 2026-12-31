@@ -18,8 +18,11 @@ fn html_escape(s: &str) -> String {
 
 /// Carry only authorization request fields. Decisions, credential inputs and
 /// optional permission checkboxes belong exclusively to the consent form.
-fn authorize_hidden_fields(original_query: &str) -> String {
+fn authorize_hidden_fields(original_query: &str, shown_scopes: Option<&[String]>) -> String {
     url::form_urlencoded::parse(original_query.as_bytes())
+        // Revalidate exactly what the owner saw even if the client ceiling later grows.
+        .filter(|(key, _)| key != "scope" || shown_scopes.is_none())
+        .chain(shown_scopes.map(|scopes| ("scope".into(), scopes.join(" ").into())))
         .filter(|(key, _)| {
             matches!(
                 key.as_ref(),
@@ -103,7 +106,7 @@ pub(super) fn authorize_consent_html(
     let resource_html = resource
         .map(|r| format!("<p>Resource: <code>{}</code></p>", html_escape(r)))
         .unwrap_or_default();
-    let hidden_fields = authorize_hidden_fields(original_query);
+    let hidden_fields = authorize_hidden_fields(original_query, Some(scopes));
     format!(
         r#"<!DOCTYPE html>
 <html lang="en">
@@ -157,7 +160,7 @@ pub(super) fn authorize_project_share_html(
     let error_html = error
         .map(|message| format!(r#"<p class="error">{}</p>"#, html_escape(message)))
         .unwrap_or_default();
-    let hidden_fields = authorize_hidden_fields(original_query);
+    let hidden_fields = authorize_hidden_fields(original_query, None);
     format!(
         r#"<!DOCTYPE html>
 <html lang="en">
@@ -242,7 +245,7 @@ pub(super) fn authorize_bridge_html(
         Some(message) => format!(r#"<p class="error">{}</p>"#, html_escape(message)),
         None => String::new(),
     };
-    let hidden_fields = authorize_hidden_fields(original_query);
+    let hidden_fields = authorize_hidden_fields(original_query, None);
     format!(
         r#"<!DOCTYPE html>
 <html lang="en">

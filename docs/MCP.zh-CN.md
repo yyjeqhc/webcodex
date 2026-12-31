@@ -300,7 +300,7 @@ webcodex environment configure-tunnel trial --environment-dir "$TEST_ENVIRONMENT
 
 在 Gemini Developer Mode 输入当前公网来源加 `/mcp`。如提示选择认证方式，选 **Dynamic Client Registration**。在 WebCodex 来源下的登录页输入 Profile 所有者的用户 PAT，核对回调地址、申请的权限，确认授权。在 **Available actions** 核对工具，发起一次 Runtime 状态查询，在 Gemini **Event Log** 查看成功调用。注册只签发客户端凭据。调用 MCP 需要经过授权和 S256 PKCE 换取 Access Token。也可在 Desktop 的连接编辑器中设置开关。原生 `save_tunnel_profile` 请求接受可选的 `oauth_dynamic_registration_enabled` 和已有的 `expected_revision`。编辑时省略开关会沿用已有值，Profile 快照缺少该字段表示关闭。[Google Developer Mode 说明](https://developers.google.com/connected-apps/mcp/dev-mode/usage)
 
-Quick 每次重建都要重新注册并授权，主机名变化时还需更新 MCP URL。Named 在 Owner 和 Origin 相同时可跨正常重启保留注册和有效授权。更换其中任意一项，或删除后重建 Profile，旧授权都会失效。需要立即关闭访问时可停止 Profile。要退役该入口所有动态客户端，保存 `--oauth-dcr false` 并应用配置。撤销单个客户端可使用经过认证的私有 `/api/oauth/clients/revoke` 接口。各监听器只接受自身绑定的授权。可委托的工具权限同时受本地用户权限配置和 Owner 授权范围限制。
+Quick 每次重建都要重新注册并授权，主机名变化时还需更新 MCP URL。Named 在 Owner 和 Origin 相同时可跨正常重启保留注册和有效授权。更换其中任意一项，或删除后重建 Profile，旧授权都会失效。需要立即关闭访问时可停止 Profile。要退役该入口所有动态客户端，保存 `--oauth-dcr false` 并应用配置。撤销单个客户端可使用经过认证的私有 `/api/oauth/clients/revoke` 接口。各监听器只接受自身绑定的授权。动态注册上限采用[普通工具权限](DEPLOYMENT.zh-CN.md#动态客户端注册)，实际授权受客户端请求和所有者 PAT 限制。
 
 注册请求上限为 16 KiB，每个入口在**当前授权 epoch** 内最多有 16 个动态客户端，全库跨 epoch 最多保留 128 个。Quick 重连会轮换 epoch，释放新连接的入口配额，但旧注册和 Token 不会重新生效；历史注册仍占用全库配额。满额时可回收已撤销或已满 24 小时、且相关授权记录已清理的注册，否则返回 HTTP 429 和 `temporarily_unavailable`。匿名调用方共享入口配额，单个调用方可能占满该入口的名额。转发 IP 请求头不影响配额。
 
@@ -587,8 +587,7 @@ WebCodex 会公布 PKCE `S256`；Grok 可以同时使用 PKCE 与
 `none (PKCE only)`。`offline_access` 是用于 refresh token 的协议级 scope，不会写进
 OAuth client 的 `allowed_scopes` 权限列表。MCP Protected Resource Metadata 会省略
 `scopes_supported`，因为不同的预注册 client 可能有不同的 scope 上限。通用 MCP 客户端
-因此可以省略 `scope`，由 WebCodex 把授权请求默认到该 client 已注册的
-`allowed_scopes`。
+因此可以省略 `scope`，由 WebCodex 取该 client 已注册的 `allowed_scopes` 与所有者 PAT 权限的交集。
 
 打开 WebCodex Authorization 页面后，用希望 Grok 代表的用户当前有效 PAT
 （`wc_pat_*`）登录。Runner token（`wc_agent_*`）不是用户登录 token。最终签发的

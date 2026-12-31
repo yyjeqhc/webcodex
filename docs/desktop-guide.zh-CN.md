@@ -94,6 +94,8 @@ ChatGPT 在不同工作目录之间切换时，不需要先停止 Runtime 或 Op
 2. 只有卡片显示 **Gemini MCP 地址（复制完整网址）** 后，才点击 **复制 MCP 地址** 和 **打开 Gemini**。Quick 地址形如 `https://实际随机域名.trycloudflare.com/mcp`，Named 地址形如 `https://你的固定域名/mcp`。**不要在 Gemini 填写 `http://127.0.0.1:端口` 本机转发目标，也不能直接填写另一台 Server 的首页地址。**在 Gemini 网页的 **Settings → Connected Apps → Custom apps** 中添加地址并点击 **Next**。部分界面将 Connected Apps 放在 Personal Intelligence 下。浏览器跳转到 WebCodex 后，核对地址，在 Desktop 展开 **查看连接步骤**，点击 **复制 WebCodex 登录凭据**并确认剪贴板操作，仅把凭据粘贴到该 WebCodex 登录页。这是连接所有者的用户凭据；查看请求的权限后再授权。Gemini 的表单只需 MCP 地址。
 3. 在 Gemini 对话中输入 `@` 并选择刚添加的应用，试着说“查看 WebCodex Runtime 状态”。Desktop 会分别显示已观察到的 OAuth 使用和本次连接中成功的 MCP 工具调用。之后直接在对话中使用工具；Gemini 可能要求确认写入操作。[Google 的自定义应用指南](https://support.google.com/gemini/answer/17209137)
 
+新建连接默认可请求[普通工具权限](DEPLOYMENT.zh-CN.md#动态客户端注册)，包括浏览器、屏幕与剪贴板控制、本地 MCP、SSH、Coding Agent 和插件调用。仅向可信应用授权。允许 `mcp:local` 后，可通过 `mcp_tool` 的 `list` 操作查看 Runner 已配置的服务。升级不会扩大旧连接权限。请撤销旧动态客户端，在 Gemini 中移除后重新添加应用并确认授权。若旧凭据提示 `invalid_scope`，请缩小请求范围或让管理员为同一所有者签发权限足够的新 PAT，再登录 WebCodex。
+
 **长期连接**可选择 **使用固定地址**。已有 Named 连接时可直接复用其凭据。首次配置按以下顺序操作。
 
 1. 在 WebCodex 填写 Cloudflare Tunnel ID、计划使用的固定 HTTPS 地址和 Tunnel 令牌，选择随 Server 运行或独立服务及自动启动，然后保存。此时可以先留空 Cloudflare 的路由。

@@ -96,7 +96,7 @@ Apply the returned start/restart action. For an embedded profile with autostart 
 
 Enter the ready origin plus `/mcp` in Gemini's Developer Mode. Select **Dynamic Client Registration** if prompted. Sign in on the WebCodex origin with the profile owner's user PAT, review the callback and delegated scopes, and approve. Verify **Available actions**, then request the Runtime status and inspect the successful call in Gemini's **Event Log**. Registration alone issues client credentials. MCP requires an access token obtained through authorization and S256 PKCE. Desktop’s profile editor also exposes this switch. [Google's Developer Mode instructions](https://developers.google.com/connected-apps/mcp/dev-mode/usage)
 
-Quick requires fresh registration and consent after each new tunnel attempt. Update the MCP URL if its hostname changes. Named retains registrations and unexpired grants across restarts with the same owner and origin. Replacing either, or deleting and recreating the profile, retires the old authority. To close access immediately, stop the profile. To retire its dynamic clients, save `--oauth-dcr false` and apply that configuration. To revoke one client, use the private authenticated `/api/oauth/clients/revoke` endpoint. Each listener accepts its own grants. The coding scopes are bounded by the local-user profile and the owner's delegated scopes.
+Quick requires fresh registration and consent after each new tunnel attempt. Update the MCP URL if its hostname changes. Named retains registrations and unexpired grants across restarts with the same owner and origin. Replacing either, or deleting and recreating the profile, retires the old authority. To close access immediately, stop the profile. To retire its dynamic clients, save `--oauth-dcr false` and apply that configuration. To revoke one client, use the private authenticated `/api/oauth/clients/revoke` endpoint. Each listener accepts its own grants. The [ordinary tool permissions](DEPLOYMENT.md#dynamic-client-registration) cap DCR. The client request and owner PAT further limit consent.
 
 Registration accepts at most 16 KiB per request and up to 16 dynamic clients per entry **in the current authorization epoch**, within the database-wide limit of 128 retained clients across all epochs. Quick reconnects rotate the epoch, freeing the new attempt's per-entry slots without reactivating old registrations or tokens. Historical registrations still count toward the global limit. At capacity, a revoked client or one at least 24 hours old can be reclaimed after its grant rows are gone. Otherwise the endpoint returns HTTP 429 with `temporarily_unavailable`. Anonymous callers share the entry quota, so one caller can occupy its slots. Forwarded IP headers have no effect on the quota.
 
@@ -703,7 +703,7 @@ refresh tokens and is intentionally not stored in the OAuth client's
 `allowed_scopes` permission list. The MCP Protected Resource Metadata omits
 `scopes_supported` because pre-registered clients can have different scope
 ceilings. General-purpose MCP clients can therefore omit `scope` and let WebCodex
-default the authorization request to that client's registered `allowed_scopes`.
+use the intersection of the client's registered `allowed_scopes` and the owner's PAT permissions.
 
 When the WebCodex authorization page opens, sign in with a current user PAT
 (`wc_pat_*`) for the user whose authority Grok should receive. A Runner token

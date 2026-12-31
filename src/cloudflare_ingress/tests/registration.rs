@@ -131,8 +131,8 @@ async fn discovery_recovers_after_a_failed_read_and_discards_stale_results() {
     {
         let mut guard = control.attempt.lock().unwrap();
         let attempt = guard.as_mut().unwrap();
-        attempt.observe_forwarding(false);
-        attempt.observe_forwarding(true);
+        attempt.observe_forwarding(false, false, false);
+        attempt.observe_forwarding(true, true, false);
     }
     control.record_discovery(&entry, retry, true);
     assert_eq!(
